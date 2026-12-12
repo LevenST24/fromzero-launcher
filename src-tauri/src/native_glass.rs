@@ -61,8 +61,8 @@ use windows::Win32::Graphics::DirectComposition::{
     IDCompositionTarget, IDCompositionVisual2,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8_UNORM,
-    DXGI_SAMPLE_DESC,
+    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
+    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1,
@@ -94,6 +94,19 @@ const POOL_BUFFERS: i32 = 2;
 const RIM_THICKNESS: f32 = 1.0;
 const RIM_GAP: f32 = 0.0;
 const RIM_PROFILE: f32 = 3.0;
+
+/// Body tone (the readability layer over the clear face), in the 0..1
+/// values of the desktop picture. The whole face gets one even tone, as a
+/// tinted glass would: the dark theme dims what is behind until its bright
+/// parts are no brighter than TONE_DARK, so white text keeps its contrast;
+/// the light theme lifts it until its dark parts are at least TONE_LIGHT.
+/// The bright (dark) level is a power mean of exponent TONE_POW of the
+/// brightness (darkness) of blocks of 2^TONE_MIP px behind the panel: a
+/// large bright region counts almost fully, a few small specks barely do.
+const TONE_DARK: f32 = 0.45;
+const TONE_LIGHT: f32 = 0.55;
+const TONE_POW: f32 = 8.0;
+const TONE_MIP: f32 = 6.0;
 
 // =============================================
 // Parameters (sent by the settings UI)
@@ -193,6 +206,10 @@ struct Constants {
     gap_r: f32,
     prof_p: f32,
     _pad2: f32,
+    tone_dark: f32,
+    tone_light: f32,
+    tone_pow: f32,
+    tone_mip: f32,
 }
 
 // =============================================
@@ -216,6 +233,8 @@ float4 PSCompare(float4 pos : SV_Position) : SV_Target
 
 const SHADER: &str = r#"
 Texture2D<float4> gSrc : register(t0);
+// 1x1, from PSTone: x = bright level, y = dark level of what is behind.
+Texture2D<float4> gTone : register(t1);
 SamplerState gSamp : register(s0);
 
 cbuffer Glass : register(b0)
@@ -254,6 +273,10 @@ cbuffer Glass : register(b0)
     float gGapR;         // air gap under the glass, in rim widths
     float gProfP;        // rim cross-section: superellipse exponent
     float gPad2;
+    float gToneDark;     // dark theme: dim what is behind down to this at most
+    float gToneLight;    // light theme: lift it up to this at least
+    float gTonePow;      // power-mean exponent of the bright and dark levels
+    float gToneMip;      // mip level (block size) the levels are measured on
 };
 
 struct VSOut { float4 pos : SV_Position; };
@@ -366,11 +389,43 @@ float rimShift(float d, float W, float T, float G, float p, float n)
     return hs.x * sinP / cosP + G * tan2;
 }
 
+float luma(float3 c)
+{
+    return dot(c, float3(0.2126, 0.7152, 0.0722));
+}
+
 // Composite a flat layer (colour c, coverage a) over premultiplied (P, A).
 void over(inout float3 P, inout float A, float3 c, float a)
 {
     P = c * a + P * (1.0 - a);
     A = a + A * (1.0 - a);
+}
+
+// Tone levels (a 1x1 pass before the glass): how bright the bright parts
+// behind the panel are, and how dark the dark parts, as power means of
+// exponent gTonePow over the blocks of mip gToneMip that the panel covers.
+float4 PSTone(VSOut i) : SV_Target
+{
+    uint w, h, levels;
+    gSrc.GetDimensions(0, w, h, levels);
+    uint mip = min((uint)gToneMip, levels - 1);
+    int2 dim = int2(max(w >> mip, 1u), max(h >> mip, 1u));
+    float scale = 1.0 / (float)(1u << mip);
+    int2 lo = clamp((int2)floor(gSrcOrigin * scale), int2(0, 0), dim - 1);
+    int2 hi = clamp((int2)ceil((gSrcOrigin + gRes) * scale), lo + 1, dim);
+    float sb = 0.0;
+    float sd = 0.0;
+    [loop] for (int y = lo.y; y < hi.y; y++)
+    {
+        [loop] for (int x = lo.x; x < hi.x; x++)
+        {
+            float l = saturate(luma(gSrc.Load(int3(x, y, (int)mip)).rgb));
+            sb += pow(l, gTonePow);
+            sd += pow(1.0 - l, gTonePow);
+        }
+    }
+    float n = (float)((hi.x - lo.x) * (hi.y - lo.y));
+    return float4(pow(sb / n, 1.0 / gTonePow), 1.0 - pow(sd / n, 1.0 / gTonePow), 0.0, 1.0);
 }
 
 float4 PSMain(VSOut i) : SV_Target
@@ -473,19 +528,19 @@ float4 PSMain(VSOut i) : SV_Target
 
     // ---- Body tone: flat layers over the rim and the clear face alike -----
     // The face itself stays clear (DWM shows the live desktop through it);
-    // only its overall tone follows what is behind, one frame late, which is
-    // invisible for a tone: over bright pages the dark theme dims just enough
-    // for white text to stay readable, and the light theme lifts dark ones.
+    // only its tone follows what is behind, one frame late, which is
+    // invisible for an even tone: the dark theme dims just enough for white
+    // text to stay readable over the brightest parts, the light theme lifts
+    // the darkest parts for its dark text.
     float dimA = saturate(-gBright);
     float liftA = saturate(gBright) * 0.6;
     if (gHasFrame > 0.5 && gAdapt > 0.0)
     {
-        float3 avg = gSrc.SampleLevel(gSamp, float2(0.5, 0.5), gTopMip).rgb;
-        float lumAvg = dot(avg, float3(0.2126, 0.7152, 0.0722));
+        float2 lv = gTone.Load(int3(0, 0, 0)).xy;
         if (gDark > 0.5)
-            dimA = max(dimA, saturate(1.0 - 0.42 / max(lumAvg, 1e-3)) * gAdapt);
+            dimA = max(dimA, saturate(1.0 - gToneDark / max(lv.x, 1e-3)) * gAdapt);
         else
-            liftA = max(liftA, saturate((0.62 - lumAvg) / max(1.0 - lumAvg, 1e-3)) * gAdapt);
+            liftA = max(liftA, saturate((gToneLight - lv.y) / max(1.0 - lv.y, 1e-3)) * gAdapt);
     }
     over(P, A, float3(0, 0, 0), dimA);
     over(P, A, float3(1, 1, 1), liftA);
@@ -589,6 +644,11 @@ struct Gpu {
     cmp_ps: ID3D11PixelShader,
     cmp_rt: Option<(u32, u32, ID3D11RenderTargetView)>,
     query: ID3D11Query,
+    /// Tone pass: one pixel holding the bright and dark levels of what is
+    /// behind the panel, read by the glass pass.
+    tone_ps: ID3D11PixelShader,
+    tone_rtv: ID3D11RenderTargetView,
+    tone_srv: ID3D11ShaderResourceView,
 }
 
 struct Session {
@@ -668,14 +728,21 @@ fn init_inner(hwnd: HWND, params: GlassParams) -> windows::core::Result<()> {
         PCSTR(b"PSCompare\0".as_ptr()),
         PCSTR(b"ps_4_0\0".as_ptr()),
     )?;
+    let tone_code = compile(
+        SHADER,
+        PCSTR(b"PSTone\0".as_ptr()),
+        PCSTR(b"ps_4_0\0".as_ptr()),
+    )?;
     let mut vs = None;
     let mut ps = None;
     let mut cmp_ps = None;
+    let mut tone_ps = None;
     let mut query = None;
     unsafe {
         device.CreateVertexShader(&vs_code, None, Some(&mut vs))?;
         device.CreatePixelShader(&ps_code, None, Some(&mut ps))?;
         device.CreatePixelShader(&cmp_code, None, Some(&mut cmp_ps))?;
+        device.CreatePixelShader(&tone_code, None, Some(&mut tone_ps))?;
         let q = D3D11_QUERY_DESC {
             Query: D3D11_QUERY_OCCLUSION,
             MiscFlags: 0,
@@ -706,6 +773,32 @@ fn init_inner(hwnd: HWND, params: GlassParams) -> windows::core::Result<()> {
     };
     let mut sampler = None;
     unsafe { device.CreateSamplerState(&s_desc, Some(&mut sampler))? };
+
+    let tone_desc = D3D11_TEXTURE2D_DESC {
+        Width: 1,
+        Height: 1,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let mut tone_tex = None;
+    let mut tone_rtv = None;
+    let mut tone_srv = None;
+    unsafe {
+        device.CreateTexture2D(&tone_desc, None, Some(&mut tone_tex))?;
+        if let Some(tex) = tone_tex.as_ref() {
+            device.CreateRenderTargetView(tex, None, Some(&mut tone_rtv))?;
+            device.CreateShaderResourceView(tex, None, Some(&mut tone_srv))?;
+        }
+    }
 
     // DirectComposition visual below the window's child windows (the
     // WebView2). Its surfaces are allocated on our device.
@@ -741,6 +834,9 @@ fn init_inner(hwnd: HWND, params: GlassParams) -> windows::core::Result<()> {
         cmp_ps: cmp_ps.ok_or_else(missing)?,
         cmp_rt: None,
         query: query.ok_or_else(missing)?,
+        tone_ps: tone_ps.ok_or_else(missing)?,
+        tone_rtv: tone_rtv.ok_or_else(missing)?,
+        tone_srv: tone_srv.ok_or_else(missing)?,
     };
     let native = Native {
         hwnd,
@@ -1171,6 +1267,10 @@ impl Gpu {
             thick_r: RIM_THICKNESS,
             gap_r: RIM_GAP,
             prof_p: RIM_PROFILE,
+            tone_dark: TONE_DARK,
+            tone_light: TONE_LIGHT,
+            tone_pow: TONE_POW,
+            tone_mip: TONE_MIP,
             target_off: [offset.x as f32, offset.y as f32],
 
             ..Default::default()
@@ -1195,18 +1295,36 @@ impl Gpu {
                 0,
                 0,
             );
-            ctx.OMSetRenderTargets(Some(&[rtv]), None);
             ctx.OMSetBlendState(None, None, 0xffff_ffff);
-            ctx.RSSetViewports(Some(&[viewport]));
             ctx.IASetInputLayout(None);
             ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             ctx.VSSetShader(&self.vs, None);
-            ctx.PSSetShader(&self.ps, None);
-            ctx.PSSetShaderResources(0, Some(&[srv]));
             ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
             ctx.PSSetConstantBuffers(0, Some(&[Some(self.cbuf.clone())]));
+            // Tone levels of what is behind: one pixel, a few hundred reads.
+            if srv.is_some() {
+                let one = D3D11_VIEWPORT {
+                    TopLeftX: 0.0,
+                    TopLeftY: 0.0,
+                    Width: 1.0,
+                    Height: 1.0,
+                    MinDepth: 0.0,
+                    MaxDepth: 1.0,
+                };
+                ctx.OMSetRenderTargets(Some(&[Some(self.tone_rtv.clone())]), None);
+                ctx.RSSetViewports(Some(&[one]));
+                ctx.PSSetShader(&self.tone_ps, None);
+                ctx.PSSetShaderResources(0, Some(&[srv.clone(), None]));
+                ctx.Draw(3, 0);
+            }
+            ctx.OMSetRenderTargets(Some(&[rtv]), None);
+            ctx.RSSetViewports(Some(&[viewport]));
+            ctx.PSSetShader(&self.ps, None);
+            ctx.PSSetShaderResources(0, Some(&[srv, Some(self.tone_srv.clone())]));
             ctx.Draw(3, 0);
-            // Unbind the surface texture before handing it back to DComp.
+            // Unbind the surface texture before handing it back to DComp, and
+            // the tone pixel before the next tone pass renders into it.
+            ctx.PSSetShaderResources(0, Some(&[None, None]));
             ctx.OMSetRenderTargets(None, None);
             surface.EndDraw()?;
             // Shown at DWM's next composition; no vsync wait here.
