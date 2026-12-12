@@ -34,7 +34,8 @@ use serde::Deserialize;
 use windows::core::{Interface, PCSTR, PCWSTR};
 use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Graphics::Capture::{
-    Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+    Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureDirtyRegionMode,
+    GraphicsCaptureItem, GraphicsCaptureSession,
 };
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
@@ -80,8 +81,9 @@ use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemIntero
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
-/// Captured pixels kept around the window: the rim samples up to ~45 px
-/// inward and the light blur a few px further.
+/// Captured pixels kept around the window: the rim's refraction and its light
+/// (a blur on mip 4) reach a little outside it, and the motion search looks
+/// up to 64 px past the edge for where the content came from.
 const MARGIN: i32 = 96;
 const CAPTURE_FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
 const POOL_BUFFERS: i32 = 2;
@@ -862,6 +864,8 @@ struct Gpu {
     /// copied into before it is compared with it.
     src: Option<SrcCopy>,
     spare: Option<SrcCopy>,
+    /// The window's client rect (screen px) when `src` was copied.
+    src_window: Option<(i32, i32, u32, u32)>,
     cmp_ps: ID3D11PixelShader,
     cmp_rt: Option<(u32, u32, ID3D11RenderTargetView)>,
     query: ID3D11Query,
@@ -1170,6 +1174,7 @@ fn init_inner(hwnd: HWND, params: GlassParams) -> windows::core::Result<()> {
         cbuf: cbuf.ok_or_else(missing)?,
         sampler: sampler.ok_or_else(missing)?,
         src: None,
+        src_window: None,
         spare: None,
         cmp_ps: cmp_ps.ok_or_else(missing)?,
         cmp_rt: None,
@@ -1391,6 +1396,7 @@ impl Gpu {
         }
         unsafe { self.context.GenerateMips(&next.srv) };
         let prev = self.src.replace(next);
+        self.src_window = Some((cx, cy, cw, ch));
         self.prev_time = std::mem::replace(&mut self.src_time, time);
         // Predict only from two frames of the same place about a refresh apart.
         // Up to two: a frame is sometimes composed (and stamped) a refresh
@@ -1402,6 +1408,36 @@ impl Gpu {
         self.motion_valid = false;
         self.spare = prev;
         Ok(true)
+    }
+
+    /// Whether a frame may change what the glass shows: it reports a change
+    /// where the glass reads the screen (the window and MARGIN around it, in
+    /// the frame's monitor coordinates), or the window moved since `src` was
+    /// copied. A region that is exactly the window is our own update coming
+    /// back (the window is excluded from the capture, see `ingest`): nothing
+    /// behind changed. Anything it cannot tell counts as a change.
+    fn changes_near(&self, frame: &Direct3D11CaptureFrame, mon_origin: (i32, i32)) -> bool {
+        let Some(win) = client_rect_screen(self.hwnd) else {
+            return true;
+        };
+        if self.src.is_none() || Some(win) != self.src_window {
+            return true;
+        }
+        let (cx, cy, cw, ch) = win;
+        let (wx, wy, ww, wh) = (cx - mon_origin.0, cy - mon_origin.1, cw as i32, ch as i32);
+        let (x0, y0, x1, y1) = (wx - MARGIN, wy - MARGIN, wx + ww + MARGIN, wy + wh + MARGIN);
+        let Ok(rects) = frame.DirtyRegions() else {
+            return true;
+        };
+        let Ok(count) = rects.Size() else {
+            return true;
+        };
+        (0..count).any(|i| {
+            rects.GetAt(i).map_or(true, |r| {
+                let own = r.X == wx && r.Y == wy && r.Width == ww && r.Height == wh;
+                !own && r.X < x1 && r.X + r.Width > x0 && r.Y < y1 && r.Y + r.Height > y0
+            })
+        })
     }
 
     /// Called by the settle thread: once nothing new came in for 2.25
@@ -1930,6 +1966,12 @@ fn open_session(
     let _ = session.SetIsBorderRequired(false);
     // Do not throttle: deliver every composed frame (240 Hz panels included).
     let _ = session.SetMinUpdateInterval(TimeSpan { Duration: 10_000 });
+    // With each frame, the parts of the screen that changed: a frame that
+    // changes nothing near the window (another window's animation, a clock)
+    // then costs no copy and no comparison. Windows 11 24H2 and later.
+    let dirty = session
+        .SetDirtyRegionMode(GraphicsCaptureDirtyRegionMode::ReportOnly)
+        .is_ok();
 
     let last_size = Mutex::new(size);
     let token = pool.FrameArrived(&TypedEventHandler::<
@@ -1937,7 +1979,7 @@ fn open_session(
         windows::core::IInspectable,
     >::new(move |pool, _| {
         if let Some(pool) = pool.as_ref() {
-            if let Err(e) = on_frame(n, pool, epoch, mon_origin, refresh, &last_size) {
+            if let Err(e) = on_frame(n, pool, epoch, mon_origin, refresh, dirty, &last_size) {
                 if n.epoch.load(Ordering::Acquire) == epoch {
                     eprintln!("[FromZero] Native glass frame failed: {e}");
                 }
@@ -1961,6 +2003,7 @@ fn on_frame(
     epoch: u64,
     mon_origin: (i32, i32),
     refresh: i64,
+    dirty: bool,
     last_size: &Mutex<SizeInt32>,
 ) -> windows::core::Result<()> {
     let frame = pool.TryGetNextFrame()?;
@@ -1988,8 +2031,10 @@ fn on_frame(
 
     let params = *lock(&n.params);
     let mut gpu = lock(&n.gpu);
-    // A stop that ran while we waited for the lock wins.
-    if n.epoch.load(Ordering::Acquire) != epoch {
+    // A stop that ran while we waited for the lock wins; a frame that
+    // changes nothing the glass shows is skipped.
+    if n.epoch.load(Ordering::Acquire) != epoch || (dirty && !gpu.changes_near(&frame, mon_origin))
+    {
         let _ = frame.Close();
         return Ok(());
     }
