@@ -52,7 +52,7 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader, D3D11_ASYNC_GETDATA_DONOTFLUSH,
     D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX,
     D3D11_BUFFER_DESC, D3D11_COMPARISON_NEVER, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-    D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_QUERY_DESC, D3D11_QUERY_OCCLUSION,
+    D3D11_FILTER_ANISOTROPIC, D3D11_QUERY_DESC, D3D11_QUERY_OCCLUSION,
     D3D11_RESOURCE_MISC_GENERATE_MIPS, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
     D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT, D3D11_VIEWPORT,
 };
@@ -84,6 +84,16 @@ use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 const MARGIN: i32 = 96;
 const CAPTURE_FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
 const POOL_BUFFERS: i32 = 2;
+
+/// Rim optics (`rimShift` in the shader). The glass lies on the desktop
+/// (no air gap), like a real sheet of glass laid on a screen; it is one rim
+/// width thick at the default strength (strength scales the thickness), and
+/// its edge rounds off as a superellipse of exponent 3: flat face and rim
+/// meet without a kink, and up to this thickness the refracted image never
+/// folds over (no mirrored copies at the edge).
+const RIM_THICKNESS: f32 = 1.0;
+const RIM_GAP: f32 = 0.0;
+const RIM_PROFILE: f32 = 3.0;
 
 // =============================================
 // Parameters (sent by the settings UI)
@@ -179,6 +189,10 @@ struct Constants {
     target_off: [f32; 2],
     adapt: f32,
     _pad1: f32,
+    thick_r: f32,
+    gap_r: f32,
+    prof_p: f32,
+    _pad2: f32,
 }
 
 // =============================================
@@ -236,6 +250,10 @@ cbuffer Glass : register(b0)
     float2 gTargetOff;   // where this update lands inside the surface texture
     float gAdapt;        // 0..1: dim/lift the body tone to keep the UI readable
     float gPad1;
+    float gThickR;       // glass thickness at the face, in rim widths (times strength)
+    float gGapR;         // air gap under the glass, in rim widths
+    float gProfP;        // rim cross-section: superellipse exponent
+    float gPad2;
 };
 
 struct VSOut { float4 pos : SV_Position; };
@@ -292,27 +310,60 @@ float valueNoise(float2 p)
                 lerp(hash21(i + float2(0, 1)), hash21(i + float2(1, 1)), f.x), f.y);
 }
 
-float3 sampleSrc(float2 px)
+// Desktop pixels at px (client px), filtered over the footprint (gx, gy):
+// the texture-space size of one screen pixel, so the strongly compressed
+// edge is averaged instead of shimmering (anisotropic, mip-mapped).
+float3 sampleAt(float2 px, float2 gx, float2 gy)
 {
-    return gSrc.SampleLevel(gSamp, (px + gSrcOrigin) / gSrcSize, 0).rgb;
+    return gSrc.SampleGrad(gSamp, (px + gSrcOrigin) / gSrcSize, gx, gy).rgb;
 }
 
-// Light 5-tap disc of radius r: keeps the strongly bent rim from shimmering.
-float3 sampleGlass(float2 px, float r)
+// Plus an optional light 5-tap disc of radius r (the glass blur setting).
+float3 sampleGlass(float2 px, float r, float2 gx, float2 gy)
 {
-    if (r < 0.3) return sampleSrc(px);
-    return (sampleSrc(px) * 2.0
-          + sampleSrc(px + float2( r,        r * 0.5))
-          + sampleSrc(px + float2(-r,       -r * 0.5))
-          + sampleSrc(px + float2( r * 0.5, -r))
-          + sampleSrc(px + float2(-r * 0.5,  r))) / 6.0;
+    if (r < 0.3) return sampleAt(px, gx, gy);
+    return (sampleAt(px, gx, gy) * 2.0
+          + sampleAt(px + float2( r,        r * 0.5), gx, gy)
+          + sampleAt(px + float2(-r,       -r * 0.5), gx, gy)
+          + sampleAt(px + float2( r * 0.5, -r), gx, gy)
+          + sampleAt(px + float2(-r * 0.5,  r), gx, gy)) / 6.0;
 }
 
-// Lateral displacement (px) of the ray leaving the glass at this point.
-float2 refractOffset(float3 N, float ior, float depth)
+// Height and slope of the glass's top surface at distance d inside the edge.
+// Cross-section: a convex superellipse quarter of exponent p across the rim
+// band W, rising from the desktop at the edge (a vertical wall) to the flat
+// face at thickness T:  h(u) = T (1 - (1 - u)^p)^(1/p),  u = d / W.
+// p = 2 is a quarter circle; larger p keep the face flat for longer and turn
+// down closer to the edge.
+float2 rimProfile(float d, float W, float T, float p)
 {
-    float3 T = refract(float3(0.0, 0.0, -1.0), N, 1.0 / ior);
-    return T.xy / max(-T.z, 0.25) * depth;
+    float u = saturate(d / W);
+    float b = max(1.0 - pow(1.0 - u, p), 1e-5);
+    float h = T * pow(b, 1.0 / p);
+    float s = (T / W) * pow(1.0 - u, p - 1.0) * pow(b, 1.0 / p - 1.0);
+    return float2(h, s);
+}
+
+// How far inward (px) the view ray through this point of the rim lands on
+// the desktop, for glass of index n. The ray from the viewer comes straight
+// down, refracts into the tilted top surface (Snell), crosses the glass
+// (height h), refracts again out of the flat underside and crosses the air
+// gap G between the glass and the desktop.
+float rimShift(float d, float W, float T, float G, float p, float n)
+{
+    float2 hs = rimProfile(d, W, T, p);
+    float s = min(hs.y, 60.0);
+    float cosA = rsqrt(1.0 + s * s);           // surface tilt = angle of incidence
+    float sinA = s * cosA;
+    float sin1 = sinA / n;                      // refracted, from the surface normal
+    float cos1 = sqrt(1.0 - sin1 * sin1);
+    float sinP = sinA * cos1 - cosA * sin1;     // ray in the glass, from the vertical
+    float cosP = cosA * cos1 + sinA * sin1;
+    // Out of the underside; capped just short of total internal reflection,
+    // which only the outermost pixel of the wall would reach.
+    float sin2 = min(n * sinP, 0.985);
+    float tan2 = sin2 * rsqrt(1.0 - sin2 * sin2);
+    return hs.x * sinP / cosP + G * tan2;
 }
 
 // Composite a flat layer (colour c, coverage a) over premultiplied (P, A).
@@ -342,54 +393,47 @@ float4 PSMain(VSOut i) : SV_Target
     float d = max(-sdf, 0.0);                // distance to the rim, inward
     float2 halfSize = gSize * 0.5;
 
-    // Surface profile (height falls off towards the rim).
-    // Bezel: a band of width W whose slope eases in as (1-t)^2 — zero slope
-    // and zero curvature where it meets the flat face, ~60 degrees at the rim.
-    // The slope is bounded so the refracted image is compressed smoothly
-    // instead of folding over itself, as a real bevel this shallow would.
-    // Dome: one plano-convex lens over the whole panel.
-    float W, t, slope;
-    if (gBevel < 0.5)
-    {
-        W = max(gBezel, 2.0);
-        t = saturate(d / W);
-        slope = 1.8 * (1.0 - t) * (1.0 - t);
-    }
-    else
-    {
-        W = min(halfSize.x, halfSize.y);
-        t = saturate(d / W);
-        slope = 1.2 * (1.0 - t) * (1.0 - t);
-    }
-    // The outermost ~2 px turn down steeply (the polished edge): a thin line
-    // that catches the light.
+    // ---- Geometry -----------------------------------------------------------
+    // Rim mode: a slab with a flat face whose edge rounds off over a band of
+    // width W (rimProfile). Dome mode: the whole panel is one lens.
+    float W = gBevel < 0.5 ? max(gBezel, 2.0) : min(halfSize.x, halfSize.y);
+    float T = W * gThickR * gRefract / 0.7;  // thickness at the face (strength 28: W)
+    float G = W * gGapR;                     // air gap between glass and desktop
+    float t = saturate(d / W);
+    float slope = d < W ? min(rimProfile(d, W, T, gProfP).y, 60.0) : 0.0;
+    // The outermost ~2 px: the polished edge, a thin line that catches light.
     float lip = exp(-d / (1.5 * gPx));
 
     // Outward rim normal (SDF gradient); only needed near the rim.
     float2 n2 = float2(0.0, -1.0);
-    if (slope > 1e-3 || d < 12.0 * gPx)
+    if (d < W || d < 12.0 * gPx)
     {
         float rn = W * 1.25;
         float2 g = float2(normalSDF(px + float2(1, 0), rn) - normalSDF(px - float2(1, 0), rn),
                           normalSDF(px + float2(0, 1), rn) - normalSDF(px - float2(0, 1), rn));
         n2 = g / max(length(g), 1e-4);
     }
-    float3 Nr = normalize(float3(n2 * slope, 1.0));              // refraction
-    float3 N = normalize(float3(n2 * (slope + 3.0 * lip), 1.0)); // reflection
+    // Surface normal for reflections. The wall is drawn at most ~80 degrees
+    // steep, so the edge keeps a visible facet instead of a hairline.
+    float3 N = normalize(float3(n2 * (min(slope, 6.0) + 3.0 * lip), 1.0));
 
     // ---- Refracted layer -------------------------------------------------
-    // Snell refraction through the surface onto the desktop plane `depth`
-    // below. Drawn only where the surface visibly bends light: where the bend
-    // drops below a pixel the coverage fades out and DWM's own, zero-latency
-    // view of the desktop shows through instead of the captured copy.
-    float depth = W * gRefract * 1.2;
-    float2 off = refractOffset(Nr, IOR, depth);
+    // The view ray through the rim refracts into the curved top surface and
+    // again out of the flat underside, then crosses the air gap to the
+    // desktop (rimShift). One index per colour channel gives the dispersion.
+    // Drawn only where the surface visibly bends light: where the bend drops
+    // below a pixel the coverage fades out and DWM's own, zero-latency view of
+    // the desktop shows through instead of the captured copy.
+    float2 inward = -n2;
+    float Dg = d < W ? rimShift(d, W, T, G, gProfP, IOR) : 0.0;
+    float2 off = inward * Dg;
+    float2 noise = 0.0;
     if (gDistort > 0.0)
     {
         float2 np = px / (6.0 * gPx);
-        off += (float2(valueNoise(np), valueNoise(np + 17.3)) - 0.5) * gDistort * 120.0 * gPx;
+        noise = (float2(valueNoise(np), valueNoise(np + 17.3)) - 0.5) * gDistort * 120.0 * gPx;
     }
-    float bend = length(off);
+    float bend = length(off + noise);
     float w = gHasFrame * smoothstep(0.35, 1.6, bend);
     // Softening and colour boost grow with the bend, so where the rim meets
     // the flat face the copy matches the live desktop next to it (no seam).
@@ -399,19 +443,27 @@ float4 PSMain(VSOut i) : SV_Target
     float A = 0.0;
     if (w > 0.002)
     {
+        // Footprint of this pixel on the desktop: across the rim the mapping
+        // stretches by (1 + dD/dd), along it by about 1.
+        float dD = rimShift(d + 0.5, W, T, G, gProfP, IOR)
+                 - rimShift(max(d - 0.5, 0.0), W, T, G, gProfP, IOR);
+        float2 gx = (float2(1.0, 0.0) + dD * n2 * n2.x) / gSrcSize;
+        float2 gy = (float2(0.0, 1.0) + dD * n2 * n2.y) / gSrcSize;
         float r = gBlur * grow;
         float3 col;
         if (gChroma > 0.001)
         {
-            float dI = gChroma * 0.1;   // default 0.012: dense flint glass
-            float2 noise = off - refractOffset(Nr, IOR, depth);
-            float2 offR = refractOffset(Nr, IOR * (1.0 - dI), depth) + noise;
-            float2 offB = refractOffset(Nr, IOR * (1.0 + dI), depth) + noise;
-            col = float3(sampleGlass(px + offR, r).r, sampleGlass(px + off, r).g, sampleGlass(px + offB, r).b);
+            // n_F - n_C; the default 0.012 is ordinary glass (Abbe number ~42).
+            float dn = gChroma * 0.1;
+            float Dr = rimShift(d, W, T, G, gProfP, IOR - 0.5 * dn);
+            float Db = rimShift(d, W, T, G, gProfP, IOR + 0.5 * dn);
+            col = float3(sampleGlass(px + inward * Dr + noise, r, gx, gy).r,
+                         sampleGlass(px + off + noise, r, gx, gy).g,
+                         sampleGlass(px + inward * Db + noise, r, gx, gy).b);
         }
         else
         {
-            col = sampleGlass(px + off, r);
+            col = sampleGlass(px + off + noise, r, gx, gy);
         }
         float lum = dot(col, float3(0.2126, 0.7152, 0.0722));
         col = saturate(lerp(lum.xxx, col, 1.0 + gSat * grow));
@@ -457,6 +509,20 @@ float4 PSMain(VSOut i) : SV_Target
     // Thickness: the side facing away from the light reads slightly darker.
     over(P, A, float3(0, 0, 0), 0.10 * bezelMask * max(-facing, 0.0) * gEdgeHL);
 
+    // Light the rim gathers from behind the glass: its inner glow takes the
+    // colour of the content under the edge and is brighter over bright
+    // content, as a real glass edge concentrates the light passing through.
+    float3 glowTint = 1.0;
+    float glowGain = 0.7;
+    if (gHasFrame > 0.5 && d < W)
+    {
+        float2 at = px + inward * min(Dg, 24.0 * gPx);
+        float3 c = gSrc.SampleLevel(gSamp, (at + gSrcOrigin) / gSrcSize, 4.0).rgb;
+        float m = max(max(c.r, c.g), max(c.b, 1e-3));
+        glowTint = lerp(1.0.xxx, c / m, 0.6);
+        glowGain = 0.35 + 1.1 * dot(c, float3(0.2126, 0.7152, 0.0722));
+    }
+
     // Additive light (premultiplied: added without coverage).
     // A crisp polished edge plus a short falloff; no broad haze, which would
     // read as frosted plastic rather than clear glass.
@@ -464,8 +530,9 @@ float4 PSMain(VSOut i) : SV_Target
     float glow = exp(-d / (3.0 * gPx));
     float lit = pow(max(facing, 0.0), 2.0);
     float back = pow(max(-facing, 0.0), 2.0) * 0.55;
-    float rim = line_ * (0.18 + 0.82 * lit + back) + glow * (0.22 * lit + 0.08 * back);
-    float light = rim * gEdgeHL * 1.1;
+    float3 light = (line_ * (0.18 + 0.82 * lit + back)
+                  + glow * (0.10 + 0.22 * lit + 0.10 * back) * glowGain * glowTint)
+                 * gEdgeHL * 1.1;
 
     float3 V = float3(0.0, 0.0, 1.0);
     float3 L1 = normalize(float3(-0.45, -0.70, 0.55));
@@ -626,7 +693,10 @@ fn init_inner(hwnd: HWND, params: GlassParams) -> windows::core::Result<()> {
     unsafe { device.CreateBuffer(&cb_desc, None, Some(&mut cbuf))? };
 
     let s_desc = D3D11_SAMPLER_DESC {
-        Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+        // The rim is sampled with its footprint (SampleGrad): anisotropic, so
+        // content squeezed across the edge is averaged without blurring along it.
+        Filter: D3D11_FILTER_ANISOTROPIC,
+        MaxAnisotropy: 8,
         AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
         AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
         AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
@@ -1098,6 +1168,9 @@ impl Gpu {
             shadow_off_y: 8.0 * scale,
             top_mip,
             adapt: 1.0,
+            thick_r: RIM_THICKNESS,
+            gap_r: RIM_GAP,
+            prof_p: RIM_PROFILE,
             target_off: [offset.x as f32, offset.y as f32],
 
             ..Default::default()
