@@ -1,6 +1,6 @@
 [package]
 name = "fromzero-launcher"
-version = "0.2.7"
+version = "0.3.0"
 description = "FromZero Launcher — Windows quick launcher with liquid-glass UI, app/file search and previews"
 authors = ["LevenST"]
 edition = "2021"
