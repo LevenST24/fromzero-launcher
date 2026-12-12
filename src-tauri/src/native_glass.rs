@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use serde::Deserialize;
-use windows::core::{Interface, PCSTR};
+use windows::core::{Interface, PCSTR, PCWSTR};
 use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Graphics::Capture::{
     Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
@@ -62,14 +62,15 @@ use windows::Win32::Graphics::DirectComposition::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
+    DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32G32_FLOAT,
     DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1,
 };
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, GetMonitorInfoW, MonitorFromWindow, HMONITOR, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST,
+    ClientToScreen, EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromWindow, DEVMODEW,
+    ENUM_CURRENT_SETTINGS, HMONITOR, MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::Com::CoIncrementMTAUsage;
 use windows::Win32::System::WinRT::Direct3D11::{
@@ -210,6 +211,8 @@ struct Constants {
     tone_light: f32,
     tone_pow: f32,
     tone_mip: f32,
+    predict: f32,
+    _pad4: [f32; 3],
 }
 
 // =============================================
@@ -231,10 +234,209 @@ float4 PSCompare(float4 pos : SV_Position) : SV_Target
 }
 "#;
 
+/// Motion of what is behind, for the rim's prediction. Between the last two
+/// frames (gSrc and gPrev) and over the samples that changed: a coarse search
+/// in 8 px steps (mip 3, up to 64 px each way of the shift found for the frame
+/// before, so a fast scroll stays inside it) and a fine one in 1 px steps
+/// (full resolution) around the best coarse match. Each search scores every
+/// candidate shift on several bands of rows at once (the part passes, for the
+/// GPU's sake) and then adds the bands up (the sum passes). The pick pass
+/// turns the scores into a shift and a confidence; the gate pass marks, per
+/// 32 px block, whether the content there moved with that shift.
+const MOTION_SHADER: &str = r#"
+Texture2D<float4> gSrc : register(t0);
+Texture2D<float4> gPrev : register(t1);
+Texture2D<float4> gPart : register(t2);    // band scores, one band per row of tiles
+Texture2D<float4> gCoarse : register(t3);  // x = mean difference, y = samples
+Texture2D<float4> gFine : register(t4);
+Texture2D<float4> gMotion : register(t5);  // xy = shift (px), z = confidence
+Texture2D<float4> gLast : register(t6);    // the same for the frame before (zero if none)
+SamplerState gSamp : register(s0);
+
+cbuffer Glass : register(b0)
+{
+    float2 gRes;
+    float2 gSrcOrigin;
+    float2 gSrcSize;
+};
+
+static const int COARSE_R = 8;
+static const int FINE_R = 6;
+static const int BANDS = 8;
+static const float CHANGED = 2.0 / 255.0;
+static const float MIN_SAMPLES = 32.0;
+
+float luma(float3 c)
+{
+    return dot(c, float3(0.2126, 0.7152, 0.0722));
+}
+
+// Sum of |src(x) - prev(x - c)| and the number of samples, over one band of
+// the panel on mip `mip` (every `step` texels), counting only the samples
+// where the content changed.
+float2 bandScore(int2 c, int mip, int step, int band)
+{
+    uint w, h, levels;
+    gSrc.GetDimensions(0, w, h, levels);
+    int2 dim = int2(max(w >> mip, 1u), max(h >> mip, 1u));
+    float scale = 1.0 / (float)(1 << mip);
+    int2 lo = clamp((int2)floor(gSrcOrigin * scale), int2(0, 0), dim - 1);
+    int2 hi = clamp((int2)ceil((gSrcOrigin + gRes) * scale), lo + 1, dim);
+    int rows = (hi.y - lo.y + step - 1) / step;
+    int r0 = rows * band / BANDS;
+    int r1 = rows * (band + 1) / BANDS;
+    float s = 0.0;
+    float n = 0.0;
+    [loop] for (int r = r0; r < r1; r++)
+    {
+        int y = lo.y + r * step;
+        [loop] for (int x = lo.x; x < hi.x; x += step)
+        {
+            float a = luma(gSrc.Load(int3(x, y, mip)).rgb);
+            if (abs(a - luma(gPrev.Load(int3(x, y, mip)).rgb)) < CHANGED)
+                continue;
+            int2 q = int2(x, y) - c;
+            if (q.x < 0 || q.y < 0 || q.x >= dim.x || q.y >= dim.y)
+                continue;
+            s += abs(a - luma(gPrev.Load(int3(q, mip)).rgb));
+            n += 1.0;
+        }
+    }
+    return float2(s, n);
+}
+
+// Centre of the coarse search (mip-3 texels): where the content went the frame
+// before, if that was clear.
+int2 centre()
+{
+    float4 m = gLast.Load(int3(0, 0, 0));
+    return m.z >= 0.5 ? int2(round(m.xy / 8.0)) : int2(0, 0);
+}
+
+float4 sumBands(int2 p, int side)
+{
+    float2 t = 0.0;
+    [loop] for (int b = 0; b < BANDS; b++)
+        t += gPart.Load(int3(p.x, p.y + b * side, 0)).xy;
+    return float4(t.y >= MIN_SAMPLES ? t.x / t.y : 1e3, t.y, 0.0, 0.0);
+}
+
+// Best candidate of a score grid; ties go to the smaller shift, since flat
+// content matches anywhere.
+int2 best(Texture2D<float4> scores, int r, out float score)
+{
+    float b = 1e9;
+    int2 at = int2(0, 0);
+    score = 1e3;
+    [loop] for (int y = 0; y <= 2 * r; y++)
+    {
+        [loop] for (int x = 0; x <= 2 * r; x++)
+        {
+            int2 c = int2(x, y) - r;
+            float v = scores.Load(int3(x, y, 0)).x;
+            float k = v + 1e-5 * (float)dot(c, c);
+            if (k < b)
+            {
+                b = k;
+                at = c;
+                score = v;
+            }
+        }
+    }
+    return at;
+}
+
+float4 PSCoarsePart(float4 pos : SV_Position) : SV_Target
+{
+    int2 p = int2(pos.xy);
+    int side = 2 * COARSE_R + 1;
+    int2 c = centre() + int2(p.x, p.y % side) - COARSE_R;
+    return float4(bandScore(c, 3, 3, p.y / side), 0.0, 0.0);
+}
+
+float4 PSCoarseSum(float4 pos : SV_Position) : SV_Target
+{
+    return sumBands(int2(pos.xy), 2 * COARSE_R + 1);
+}
+
+// One more column scores standing still (in the first row of each band), for
+// the confidence.
+float4 PSFinePart(float4 pos : SV_Position) : SV_Target
+{
+    int2 p = int2(pos.xy);
+    int side = 2 * FINE_R + 1;
+    if (p.x == side)
+        return p.y % side == 0 ? float4(bandScore(int2(0, 0), 0, 24, p.y / side), 0.0, 0.0) : 0.0;
+    float s;
+    int2 c = (centre() + best(gCoarse, COARSE_R, s)) * 8 + int2(p.x, p.y % side) - FINE_R;
+    return float4(bandScore(c, 0, 24, p.y / side), 0.0, 0.0);
+}
+
+float4 PSFineSum(float4 pos : SV_Position) : SV_Target
+{
+    return sumBands(int2(pos.xy), 2 * FINE_R + 1);
+}
+
+float4 PSPick(float4 pos : SV_Position) : SV_Target
+{
+    float coarse;
+    int2 bc = best(gCoarse, COARSE_R, coarse);
+    float fine;
+    int2 bf = best(gFine, FINE_R, fine);
+    int2 cf = (centre() + bc) * 8 + bf;   // px
+    if (fine >= 1e3 || (cf.x == 0 && cf.y == 0))
+        return float4(0.0, 0.0, 0.0, 1.0);
+    // Confidence: the shift must explain the change much better than
+    // standing still.
+    float ratio = fine / max(gFine.Load(int3(2 * FINE_R + 1, 0, 0)).x, 1e-4);
+    // Whole pixels: pages scroll and windows move by whole pixels, and a
+    // fraction would only blur the rim.
+    return float4(float2(cf), saturate((0.8 - ratio) * 4.0), 1.0);
+}
+
+// One texel per 32 px block of the source: x = gate * weight, y = weight.
+// gate: the content there moved with the shift found (1) or not (0);
+// weight: how much a shift would show there. Flat blocks weigh nothing, so
+// the glass takes the gate of their neighbours.
+float4 PSGate(float4 pos : SV_Position) : SV_Target
+{
+    float2 mv = gMotion.Load(int3(0, 0, 0)).xy;
+    uint w, h, levels;
+    gSrc.GetDimensions(0, w, h, levels);
+    int2 dim = int2(max(w >> 2, 1u), max(h >> 2, 1u));
+    int2 cell = int2(pos.xy) * 8;   // 8 texels of mip 2 = 32 px
+    float e0 = 0.0;
+    float e1 = 0.0;
+    float n = 0.0;
+    [unroll] for (int y = 1; y < 8; y += 2)
+    {
+        [unroll] for (int x = 1; x < 8; x += 2)
+        {
+            int2 t = cell + int2(x, y);
+            if (t.x < dim.x && t.y < dim.y)
+            {
+                float a = luma(gSrc.Load(int3(t, 2)).rgb);
+                e0 += abs(a - luma(gPrev.Load(int3(t, 2)).rgb));
+                float2 uv = (float2(t) + 0.5 - mv * 0.25) / float2(dim);
+                e1 += abs(a - luma(gPrev.SampleLevel(gSamp, uv, 2.0).rgb));
+                n += 1.0;
+            }
+        }
+    }
+    float wgt = (e0 + e1) / max(n, 1.0);
+    float gate = saturate((e0 - e1) / max(e0 + e1, 1e-4) * 3.0);
+    return float4(gate * wgt, wgt, 0.0, 1.0);
+}
+"#;
 const SHADER: &str = r#"
 Texture2D<float4> gSrc : register(t0);
 // 1x1, from PSTone: x = bright level, y = dark level of what is behind.
 Texture2D<float4> gTone : register(t1);
+// Motion of what is behind (MOTION_SHADER): the shift between the last two
+// frames with its confidence, and per 32 px block whether the content there
+// moved with it.
+Texture2D<float4> gMotion : register(t2);
+Texture2D<float4> gGate : register(t3);
 SamplerState gSamp : register(s0);
 
 cbuffer Glass : register(b0)
@@ -277,6 +479,8 @@ cbuffer Glass : register(b0)
     float gToneLight;    // light theme: lift it up to this at least
     float gTonePow;      // power-mean exponent of the bright and dark levels
     float gToneMip;      // mip level (block size) the levels are measured on
+    float gPredict;      // 1: draw the rim where the moving content will be
+    float3 gPad4;
 };
 
 struct VSOut { float4 pos : SV_Position; };
@@ -494,6 +698,23 @@ float4 PSMain(VSOut i) : SV_Target
     // the flat face the copy matches the live desktop next to it (no seam).
     float grow = smoothstep(1.6, 12.0 * gPx, bend);
 
+    // Prediction: while the content behind moves at every refresh, the rim
+    // (drawn from a frame one refresh old) shows it where it will be at the
+    // next one, like the live face. Only where the content really moved that
+    // way: a static part next to a scrolling one keeps its place.
+    float2 pred = 0.0;
+    if (gPredict > 0.5 && w > 0.002)
+    {
+        float4 m = gMotion.Load(int3(0, 0, 0));
+        if (m.z > 0.0)
+        {
+            uint gw, gh;
+            gGate.GetDimensions(gw, gh);
+            float2 g = gGate.SampleLevel(gSamp, (px + off + gSrcOrigin) / (float2(gw, gh) * 32.0), 0.0).xy;
+            float gate = g.y > 0.004 ? saturate(g.x / g.y) : 0.0;
+            pred = -m.xy * (m.z * gate);
+        }
+    }
     float3 P = 0.0;
     float A = 0.0;
     if (w > 0.002)
@@ -512,13 +733,13 @@ float4 PSMain(VSOut i) : SV_Target
             float dn = gChroma * 0.1;
             float Dr = rimShift(d, W, T, G, gProfP, IOR - 0.5 * dn);
             float Db = rimShift(d, W, T, G, gProfP, IOR + 0.5 * dn);
-            col = float3(sampleGlass(px + inward * Dr + noise, r, gx, gy).r,
-                         sampleGlass(px + off + noise, r, gx, gy).g,
-                         sampleGlass(px + inward * Db + noise, r, gx, gy).b);
+            col = float3(sampleGlass(px + inward * Dr + noise + pred, r, gx, gy).r,
+                         sampleGlass(px + off + noise + pred, r, gx, gy).g,
+                         sampleGlass(px + inward * Db + noise + pred, r, gx, gy).b);
         }
         else
         {
-            col = sampleGlass(px + off + noise, r, gx, gy);
+            col = sampleGlass(px + off + noise + pred, r, gx, gy);
         }
         float lum = dot(col, float3(0.2126, 0.7152, 0.0722));
         col = saturate(lerp(lum.xxx, col, 1.0 + gSat * grow));
@@ -571,7 +792,7 @@ float4 PSMain(VSOut i) : SV_Target
     float glowGain = 0.7;
     if (gHasFrame > 0.5 && d < W)
     {
-        float2 at = px + inward * min(Dg, 24.0 * gPx);
+        float2 at = px + inward * min(Dg, 24.0 * gPx) + pred;
         float3 c = gSrc.SampleLevel(gSamp, (at + gSrcOrigin) / gSrcSize, 4.0).rgb;
         float m = max(max(c.r, c.g), max(c.b, 1e-3));
         glowTint = lerp(1.0.xxx, c / m, 0.6);
@@ -647,8 +868,102 @@ struct Gpu {
     /// Tone pass: one pixel holding the bright and dark levels of what is
     /// behind the panel, read by the glass pass.
     tone_ps: ID3D11PixelShader,
-    tone_rtv: ID3D11RenderTargetView,
-    tone_srv: ID3D11ShaderResourceView,
+    tone: Target,
+    motion: Motion,
+    /// Capture times (100 ns) of `src` and of the changed frame before it,
+    /// which `spare` holds until the next frame comes in.
+    src_time: i64,
+    prev_time: i64,
+    /// Refresh period of the monitor captured (100 ns).
+    refresh: i64,
+    /// The next draw predicts the rim; the motion targets hold the result
+    /// for `src` and the frame before it; when the last draw predicted.
+    predict: bool,
+    motion_valid: bool,
+    predicted: Option<std::time::Instant>,
+}
+
+/// Grid sizes of MOTION_SHADER (2 * COARSE_R + 1, 2 * FINE_R + 1, BANDS)
+/// and its gate block (px).
+const ME_COARSE_SIDE: u32 = 17;
+const ME_FINE_SIDE: u32 = 13;
+const ME_BANDS: u32 = 8;
+const ME_CELL: u32 = 32;
+
+/// Motion search for the rim's prediction (MOTION_SHADER).
+struct Motion {
+    coarse_part_ps: ID3D11PixelShader,
+    coarse_sum_ps: ID3D11PixelShader,
+    fine_part_ps: ID3D11PixelShader,
+    fine_sum_ps: ID3D11PixelShader,
+    pick_ps: ID3D11PixelShader,
+    gate_ps: ID3D11PixelShader,
+    coarse_part: Target,
+    coarse: Target,
+    fine_part: Target,
+    fine: Target,
+    /// The result, in turns: `out[cur]` is the latest (found for the frame
+    /// captured at `time`), the other one the one before, which the next
+    /// search starts from.
+    out: [Target; 2],
+    cur: usize,
+    time: i64,
+    /// One texel per ME_CELL block of the source; sized with it.
+    gate: Option<(u32, u32, Target)>,
+}
+
+/// A small texture that one pass renders and a later one reads.
+struct Target {
+    rtv: ID3D11RenderTargetView,
+    srv: ID3D11ShaderResourceView,
+}
+
+fn small_target(
+    device: &ID3D11Device,
+    w: u32,
+    h: u32,
+    format: DXGI_FORMAT,
+) -> windows::core::Result<Target> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: w,
+        Height: h,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let fail = || windows::core::Error::from(windows::Win32::Foundation::E_FAIL);
+    let mut tex = None;
+    let mut rtv = None;
+    let mut srv = None;
+    unsafe {
+        device.CreateTexture2D(&desc, None, Some(&mut tex))?;
+        let tex = tex.ok_or_else(fail)?;
+        device.CreateRenderTargetView(&tex, None, Some(&mut rtv))?;
+        device.CreateShaderResourceView(&tex, None, Some(&mut srv))?;
+    }
+    Ok(Target {
+        rtv: rtv.ok_or_else(fail)?,
+        srv: srv.ok_or_else(fail)?,
+    })
+}
+
+fn viewport(w: f32, h: f32) -> D3D11_VIEWPORT {
+    D3D11_VIEWPORT {
+        TopLeftX: 0.0,
+        TopLeftY: 0.0,
+        Width: w,
+        Height: h,
+        MinDepth: 0.0,
+        MaxDepth: 1.0,
+    }
 }
 
 struct Session {
@@ -733,6 +1048,55 @@ fn init_inner(hwnd: HWND, params: GlassParams) -> windows::core::Result<()> {
         PCSTR(b"PSTone\0".as_ptr()),
         PCSTR(b"ps_4_0\0".as_ptr()),
     )?;
+    let motion_ps = |entry: &[u8]| -> windows::core::Result<ID3D11PixelShader> {
+        let code = compile(
+            MOTION_SHADER,
+            PCSTR(entry.as_ptr()),
+            PCSTR(b"ps_4_0\0".as_ptr()),
+        )?;
+        let mut ps = None;
+        unsafe { device.CreatePixelShader(&code, None, Some(&mut ps))? };
+        ps.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))
+    };
+    let motion = Motion {
+        coarse_part_ps: motion_ps(b"PSCoarsePart\0")?,
+        coarse_sum_ps: motion_ps(b"PSCoarseSum\0")?,
+        fine_part_ps: motion_ps(b"PSFinePart\0")?,
+        fine_sum_ps: motion_ps(b"PSFineSum\0")?,
+        pick_ps: motion_ps(b"PSPick\0")?,
+        gate_ps: motion_ps(b"PSGate\0")?,
+        coarse_part: small_target(
+            &device,
+            ME_COARSE_SIDE,
+            ME_COARSE_SIDE * ME_BANDS,
+            DXGI_FORMAT_R32G32_FLOAT,
+        )?,
+        coarse: small_target(
+            &device,
+            ME_COARSE_SIDE,
+            ME_COARSE_SIDE,
+            DXGI_FORMAT_R32G32_FLOAT,
+        )?,
+        fine_part: small_target(
+            &device,
+            ME_FINE_SIDE + 1,
+            ME_FINE_SIDE * ME_BANDS,
+            DXGI_FORMAT_R32G32_FLOAT,
+        )?,
+        fine: small_target(
+            &device,
+            ME_FINE_SIDE + 1,
+            ME_FINE_SIDE,
+            DXGI_FORMAT_R32G32_FLOAT,
+        )?,
+        out: [
+            small_target(&device, 1, 1, DXGI_FORMAT_R32G32B32A32_FLOAT)?,
+            small_target(&device, 1, 1, DXGI_FORMAT_R32G32B32A32_FLOAT)?,
+        ],
+        cur: 0,
+        time: i64::MIN,
+        gate: None,
+    };
     let mut vs = None;
     let mut ps = None;
     let mut cmp_ps = None;
@@ -774,31 +1138,7 @@ fn init_inner(hwnd: HWND, params: GlassParams) -> windows::core::Result<()> {
     let mut sampler = None;
     unsafe { device.CreateSamplerState(&s_desc, Some(&mut sampler))? };
 
-    let tone_desc = D3D11_TEXTURE2D_DESC {
-        Width: 1,
-        Height: 1,
-        MipLevels: 1,
-        ArraySize: 1,
-        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        Usage: D3D11_USAGE_DEFAULT,
-        BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
-        CPUAccessFlags: 0,
-        MiscFlags: 0,
-    };
-    let mut tone_tex = None;
-    let mut tone_rtv = None;
-    let mut tone_srv = None;
-    unsafe {
-        device.CreateTexture2D(&tone_desc, None, Some(&mut tone_tex))?;
-        if let Some(tex) = tone_tex.as_ref() {
-            device.CreateRenderTargetView(tex, None, Some(&mut tone_rtv))?;
-            device.CreateShaderResourceView(tex, None, Some(&mut tone_srv))?;
-        }
-    }
+    let tone = small_target(&device, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM)?;
 
     // DirectComposition visual below the window's child windows (the
     // WebView2). Its surfaces are allocated on our device.
@@ -835,8 +1175,14 @@ fn init_inner(hwnd: HWND, params: GlassParams) -> windows::core::Result<()> {
         cmp_rt: None,
         query: query.ok_or_else(missing)?,
         tone_ps: tone_ps.ok_or_else(missing)?,
-        tone_rtv: tone_rtv.ok_or_else(missing)?,
-        tone_srv: tone_srv.ok_or_else(missing)?,
+        tone,
+        motion,
+        src_time: 0,
+        prev_time: 0,
+        refresh: 10_000_000 / 60,
+        predict: false,
+        motion_valid: false,
+        predicted: None,
     };
     let native = Native {
         hwnd,
@@ -848,6 +1194,14 @@ fn init_inner(hwnd: HWND, params: GlassParams) -> windows::core::Result<()> {
     };
     if NATIVE.set(native).is_err() {
         return Ok(());
+    }
+    if let Some(n) = NATIVE.get() {
+        if let Ok(h) = std::thread::Builder::new()
+            .name("glass-settle".into())
+            .spawn(move || settle_loop(n))
+        {
+            let _ = SETTLE.set(h.thread().clone());
+        }
     }
     redraw();
     Ok(())
@@ -989,7 +1343,10 @@ impl Gpu {
         &mut self,
         frame: &ID3D11Texture2D,
         mon_origin: (i32, i32),
+        time: i64,
+        refresh: i64,
     ) -> windows::core::Result<bool> {
+        self.refresh = refresh;
         let Some((cx, cy, cw, ch)) = client_rect_screen(self.hwnd) else {
             return Ok(false);
         };
@@ -1001,6 +1358,7 @@ impl Gpu {
         let x1 = (cx - mon_origin.0 + cw as i32 + MARGIN).clamp(0, fw);
         let y1 = (cy - mon_origin.1 + ch as i32 + MARGIN).clamp(0, fh);
         if x1 <= x0 || y1 <= y0 {
+            self.predict = false;
             return Ok(self.src.take().is_some());
         }
         let (w, h) = ((x1 - x0) as u32, (y1 - y0) as u32);
@@ -1025,12 +1383,153 @@ impl Gpu {
             ..next
         };
         if self.same_as_shown(&next) {
+            // `spare` no longer holds the frame before `src`; the motion
+            // found from it still holds.
             self.spare = Some(next);
+            self.predict &= self.motion_valid;
             return Ok(false);
         }
         unsafe { self.context.GenerateMips(&next.srv) };
-        self.spare = self.src.replace(next);
+        let prev = self.src.replace(next);
+        self.prev_time = std::mem::replace(&mut self.src_time, time);
+        // Predict only from two frames of the same place about a refresh apart.
+        // Up to two: a frame is sometimes composed (and stamped) a refresh
+        // late, and the next one on time. Content that changes less often
+        // than that would be shown ahead of itself.
+        self.predict = self.src_time - self.prev_time <= refresh * 9 / 4
+            && matches!((&prev, &self.src),
+                (Some(p), Some(s)) if p.w == s.w && p.h == s.h && p.origin == s.origin);
+        self.motion_valid = false;
+        self.spare = prev;
         Ok(true)
+    }
+
+    /// Called by the settle thread: once nothing new came in for 2.25
+    /// refreshes after a predicted draw (a frame a refresh late takes 2),
+    /// what is behind has stopped, and the rim (drawn one refresh ahead of
+    /// it) is drawn again where it is.
+    fn settle(&mut self, p: &GlassParams) -> windows::core::Result<()> {
+        if self
+            .predicted
+            .is_some_and(|at| at.elapsed() >= self.settle_after())
+        {
+            self.predict = false;
+            self.draw(p)?;
+        }
+        Ok(())
+    }
+
+    fn settle_after(&self) -> std::time::Duration {
+        std::time::Duration::from_nanos(self.refresh.max(0) as u64 * 225)
+    }
+
+    /// Run the motion passes (MOTION_SHADER) for `src` and the frame before
+    /// it, once this frame's constants are set. False if it could not.
+    fn estimate_motion(&mut self) -> bool {
+        let (Some(src), Some(prev)) = (self.src.as_ref(), self.spare.as_ref()) else {
+            return false;
+        };
+        let (gw, gh) = (src.w.div_ceil(ME_CELL), src.h.div_ceil(ME_CELL));
+        if !matches!(&self.motion.gate, Some((w, h, _)) if *w == gw && *h == gh) {
+            self.motion.gate = small_target(&self.device, gw, gh, DXGI_FORMAT_R16G16_FLOAT)
+                .ok()
+                .map(|t| (gw, gh, t));
+        }
+        let m = &self.motion;
+        let Some((_, _, gate)) = m.gate.as_ref() else {
+            return false;
+        };
+        // Start from the shift found for the frame before, if there was one.
+        let (last, out) = (&m.out[m.cur], &m.out[1 - m.cur]);
+        if m.time != self.prev_time {
+            unsafe { self.context.ClearRenderTargetView(&last.rtv, &[0.0; 4]) };
+        }
+        let s = Some(src.srv.clone());
+        let p = Some(prev.srv.clone());
+        let read = |t: &Target| Some(t.srv.clone());
+        let ctx = &self.context;
+        let pass = |ps: &ID3D11PixelShader,
+                    rt: &Target,
+                    w: u32,
+                    h: u32,
+                    srvs: [Option<ID3D11ShaderResourceView>; 7]| unsafe {
+            ctx.OMSetRenderTargets(Some(&[Some(rt.rtv.clone())]), None);
+            ctx.RSSetViewports(Some(&[viewport(w as f32, h as f32)]));
+            ctx.PSSetShader(ps, None);
+            ctx.PSSetShaderResources(0, Some(&srvs));
+            ctx.Draw(3, 0);
+        };
+        let (cs, fs, bands) = (ME_COARSE_SIDE, ME_FINE_SIDE, ME_BANDS);
+        pass(
+            &m.coarse_part_ps,
+            &m.coarse_part,
+            cs,
+            cs * bands,
+            [s.clone(), p.clone(), None, None, None, None, read(last)],
+        );
+        pass(
+            &m.coarse_sum_ps,
+            &m.coarse,
+            cs,
+            cs,
+            [None, None, read(&m.coarse_part), None, None, None, None],
+        );
+        pass(
+            &m.fine_part_ps,
+            &m.fine_part,
+            fs + 1,
+            fs * bands,
+            [
+                s.clone(),
+                p.clone(),
+                None,
+                read(&m.coarse),
+                None,
+                None,
+                read(last),
+            ],
+        );
+        pass(
+            &m.fine_sum_ps,
+            &m.fine,
+            fs + 1,
+            fs,
+            [
+                None,
+                None,
+                read(&m.fine_part),
+                read(&m.coarse),
+                None,
+                None,
+                None,
+            ],
+        );
+        pass(
+            &m.pick_ps,
+            out,
+            1,
+            1,
+            [
+                None,
+                None,
+                None,
+                read(&m.coarse),
+                read(&m.fine),
+                None,
+                read(last),
+            ],
+        );
+        pass(
+            &m.gate_ps,
+            gate,
+            gw,
+            gh,
+            [s, p, None, None, None, read(out), None],
+        );
+        unsafe { ctx.PSSetShaderResources(0, Some(&[None, None, None, None, None, None, None])) };
+        self.motion.cur = 1 - self.motion.cur;
+        self.motion.time = self.src_time;
+        true
     }
 
     fn new_copy(&self, w: u32, h: u32, format: DXGI_FORMAT) -> windows::core::Result<SrcCopy> {
@@ -1271,6 +1770,11 @@ impl Gpu {
             tone_light: TONE_LIGHT,
             tone_pow: TONE_POW,
             tone_mip: TONE_MIP,
+            predict: if self.predict && has_frame > 0.0 {
+                1.0
+            } else {
+                0.0
+            },
             target_off: [offset.x as f32, offset.y as f32],
 
             ..Default::default()
@@ -1311,25 +1815,41 @@ impl Gpu {
                     MinDepth: 0.0,
                     MaxDepth: 1.0,
                 };
-                ctx.OMSetRenderTargets(Some(&[Some(self.tone_rtv.clone())]), None);
+                ctx.OMSetRenderTargets(Some(&[Some(self.tone.rtv.clone())]), None);
                 ctx.RSSetViewports(Some(&[one]));
                 ctx.PSSetShader(&self.tone_ps, None);
                 ctx.PSSetShaderResources(0, Some(&[srv.clone(), None]));
                 ctx.Draw(3, 0);
             }
+        }
+        // Motion of what is behind, for the rim's prediction (about 0.15 ms of
+        // GPU time per frame, and only while it moves at every refresh).
+        let predict =
+            self.predict && srv.is_some() && (self.motion_valid || self.estimate_motion());
+        self.motion_valid = predict;
+        let (motion, gate) = match (predict, self.motion.gate.as_ref()) {
+            (true, Some((_, _, g))) => (
+                Some(self.motion.out[self.motion.cur].srv.clone()),
+                Some(g.srv.clone()),
+            ),
+            _ => (None, None),
+        };
+        unsafe {
+            let ctx = &self.context;
             ctx.OMSetRenderTargets(Some(&[rtv]), None);
             ctx.RSSetViewports(Some(&[viewport]));
             ctx.PSSetShader(&self.ps, None);
-            ctx.PSSetShaderResources(0, Some(&[srv, Some(self.tone_srv.clone())]));
+            ctx.PSSetShaderResources(0, Some(&[srv, Some(self.tone.srv.clone()), motion, gate]));
             ctx.Draw(3, 0);
             // Unbind the surface texture before handing it back to DComp, and
-            // the tone pixel before the next tone pass renders into it.
-            ctx.PSSetShaderResources(0, Some(&[None, None]));
+            // the small targets before the next passes render into them.
+            ctx.PSSetShaderResources(0, Some(&[None, None, None, None]));
             ctx.OMSetRenderTargets(None, None);
             surface.EndDraw()?;
             // Shown at DWM's next composition; no vsync wait here.
             self.dcomp.Commit()?;
         }
+        self.predicted = predict.then(std::time::Instant::now);
         Ok(())
     }
 }
@@ -1394,6 +1914,7 @@ fn open_session(
         let _ = GetMonitorInfoW(monitor, &mut mi);
     }
     let mon_origin = (mi.rcMonitor.left, mi.rcMonitor.top);
+    let refresh = refresh_period(monitor);
 
     let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
     let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(monitor)? };
@@ -1416,7 +1937,7 @@ fn open_session(
         windows::core::IInspectable,
     >::new(move |pool, _| {
         if let Some(pool) = pool.as_ref() {
-            if let Err(e) = on_frame(n, pool, epoch, mon_origin, &last_size) {
+            if let Err(e) = on_frame(n, pool, epoch, mon_origin, refresh, &last_size) {
                 if n.epoch.load(Ordering::Acquire) == epoch {
                     eprintln!("[FromZero] Native glass frame failed: {e}");
                 }
@@ -1439,6 +1960,7 @@ fn on_frame(
     pool: &Direct3D11CaptureFramePool,
     epoch: u64,
     mon_origin: (i32, i32),
+    refresh: i64,
     last_size: &Mutex<SizeInt32>,
 ) -> windows::core::Result<()> {
     let frame = pool.TryGetNextFrame()?;
@@ -1462,6 +1984,8 @@ fn on_frame(
             .GetInterface()?
     };
 
+    let time = frame.SystemRelativeTime().map(|t| t.Duration).unwrap_or(0);
+
     let params = *lock(&n.params);
     let mut gpu = lock(&n.gpu);
     // A stop that ran while we waited for the lock wins.
@@ -1469,12 +1993,69 @@ fn on_frame(
         let _ = frame.Close();
         return Ok(());
     }
-    let changed = gpu.ingest(&tex, mon_origin);
+    let changed = gpu.ingest(&tex, mon_origin, time, refresh);
     let _ = frame.Close();
     if changed? {
         gpu.draw(&params)?;
+        if gpu.predicted.is_some() {
+            if let Some(t) = SETTLE.get() {
+                t.unpark();
+            }
+        }
     }
     Ok(())
+}
+
+/// The thread that takes the prediction back once what is behind stops.
+static SETTLE: OnceLock<std::thread::Thread> = OnceLock::new();
+
+fn settle_loop(n: &'static Native) {
+    loop {
+        std::thread::park();
+        // Sleep until the deadline after the last predicted draw; a newer
+        // one moves it. (std's sleep is high resolution.)
+        loop {
+            let due = {
+                let gpu = lock(&n.gpu);
+                match gpu.predicted {
+                    Some(at) => at + gpu.settle_after(),
+                    None => break,
+                }
+            };
+            let now = std::time::Instant::now();
+            if now < due {
+                std::thread::sleep(due - now);
+                continue;
+            }
+            let params = *lock(&n.params);
+            let mut gpu = lock(&n.gpu);
+            if let Err(e) = gpu.settle(&params) {
+                eprintln!("[FromZero] Native glass draw failed: {e}");
+            }
+            break;
+        }
+    }
+}
+
+/// Refresh period of a monitor (100 ns); 60 Hz if unknown.
+fn refresh_period(monitor: HMONITOR) -> i64 {
+    let mut mi = MONITORINFOEXW::default();
+    mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    let mut hz = 0;
+    unsafe {
+        if GetMonitorInfoW(monitor, &mut mi as *mut MONITORINFOEXW as *mut MONITORINFO).as_bool() {
+            let mut dm = DEVMODEW {
+                dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+                ..Default::default()
+            };
+            if EnumDisplaySettingsW(PCWSTR(mi.szDevice.as_ptr()), ENUM_CURRENT_SETTINGS, &mut dm)
+                .as_bool()
+            {
+                hz = dm.dmDisplayFrequency;
+            }
+        }
+    }
+    10_000_000 / i64::from(if hz > 1 { hz } else { 60 })
 }
 
 fn close_session(s: Session) {
@@ -1500,5 +2081,7 @@ pub fn stop() {
     let mut gpu = lock(&n.gpu);
     gpu.src = None;
     gpu.spare = None;
+    gpu.predict = false;
+    gpu.motion_valid = false;
     let _ = gpu.draw(&params);
 }
