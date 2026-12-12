@@ -1,6 +1,6 @@
 [package]
 name = "fromzero-launcher"
-version = "0.2.7"
+version = "0.3.0"
 description = "FromZero Launcher — Windows quick launcher with liquid-glass UI, app/file search and previews"
 authors = ["LevenST"]
 edition = "2021"
@@ -52,7 +52,9 @@ windows = { version = "0.61", features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Security",
     "Win32_System_Com",
+    "Win32_System_Threading",
     "Win32_System_WinRT",
     "Win32_System_WinRT_Direct3D11",
     "Win32_System_WinRT_Graphics_Capture",

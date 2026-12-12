@@ -40,7 +40,7 @@ use windows::Graphics::Capture::{
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
-use windows::Win32::Foundation::{HMODULE, HWND, POINT, RECT};
+use windows::Win32::Foundation::{HANDLE, HMODULE, HWND, LUID, POINT, RECT};
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCompile, D3DCOMPILE_OPTIMIZATION_LEVEL3};
 use windows::Win32::Graphics::Direct3D::{
     ID3DBlob, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_10_0,
@@ -48,8 +48,8 @@ use windows::Win32::Graphics::Direct3D::{
     D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
-    ID3D11PixelShader, ID3D11Query, ID3D11RenderTargetView, ID3D11SamplerState,
+    D3D11CreateDevice, ID3D11Buffer, ID3D11Device, ID3D11Device4, ID3D11DeviceContext,
+    ID3D11Multithread, ID3D11PixelShader, ID3D11Query, ID3D11RenderTargetView, ID3D11SamplerState,
     ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader, D3D11_ASYNC_GETDATA_DONOTFLUSH,
     D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX,
     D3D11_BUFFER_DESC, D3D11_COMPARISON_NEVER, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
@@ -58,8 +58,8 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT, D3D11_VIEWPORT,
 };
 use windows::Win32::Graphics::DirectComposition::{
-    DCompositionCreateDevice2, IDCompositionDesktopDevice, IDCompositionSurface,
-    IDCompositionTarget, IDCompositionVisual2,
+    DCompositionCreateDevice2, IDCompositionDesktopDevice, IDCompositionDevice,
+    IDCompositionSurface, IDCompositionTarget, IDCompositionVisual2,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -74,6 +74,7 @@ use windows::Win32::Graphics::Gdi::{
     ENUM_CURRENT_SETTINGS, HMONITOR, MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::Com::CoIncrementMTAUsage;
+use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject, INFINITE};
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
@@ -439,6 +440,8 @@ Texture2D<float4> gTone : register(t1);
 // moved with it.
 Texture2D<float4> gMotion : register(t2);
 Texture2D<float4> gGate : register(t3);
+// gTone as last measured before the capture stopped (or no levels yet).
+Texture2D<float4> gTonePrev : register(t4);
 SamplerState gSamp : register(s0);
 
 cbuffer Glass : register(b0)
@@ -463,7 +466,7 @@ cbuffer Glass : register(b0)
     float gTint;
     float gBevel;
     float gDark;
-    float gHasFrame;     // 0 until the first capture frame arrives
+    float gHasFrame;     // 0 without captured pixels; fades in to 1 once they come
     float gBlur;         // px
     float gOpacity;
     float gShadowAlpha;
@@ -757,9 +760,13 @@ float4 PSMain(VSOut i) : SV_Target
     // the darkest parts for its dark text.
     float dimA = saturate(-gBright);
     float liftA = saturate(gBright) * 0.6;
-    if (gHasFrame > 0.5 && gAdapt > 0.0)
+    if (gAdapt > 0.0)
     {
-        float2 lv = gTone.Load(int3(0, 0, 0)).xy;
+        // Until the capture's first frames, the levels measured before it
+        // stopped (what is behind is often the same again), then a fade over
+        // to the new ones: the tone does not jump when the glass appears.
+        float2 lv = lerp(gTonePrev.Load(int3(0, 0, 0)).xy, gTone.Load(int3(0, 0, 0)).xy,
+                         gHasFrame);
         if (gDark > 0.5)
             dimA = max(dimA, saturate(1.0 - gToneDark / max(lv.x, 1e-3)) * gAdapt);
         else
@@ -792,13 +799,13 @@ float4 PSMain(VSOut i) : SV_Target
     // content, as a real glass edge concentrates the light passing through.
     float3 glowTint = 1.0;
     float glowGain = 0.7;
-    if (gHasFrame > 0.5 && d < W)
+    if (gHasFrame > 0.0 && d < W)
     {
         float2 at = px + inward * min(Dg, 24.0 * gPx) + pred;
         float3 c = gSrc.SampleLevel(gSamp, (at + gSrcOrigin) / gSrcSize, 4.0).rgb;
         float m = max(max(c.r, c.g), max(c.b, 1e-3));
-        glowTint = lerp(1.0.xxx, c / m, 0.6);
-        glowGain = 0.35 + 1.1 * dot(c, float3(0.2126, 0.7152, 0.0722));
+        glowTint = lerp(1.0.xxx, c / m, 0.6 * gHasFrame);
+        glowGain = lerp(glowGain, 0.35 + 1.1 * dot(c, float3(0.2126, 0.7152, 0.0722)), gHasFrame);
     }
 
     // Additive light (premultiplied: added without coverage).
@@ -848,6 +855,15 @@ struct Gpu {
     hwnd: HWND,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
+    /// WinRT view of `device`, which the capture frame pools are created on.
+    winrt_device: IDirect3DDevice,
+    /// The monitor `device` was created for, its adapter, and the factory
+    /// that found it (no longer current once displays or GPUs change).
+    monitor: HMONITOR,
+    adapter: Option<LUID>,
+    factory: Option<IDXGIFactory1>,
+    /// Registration of `Native::lost` with the device (undone on drop).
+    removed_cookie: Option<u32>,
     dcomp: IDCompositionDesktopDevice,
     _target: IDCompositionTarget,
     visual: IDCompositionVisual2,
@@ -870,9 +886,19 @@ struct Gpu {
     cmp_rt: Option<(u32, u32, ID3D11RenderTargetView)>,
     query: ID3D11Query,
     /// Tone pass: one pixel holding the bright and dark levels of what is
-    /// behind the panel, read by the glass pass.
+    /// behind the panel, read by the glass pass; and the levels measured last
+    /// before the capture stopped, which the glass keeps until new ones fade in.
     tone_ps: ID3D11PixelShader,
     tone: Target,
+    tone_prev: Target,
+    /// When the first frame of this capture was drawn: the captured layer
+    /// (the rim's refraction, the tone, the glow) fades in from then on, over
+    /// FADE_IN. The fade drawn last, and when the last draw was made.
+    first_drawn: Option<std::time::Instant>,
+    drawn_fade: f32,
+    last_draw: std::time::Instant,
+    /// `src` changed since the last draw (a new frame, not a redraw).
+    fresh: bool,
     motion: Motion,
     /// Capture times (100 ns) of `src` and of the changed frame before it,
     /// which `spare` holds until the next frame comes in.
@@ -978,20 +1004,34 @@ struct Session {
     monitor: HMONITOR,
 }
 
+struct KeptItem {
+    monitor: HMONITOR,
+    /// The monitor's size (px) when the item was made, and the item's.
+    mon_size: (i32, i32),
+    size: SizeInt32,
+    item: GraphicsCaptureItem,
+}
+
 struct Native {
     hwnd: HWND,
-    winrt_device: IDirect3DDevice,
-    gpu: Mutex<Gpu>,
+    /// None only while lost GPU objects are being replaced (see `recover`).
+    gpu: Mutex<Option<Gpu>>,
     session: Mutex<Option<Session>>,
+    /// The capture item of the monitor last captured, kept for the next
+    /// session (see `capture_item`).
+    item: Mutex<Option<KeptItem>>,
     params: Mutex<GlassParams>,
     /// Bumped by every stop; frame callbacks of older sessions are ignored.
     epoch: AtomicU64,
+    /// Auto-reset event, set by the device when the driver removes it, or by
+    /// us when a GPU call fails on a dead device; `recover_loop` waits on it.
+    lost: HANDLE,
 }
 
 // SAFETY: the D3D11 device is created free-threaded (multithread protected);
 // the immediate context and the DirectComposition objects are only used
-// under the `gpu` mutex. The WinRT capture objects are agile. The HWND is a
-// plain handle value.
+// under the `gpu` mutex. The WinRT capture objects are agile. The HWND and
+// the event are plain handle values.
 unsafe impl Send for Native {}
 unsafe impl Sync for Native {}
 
@@ -1024,178 +1064,16 @@ fn init_inner(hwnd: HWND, params: GlassParams) -> windows::core::Result<()> {
     unsafe {
         let _ = CoIncrementMTAUsage();
     }
-
-    let (device, context) = create_device(hwnd)?;
-    if let Ok(mt) = context.cast::<ID3D11Multithread>() {
-        unsafe {
-            let _ = mt.SetMultithreadProtected(true);
-        }
-    }
-
-    let vs_code = compile(
-        SHADER,
-        PCSTR(c"VSMain".as_ptr().cast()),
-        PCSTR(c"vs_4_0".as_ptr().cast()),
-    )?;
-    let ps_code = compile(
-        SHADER,
-        PCSTR(c"PSMain".as_ptr().cast()),
-        PCSTR(c"ps_4_0".as_ptr().cast()),
-    )?;
-    let cmp_code = compile(
-        COMPARE_SHADER,
-        PCSTR(c"PSCompare".as_ptr().cast()),
-        PCSTR(c"ps_4_0".as_ptr().cast()),
-    )?;
-    let tone_code = compile(
-        SHADER,
-        PCSTR(c"PSTone".as_ptr().cast()),
-        PCSTR(c"ps_4_0".as_ptr().cast()),
-    )?;
-    let motion_ps = |entry: &[u8]| -> windows::core::Result<ID3D11PixelShader> {
-        let code = compile(
-            MOTION_SHADER,
-            PCSTR(entry.as_ptr()),
-            PCSTR(c"ps_4_0".as_ptr().cast()),
-        )?;
-        let mut ps = None;
-        unsafe { device.CreatePixelShader(&code, None, Some(&mut ps))? };
-        ps.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))
-    };
-    let motion = Motion {
-        coarse_part_ps: motion_ps(b"PSCoarsePart\0")?,
-        coarse_sum_ps: motion_ps(b"PSCoarseSum\0")?,
-        fine_part_ps: motion_ps(b"PSFinePart\0")?,
-        fine_sum_ps: motion_ps(b"PSFineSum\0")?,
-        pick_ps: motion_ps(b"PSPick\0")?,
-        gate_ps: motion_ps(b"PSGate\0")?,
-        coarse_part: small_target(
-            &device,
-            ME_COARSE_SIDE,
-            ME_COARSE_SIDE * ME_BANDS,
-            DXGI_FORMAT_R32G32_FLOAT,
-        )?,
-        coarse: small_target(
-            &device,
-            ME_COARSE_SIDE,
-            ME_COARSE_SIDE,
-            DXGI_FORMAT_R32G32_FLOAT,
-        )?,
-        fine_part: small_target(
-            &device,
-            ME_FINE_SIDE + 1,
-            ME_FINE_SIDE * ME_BANDS,
-            DXGI_FORMAT_R32G32_FLOAT,
-        )?,
-        fine: small_target(
-            &device,
-            ME_FINE_SIDE + 1,
-            ME_FINE_SIDE,
-            DXGI_FORMAT_R32G32_FLOAT,
-        )?,
-        out: [
-            small_target(&device, 1, 1, DXGI_FORMAT_R32G32B32A32_FLOAT)?,
-            small_target(&device, 1, 1, DXGI_FORMAT_R32G32B32A32_FLOAT)?,
-        ],
-        cur: 0,
-        time: i64::MIN,
-        gate: None,
-    };
-    let mut vs = None;
-    let mut ps = None;
-    let mut cmp_ps = None;
-    let mut tone_ps = None;
-    let mut query = None;
-    unsafe {
-        device.CreateVertexShader(&vs_code, None, Some(&mut vs))?;
-        device.CreatePixelShader(&ps_code, None, Some(&mut ps))?;
-        device.CreatePixelShader(&cmp_code, None, Some(&mut cmp_ps))?;
-        device.CreatePixelShader(&tone_code, None, Some(&mut tone_ps))?;
-        let q = D3D11_QUERY_DESC {
-            Query: D3D11_QUERY_OCCLUSION,
-            MiscFlags: 0,
-        };
-        device.CreateQuery(&q, Some(&mut query))?;
-    }
-
-    let cb_desc = D3D11_BUFFER_DESC {
-        ByteWidth: std::mem::size_of::<Constants>() as u32,
-        Usage: D3D11_USAGE_DEFAULT,
-        BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
-        ..Default::default()
-    };
-    let mut cbuf = None;
-    unsafe { device.CreateBuffer(&cb_desc, None, Some(&mut cbuf))? };
-
-    let s_desc = D3D11_SAMPLER_DESC {
-        // The rim is sampled with its footprint (SampleGrad): anisotropic, so
-        // content squeezed across the edge is averaged without blurring along it.
-        Filter: D3D11_FILTER_ANISOTROPIC,
-        MaxAnisotropy: 8,
-        AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
-        AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
-        AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
-        ComparisonFunc: D3D11_COMPARISON_NEVER,
-        MaxLOD: f32::MAX,
-        ..Default::default()
-    };
-    let mut sampler = None;
-    unsafe { device.CreateSamplerState(&s_desc, Some(&mut sampler))? };
-
-    let tone = small_target(&device, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM)?;
-
-    // DirectComposition visual below the window's child windows (the
-    // WebView2). Its surfaces are allocated on our device.
-    let dxgi_device: IDXGIDevice = device.cast()?;
-    let dcomp: IDCompositionDesktopDevice = unsafe { DCompositionCreateDevice2(&dxgi_device)? };
-    let target = unsafe { dcomp.CreateTargetForHwnd(hwnd, false)? };
-    let visual = unsafe { dcomp.CreateVisual()? };
-    unsafe {
-        target.SetRoot(&visual)?;
-        dcomp.Commit()?;
-    }
-
-    let winrt_device: IDirect3DDevice =
-        unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device)? }.cast()?;
-
-    let missing = || windows::core::Error::from(windows::Win32::Foundation::E_FAIL);
-    let gpu = Gpu {
-        hwnd,
-        device,
-        context,
-        dcomp,
-        _target: target,
-        visual,
-        surface: None,
-        surface_size: (0, 0),
-        rtv: None,
-        vs: vs.ok_or_else(missing)?,
-        ps: ps.ok_or_else(missing)?,
-        cbuf: cbuf.ok_or_else(missing)?,
-        sampler: sampler.ok_or_else(missing)?,
-        src: None,
-        src_window: None,
-        spare: None,
-        cmp_ps: cmp_ps.ok_or_else(missing)?,
-        cmp_rt: None,
-        query: query.ok_or_else(missing)?,
-        tone_ps: tone_ps.ok_or_else(missing)?,
-        tone,
-        motion,
-        src_time: 0,
-        prev_time: 0,
-        refresh: 10_000_000 / 60,
-        predict: false,
-        motion_valid: false,
-        predicted: None,
-    };
+    let lost = unsafe { CreateEventW(None, false, false, PCWSTR::null())? };
+    let gpu = Gpu::new(hwnd, lost)?;
     let native = Native {
         hwnd,
-        winrt_device,
-        gpu: Mutex::new(gpu),
+        gpu: Mutex::new(Some(gpu)),
         session: Mutex::new(None),
+        item: Mutex::new(None),
         params: Mutex::new(params),
         epoch: AtomicU64::new(1),
+        lost,
     };
     if NATIVE.set(native).is_err() {
         return Ok(());
@@ -1207,25 +1085,294 @@ fn init_inner(hwnd: HWND, params: GlassParams) -> windows::core::Result<()> {
         {
             let _ = SETTLE.set(h.thread().clone());
         }
+        let _ = std::thread::Builder::new()
+            .name("glass-recover".into())
+            .spawn(move || recover_loop(n));
     }
     redraw();
     Ok(())
 }
 
-/// D3D11 device on the adapter that drives the window's monitor, so capture
-/// frames and presents never cross adapters on hybrid-GPU laptops.
-fn create_device(hwnd: HWND) -> windows::core::Result<(ID3D11Device, ID3D11DeviceContext)> {
+/// Compiled shaders, kept for the life of the process: rebuilding the GPU
+/// objects after a device loss then needs no compiler.
+struct Code {
+    vs: Vec<u8>,
+    ps: Vec<u8>,
+    cmp: Vec<u8>,
+    tone: Vec<u8>,
+    /// MOTION_SHADER: coarse part and sum, fine part and sum, pick, gate.
+    motion: [Vec<u8>; 6],
+}
+
+static CODE: OnceLock<Code> = OnceLock::new();
+
+fn code() -> windows::core::Result<&'static Code> {
+    if let Some(c) = CODE.get() {
+        return Ok(c);
+    }
+    let ps4 = PCSTR(c"ps_4_0".as_ptr().cast());
+    let motion = |entry: &std::ffi::CStr| compile(MOTION_SHADER, PCSTR(entry.as_ptr().cast()), ps4);
+    let c = Code {
+        vs: compile(
+            SHADER,
+            PCSTR(c"VSMain".as_ptr().cast()),
+            PCSTR(c"vs_4_0".as_ptr().cast()),
+        )?,
+        ps: compile(SHADER, PCSTR(c"PSMain".as_ptr().cast()), ps4)?,
+        cmp: compile(COMPARE_SHADER, PCSTR(c"PSCompare".as_ptr().cast()), ps4)?,
+        tone: compile(SHADER, PCSTR(c"PSTone".as_ptr().cast()), ps4)?,
+        motion: [
+            motion(c"PSCoarsePart")?,
+            motion(c"PSCoarseSum")?,
+            motion(c"PSFinePart")?,
+            motion(c"PSFineSum")?,
+            motion(c"PSPick")?,
+            motion(c"PSGate")?,
+        ],
+    };
+    Ok(CODE.get_or_init(|| c))
+}
+
+impl Gpu {
+    /// Every GPU object of the glass, on the adapter that drives the window's
+    /// monitor (so capture frames and composition never cross adapters on
+    /// hybrid-GPU laptops): the device, shaders and small targets, and the
+    /// DirectComposition visual under the window's content.
+    fn new(hwnd: HWND, lost: HANDLE) -> windows::core::Result<Self> {
+        let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        let factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }.ok();
+        let adapter = factory
+            .as_ref()
+            .and_then(|f| unsafe { adapter_for_monitor(f, monitor) });
+        let (device, context) = create_device(adapter.as_ref())?;
+        if let Ok(mt) = context.cast::<ID3D11Multithread>() {
+            unsafe {
+                let _ = mt.SetMultithreadProtected(true);
+            }
+        }
+
+        let code = code()?;
+        let fail = || windows::core::Error::from(windows::Win32::Foundation::E_FAIL);
+        let pixel_shader = |code: &[u8]| -> windows::core::Result<ID3D11PixelShader> {
+            let mut ps = None;
+            unsafe { device.CreatePixelShader(code, None, Some(&mut ps))? };
+            ps.ok_or_else(fail)
+        };
+        let [coarse_part, coarse_sum, fine_part, fine_sum, pick, gate] = &code.motion;
+        let motion = Motion {
+            coarse_part_ps: pixel_shader(coarse_part)?,
+            coarse_sum_ps: pixel_shader(coarse_sum)?,
+            fine_part_ps: pixel_shader(fine_part)?,
+            fine_sum_ps: pixel_shader(fine_sum)?,
+            pick_ps: pixel_shader(pick)?,
+            gate_ps: pixel_shader(gate)?,
+            coarse_part: small_target(
+                &device,
+                ME_COARSE_SIDE,
+                ME_COARSE_SIDE * ME_BANDS,
+                DXGI_FORMAT_R32G32_FLOAT,
+            )?,
+            coarse: small_target(
+                &device,
+                ME_COARSE_SIDE,
+                ME_COARSE_SIDE,
+                DXGI_FORMAT_R32G32_FLOAT,
+            )?,
+            fine_part: small_target(
+                &device,
+                ME_FINE_SIDE + 1,
+                ME_FINE_SIDE * ME_BANDS,
+                DXGI_FORMAT_R32G32_FLOAT,
+            )?,
+            fine: small_target(
+                &device,
+                ME_FINE_SIDE + 1,
+                ME_FINE_SIDE,
+                DXGI_FORMAT_R32G32_FLOAT,
+            )?,
+            out: [
+                small_target(&device, 1, 1, DXGI_FORMAT_R32G32B32A32_FLOAT)?,
+                small_target(&device, 1, 1, DXGI_FORMAT_R32G32B32A32_FLOAT)?,
+            ],
+            cur: 0,
+            time: i64::MIN,
+            gate: None,
+        };
+        let ps = pixel_shader(&code.ps)?;
+        let cmp_ps = pixel_shader(&code.cmp)?;
+        let tone_ps = pixel_shader(&code.tone)?;
+        let mut vs = None;
+        let mut query = None;
+        unsafe {
+            device.CreateVertexShader(&code.vs, None, Some(&mut vs))?;
+            let q = D3D11_QUERY_DESC {
+                Query: D3D11_QUERY_OCCLUSION,
+                MiscFlags: 0,
+            };
+            device.CreateQuery(&q, Some(&mut query))?;
+        }
+
+        let cb_desc = D3D11_BUFFER_DESC {
+            ByteWidth: std::mem::size_of::<Constants>() as u32,
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+            ..Default::default()
+        };
+        let mut cbuf = None;
+        unsafe { device.CreateBuffer(&cb_desc, None, Some(&mut cbuf))? };
+
+        let s_desc = D3D11_SAMPLER_DESC {
+            // The rim is sampled with its footprint (SampleGrad): anisotropic, so
+            // content squeezed across the edge is averaged without blurring along it.
+            Filter: D3D11_FILTER_ANISOTROPIC,
+            MaxAnisotropy: 8,
+            AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+            ComparisonFunc: D3D11_COMPARISON_NEVER,
+            MaxLOD: f32::MAX,
+            ..Default::default()
+        };
+        let mut sampler = None;
+        unsafe { device.CreateSamplerState(&s_desc, Some(&mut sampler))? };
+
+        let tone = small_target(&device, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM)?;
+        let tone_prev = small_target(&device, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM)?;
+        // No levels measured yet: black as the brightest, white as the darkest
+        // (neither theme then dims or lifts more than its base amount).
+        unsafe { context.ClearRenderTargetView(&tone_prev.rtv, &[0.0, 1.0, 0.0, 1.0]) };
+
+        // DirectComposition visual below the window's child windows (the
+        // WebView2). Its surfaces are allocated on our device.
+        let dxgi_device: IDXGIDevice = device.cast()?;
+        let dcomp: IDCompositionDesktopDevice = unsafe { DCompositionCreateDevice2(&dxgi_device)? };
+        let target = unsafe { dcomp.CreateTargetForHwnd(hwnd, false)? };
+        let visual = unsafe { dcomp.CreateVisual()? };
+        unsafe {
+            target.SetRoot(&visual)?;
+            dcomp.Commit()?;
+        }
+
+        let winrt_device: IDirect3DDevice =
+            unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device)? }.cast()?;
+        // The adapter the device got (the fallback may not be the one asked for).
+        let adapter = unsafe { dxgi_device.GetAdapter() }
+            .ok()
+            .and_then(|a| adapter_luid(&a));
+        // Wakes the recovery thread when the driver removes the device.
+        let removed_cookie = device
+            .cast::<ID3D11Device4>()
+            .ok()
+            .and_then(|d| unsafe { d.RegisterDeviceRemovedEvent(lost) }.ok());
+
+        Ok(Gpu {
+            hwnd,
+            device,
+            context,
+            winrt_device,
+            monitor,
+            adapter,
+            factory,
+            removed_cookie,
+            dcomp,
+            _target: target,
+            visual,
+            surface: None,
+            surface_size: (0, 0),
+            rtv: None,
+            vs: vs.ok_or_else(fail)?,
+            ps,
+            cbuf: cbuf.ok_or_else(fail)?,
+            sampler: sampler.ok_or_else(fail)?,
+            src: None,
+            src_window: None,
+            spare: None,
+            cmp_ps,
+            cmp_rt: None,
+            query: query.ok_or_else(fail)?,
+            tone_ps,
+            tone,
+            tone_prev,
+            first_drawn: None,
+            drawn_fade: 0.0,
+            last_draw: std::time::Instant::now(),
+            fresh: false,
+            motion,
+            src_time: 0,
+            prev_time: 0,
+            refresh: 10_000_000 / 60,
+            predict: false,
+            motion_valid: false,
+            predicted: None,
+        })
+    }
+
+    /// False once the device or the composition device is dead: a driver
+    /// update or reset, a GPU switched off, DWM restarted.
+    fn alive(&self) -> bool {
+        if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+            return false;
+        }
+        match self.dcomp.cast::<IDCompositionDevice>() {
+            Ok(d) => unsafe { d.CheckDeviceState() }.is_ok_and(|ok| ok.as_bool()),
+            Err(_) => true,
+        }
+    }
+
+    /// Whether these objects still serve `monitor`: alive, and on the adapter
+    /// that drives it (a hybrid-GPU laptop can move its panel to the other
+    /// GPU). The adapters are looked up again only once the displays changed
+    /// or the window moved to another monitor.
+    fn fits(&mut self, monitor: HMONITOR) -> bool {
+        if !self.alive() {
+            return false;
+        }
+        let current = self
+            .factory
+            .as_ref()
+            .is_some_and(|f| unsafe { f.IsCurrent() }.as_bool());
+        if monitor == self.monitor && current {
+            return true;
+        }
+        let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
+            return true;
+        };
+        let now = unsafe { adapter_for_monitor(&factory, monitor) }.and_then(|a| adapter_luid(&a));
+        let same = match (now, self.adapter) {
+            (Some(now), Some(own)) => now == own,
+            _ => true,
+        };
+        if same {
+            self.monitor = monitor;
+            self.factory = Some(factory);
+        }
+        same
+    }
+}
+
+impl Drop for Gpu {
+    fn drop(&mut self) {
+        if let (Some(cookie), Ok(d)) = (self.removed_cookie, self.device.cast::<ID3D11Device4>()) {
+            unsafe { d.UnregisterDeviceRemoved(cookie) };
+        }
+    }
+}
+
+/// D3D11 device on `adapter` (the one that drives the window's monitor), or
+/// on the default hardware adapter.
+fn create_device(
+    adapter: Option<&IDXGIAdapter>,
+) -> windows::core::Result<(ID3D11Device, ID3D11DeviceContext)> {
     let levels = [
         D3D_FEATURE_LEVEL_11_1,
         D3D_FEATURE_LEVEL_11_0,
         D3D_FEATURE_LEVEL_10_1,
         D3D_FEATURE_LEVEL_10_0,
     ];
-    let adapter = unsafe { adapter_for_monitor(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)) };
     let mut device = None;
     let mut context = None;
     unsafe {
-        let made = match &adapter {
+        let made = match adapter {
             Some(a) => D3D11CreateDevice(
                 a,
                 D3D_DRIVER_TYPE_UNKNOWN,
@@ -1259,8 +1406,7 @@ fn create_device(hwnd: HWND) -> windows::core::Result<(ID3D11Device, ID3D11Devic
     Ok((device.ok_or_else(fail)?, context.ok_or_else(fail)?))
 }
 
-unsafe fn adapter_for_monitor(monitor: HMONITOR) -> Option<IDXGIAdapter> {
-    let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+unsafe fn adapter_for_monitor(factory: &IDXGIFactory1, monitor: HMONITOR) -> Option<IDXGIAdapter> {
     let mut i = 0;
     while let Ok(adapter) = factory.EnumAdapters1(i) {
         let adapter: IDXGIAdapter1 = adapter;
@@ -1276,6 +1422,10 @@ unsafe fn adapter_for_monitor(monitor: HMONITOR) -> Option<IDXGIAdapter> {
         i += 1;
     }
     None
+}
+
+fn adapter_luid(adapter: &IDXGIAdapter) -> Option<LUID> {
+    unsafe { adapter.GetDesc() }.ok().map(|d| d.AdapterLuid)
 }
 
 fn compile(src: &str, entry: PCSTR, target: PCSTR) -> windows::core::Result<Vec<u8>> {
@@ -1407,6 +1557,7 @@ impl Gpu {
                 (Some(p), Some(s)) if p.w == s.w && p.h == s.h && p.origin == s.origin);
         self.motion_valid = false;
         self.spare = prev;
+        self.fresh = true;
         Ok(true)
     }
 
@@ -1443,13 +1594,16 @@ impl Gpu {
     /// Called by the settle thread: once nothing new came in for 2.25
     /// refreshes after a predicted draw (a frame a refresh late takes 2),
     /// what is behind has stopped, and the rim (drawn one refresh ahead of
-    /// it) is drawn again where it is.
+    /// it) is drawn again where it is. While the captured layer fades in, the
+    /// glass is drawn again at every refresh that brought no new frame.
     fn settle(&mut self, p: &GlassParams) -> windows::core::Result<()> {
-        if self
+        let settled = self
             .predicted
-            .is_some_and(|at| at.elapsed() >= self.settle_after())
-        {
+            .is_some_and(|at| at.elapsed() >= self.settle_after());
+        if settled {
             self.predict = false;
+        }
+        if settled || (self.fading() && self.last_draw.elapsed() >= self.refresh_period()) {
             self.draw(p)?;
         }
         Ok(())
@@ -1761,11 +1915,20 @@ impl Gpu {
         let rtv = self.rtv.as_ref().map(|(_, v)| v.clone());
 
         let scale = (unsafe { GetDpiForWindow(self.hwnd) } as f32 / 96.0).max(0.5);
+        let now = std::time::Instant::now();
+        let fade = match (&self.src, self.first_drawn) {
+            (Some(_), Some(at)) => fade_in(now - at + self.refresh_period()),
+            (Some(_), None) => {
+                self.first_drawn = Some(now);
+                fade_in(self.refresh_period())
+            }
+            (None, _) => 0.0,
+        };
         let (src_origin, src_size, has_frame, top_mip) = match &self.src {
             Some(s) => (
                 [(cx - s.origin.0) as f32, (cy - s.origin.1) as f32],
                 [s.w as f32, s.h as f32],
-                1.0,
+                fade,
                 s.mips.saturating_sub(1) as f32,
             ),
             None => ([0.0, 0.0], [1.0, 1.0], 0.0, 0.0),
@@ -1875,19 +2038,96 @@ impl Gpu {
             ctx.OMSetRenderTargets(Some(&[rtv]), None);
             ctx.RSSetViewports(Some(&[viewport]));
             ctx.PSSetShader(&self.ps, None);
-            ctx.PSSetShaderResources(0, Some(&[srv, Some(self.tone.srv.clone()), motion, gate]));
+            ctx.PSSetShaderResources(
+                0,
+                Some(&[
+                    srv,
+                    Some(self.tone.srv.clone()),
+                    motion,
+                    gate,
+                    Some(self.tone_prev.srv.clone()),
+                ]),
+            );
             ctx.Draw(3, 0);
             // Unbind the surface texture before handing it back to DComp, and
             // the small targets before the next passes render into them.
-            ctx.PSSetShaderResources(0, Some(&[None, None, None, None]));
+            ctx.PSSetShaderResources(0, Some(&[None, None, None, None, None]));
             ctx.OMSetRenderTargets(None, None);
             surface.EndDraw()?;
             // Shown at DWM's next composition; no vsync wait here.
             self.dcomp.Commit()?;
         }
-        self.predicted = predict.then(std::time::Instant::now);
+        // The settle deadline runs from when the last new frame drawn ahead
+        // went out (after the GPU work, or a frame a refresh late would find
+        // its prediction taken back); a redraw of the same frame (a fade
+        // step, new parameters) keeps it.
+        let sent = std::time::Instant::now();
+        self.predicted = match (predict, self.fresh) {
+            (false, _) => None,
+            (true, true) => Some(sent),
+            (true, false) => self.predicted.or(Some(sent)),
+        };
+        self.fresh = false;
+        self.drawn_fade = fade;
+        self.last_draw = sent;
         Ok(())
     }
+
+    fn refresh_period(&self) -> std::time::Duration {
+        std::time::Duration::from_nanos(self.refresh.max(10_000) as u64 * 100)
+    }
+
+    /// The captured layer is still fading in (see `first_drawn`).
+    fn fading(&self) -> bool {
+        self.src.is_some() && self.drawn_fade < 1.0
+    }
+
+    /// When the settle thread is next due: when the prediction is to be taken
+    /// back, and a refresh after the last draw while the captured layer fades in.
+    fn next_due(&self) -> Option<std::time::Instant> {
+        let settle = self.predicted.map(|at| at + self.settle_after());
+        let fade = self
+            .fading()
+            .then(|| self.last_draw + self.refresh_period());
+        match (settle, fade) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// The capture stopped: drop its pixels, so the next summon never shows a
+    /// stale desktop, and keep its tone levels for the next one (what is
+    /// behind is often the same again). The glass is redrawn without them.
+    fn clear_capture(&mut self, p: &GlassParams) {
+        if self.src.is_some() && self.first_drawn.is_some() {
+            if let (Ok(to), Ok(from)) = (unsafe { self.tone_prev.rtv.GetResource() }, unsafe {
+                self.tone.rtv.GetResource()
+            }) {
+                unsafe { self.context.CopyResource(&to, &from) };
+            }
+        }
+        self.src = None;
+        self.spare = None;
+        self.predict = false;
+        self.motion_valid = false;
+        self.first_drawn = None;
+        self.drawn_fade = 0.0;
+        let _ = self.draw(p);
+    }
+}
+
+/// How long the captured layer takes to fade in when the capture starts.
+/// The capture's first frame comes 20 to 550 ms after it starts (measured),
+/// when Windows next serves screen captures, however busy the screen is: no
+/// redraw of the glass, the page or another window brings it forward, and a
+/// GDI screen read waits for the same moment. Until then the glass shows its
+/// lighting without refraction, in the tone of the last capture.
+const FADE_IN: std::time::Duration = std::time::Duration::from_millis(120);
+
+/// The fade `t` after the first frame was drawn: eased, 0 to 1 over FADE_IN.
+fn fade_in(t: std::time::Duration) -> f32 {
+    let x = (t.as_secs_f32() / FADE_IN.as_secs_f32()).clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
 }
 
 /// Redraw with the current parameters and the last captured pixels.
@@ -1896,9 +2136,20 @@ fn redraw() {
         return;
     };
     let params = *lock(&n.params);
-    let mut gpu = lock(&n.gpu);
-    if let Err(e) = gpu.draw(&params) {
-        eprintln!("[FromZero] Native glass draw failed: {e}");
+    if let Some(gpu) = lock(&n.gpu).as_mut() {
+        if let Err(e) = gpu.draw(&params) {
+            eprintln!("[FromZero] Native glass draw failed: {e}");
+            if !gpu.alive() {
+                signal_lost(n);
+            }
+        }
+    }
+}
+
+/// Wake the recovery thread (`recover_loop`).
+fn signal_lost(n: &Native) {
+    unsafe {
+        let _ = SetEvent(n.lost);
     }
 }
 
@@ -1930,15 +2181,108 @@ pub fn start() -> Result<(), String> {
     if let Some(old) = slot.take() {
         close_session(old);
     }
+    let (device, rebuilt) =
+        ensure_gpu(n, monitor).map_err(|e| format!("glass GPU objects unavailable: {e}"))?;
+    if rebuilt {
+        // Frames still in flight from the closed session are on the old device.
+        n.epoch.fetch_add(1, Ordering::AcqRel);
+    }
     let epoch = n.epoch.load(Ordering::Acquire);
-    let session =
-        open_session(n, monitor, epoch).map_err(|e| format!("capture start failed: {e}"))?;
+    let session = open_session(n, &device, monitor, epoch)
+        .map_err(|e| format!("capture start failed: {e}"))?;
     *slot = Some(session);
     Ok(())
 }
 
+/// The WinRT device to capture `monitor` with, and whether the GPU objects
+/// had to be rebuilt for it, being dead or on the wrong adapter
+/// (`Gpu::fits`). New objects are drawn once, without captured pixels.
+fn ensure_gpu(n: &Native, monitor: HMONITOR) -> windows::core::Result<(IDirect3DDevice, bool)> {
+    let params = *lock(&n.params);
+    let mut gpu = lock(&n.gpu);
+    if let Some(g) = gpu.as_mut() {
+        if g.fits(monitor) {
+            return Ok((g.winrt_device.clone(), false));
+        }
+        eprintln!("[FromZero] Native glass: rebuilding its GPU objects");
+    }
+    // The old objects go first: a window holds one composition target.
+    *gpu = None;
+    let mut g = Gpu::new(n.hwnd, n.lost)?;
+    let _ = g.draw(&params);
+    let device = g.winrt_device.clone();
+    *gpu = Some(g);
+    Ok((device, true))
+}
+
+/// Waits for device losses (`Native::lost`) and rebuilds.
+fn recover_loop(n: &'static Native) {
+    loop {
+        unsafe {
+            WaitForSingleObject(n.lost, INFINITE);
+        }
+        // Several reports of one loss (the device's own and failed calls)
+        // need one rebuild.
+        if lock(&n.gpu).as_ref().map_or(true, |g| !g.alive()) {
+            recover(n);
+        }
+    }
+}
+
+/// The device is gone (driver update or reset, GPU switched off) or the
+/// composition device died (DWM restarted): nothing drawn with them shows any
+/// more. Close the capture and drop the dead objects, so that the window shows
+/// no glass rather than what is left of it; then build new ones and draw. The
+/// capture resumes if it was running and the window is still in use. While
+/// the GPU is still resetting the build can fail: it is retried for a few
+/// seconds, then left to the next summon (`start` builds what is missing).
+fn recover(n: &'static Native) {
+    let started = std::time::Instant::now();
+    let (running, epoch) = {
+        let mut slot = lock(&n.session);
+        let epoch = n.epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        let old = slot.take();
+        let running = old.is_some();
+        if let Some(old) = old {
+            close_session(old);
+        }
+        (running, epoch)
+    };
+    *lock(&n.gpu) = None;
+    let monitor = unsafe { MonitorFromWindow(n.hwnd, MONITOR_DEFAULTTONEAREST) };
+    let mut device = None;
+    for wait_ms in [0, 250, 500, 1000, 2000, 4000] {
+        std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+        match ensure_gpu(n, monitor) {
+            Ok((d, _)) => {
+                device = Some(d);
+                break;
+            }
+            Err(e) => eprintln!("[FromZero] Native glass rebuild failed: {e}"),
+        }
+    }
+    let Some(device) = device else {
+        return;
+    };
+    eprintln!(
+        "[FromZero] Native glass rebuilt after a device loss in {:.0} ms",
+        started.elapsed().as_secs_f64() * 1000.0
+    );
+    if running {
+        let mut slot = lock(&n.session);
+        // Not if the window was hidden meanwhile (a stop bumps the epoch).
+        if slot.is_none() && n.epoch.load(Ordering::Acquire) == epoch {
+            match open_session(n, &device, monitor, epoch) {
+                Ok(s) => *slot = Some(s),
+                Err(e) => eprintln!("[FromZero] Native glass capture restart failed: {e}"),
+            }
+        }
+    }
+}
+
 fn open_session(
     n: &'static Native,
+    device: &IDirect3DDevice,
     monitor: HMONITOR,
     epoch: u64,
 ) -> windows::core::Result<Session> {
@@ -1950,18 +2294,24 @@ fn open_session(
         let _ = GetMonitorInfoW(monitor, &mut mi);
     }
     let mon_origin = (mi.rcMonitor.left, mi.rcMonitor.top);
+    let mon_size = (
+        mi.rcMonitor.right - mi.rcMonitor.left,
+        mi.rcMonitor.bottom - mi.rcMonitor.top,
+    );
     let refresh = refresh_period(monitor);
 
-    let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
-    let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(monitor)? };
-    let size = item.Size()?;
-    let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-        &n.winrt_device,
-        CAPTURE_FORMAT,
-        POOL_BUFFERS,
-        size,
-    )?;
-    let session = pool.CreateCaptureSession(&item)?;
+    // A kept item that no longer works (its monitor went away) is replaced.
+    let (item, size, kept) = capture_item(n, monitor, mon_size, false)?;
+    let (item, size, pool, session) = match capture_objects(device, &item, size) {
+        Ok((pool, session)) => (item, size, pool, session),
+        Err(_) if kept => {
+            let (item, size, _) = capture_item(n, monitor, mon_size, true)?;
+            let (pool, session) = capture_objects(device, &item, size)?;
+            (item, size, pool, session)
+        }
+        Err(e) => return Err(e),
+    };
+
     let _ = session.SetIsCursorCaptureEnabled(false);
     let _ = session.SetIsBorderRequired(false);
     // Do not throttle: deliver every composed frame (240 Hz panels included).
@@ -1982,6 +2332,9 @@ fn open_session(
             if let Err(e) = on_frame(n, pool, epoch, mon_origin, refresh, dirty, &last_size) {
                 if n.epoch.load(Ordering::Acquire) == epoch {
                     eprintln!("[FromZero] Native glass frame failed: {e}");
+                    if lock(&n.gpu).as_ref().is_some_and(|g| !g.alive()) {
+                        signal_lost(n);
+                    }
                 }
             }
         }
@@ -1995,6 +2348,54 @@ fn open_session(
         token,
         monitor,
     })
+}
+
+/// The capture item for `monitor`, its size, and whether it is the one kept
+/// from an earlier session. Making one takes about 50 ms, most of a capture
+/// start, so it is kept; a new one is made for another monitor, after a mode
+/// change, or when asked (`fresh`: the kept one failed).
+fn capture_item(
+    n: &Native,
+    monitor: HMONITOR,
+    mon_size: (i32, i32),
+    fresh: bool,
+) -> windows::core::Result<(GraphicsCaptureItem, SizeInt32, bool)> {
+    let mut kept = lock(&n.item);
+    if !fresh {
+        if let Some(k) = kept.as_ref() {
+            if k.monitor == monitor && k.mon_size == mon_size {
+                return Ok((k.item.clone(), k.size, true));
+            }
+        }
+    }
+    *kept = None;
+    let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+    let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(monitor)? };
+    let size = item.Size()?;
+    *kept = Some(KeptItem {
+        monitor,
+        mon_size,
+        size,
+        item: item.clone(),
+    });
+    Ok((item, size, false))
+}
+
+/// A frame pool on `device` for `item` (of `size`), and a capture session on it.
+fn capture_objects(
+    device: &IDirect3DDevice,
+    item: &GraphicsCaptureItem,
+    size: SizeInt32,
+) -> windows::core::Result<(Direct3D11CaptureFramePool, GraphicsCaptureSession)> {
+    let pool =
+        Direct3D11CaptureFramePool::CreateFreeThreaded(device, CAPTURE_FORMAT, POOL_BUFFERS, size)?;
+    match pool.CreateCaptureSession(item) {
+        Ok(session) => Ok((pool, session)),
+        Err(e) => {
+            let _ = pool.Close();
+            Err(e)
+        }
+    }
 }
 
 fn on_frame(
@@ -2017,7 +2418,10 @@ fn on_frame(
         if size.Width != last.Width || size.Height != last.Height {
             *last = size;
             let _ = frame.Close();
-            return pool.Recreate(&n.winrt_device, CAPTURE_FORMAT, POOL_BUFFERS, size);
+            return match lock(&n.gpu).as_ref() {
+                Some(g) => pool.Recreate(&g.winrt_device, CAPTURE_FORMAT, POOL_BUFFERS, size),
+                None => Ok(()),
+            };
         }
     }
     let tex: ID3D11Texture2D = unsafe {
@@ -2030,7 +2434,11 @@ fn on_frame(
     let time = frame.SystemRelativeTime().map(|t| t.Duration).unwrap_or(0);
 
     let params = *lock(&n.params);
-    let mut gpu = lock(&n.gpu);
+    let mut guard = lock(&n.gpu);
+    let Some(gpu) = guard.as_mut() else {
+        let _ = frame.Close();
+        return Ok(());
+    };
     // A stop that ran while we waited for the lock wins; a frame that
     // changes nothing the glass shows is skipped.
     if n.epoch.load(Ordering::Acquire) != epoch || (dirty && !gpu.changes_near(&frame, mon_origin))
@@ -2042,7 +2450,7 @@ fn on_frame(
     let _ = frame.Close();
     if changed? {
         gpu.draw(&params)?;
-        if gpu.predicted.is_some() {
+        if gpu.predicted.is_some() || gpu.fading() {
             if let Some(t) = SETTLE.get() {
                 t.unpark();
             }
@@ -2051,21 +2459,21 @@ fn on_frame(
     Ok(())
 }
 
-/// The thread that takes the prediction back once what is behind stops.
+/// The thread that takes the prediction back once what is behind stops, and
+/// draws the fade-in steps that no new frame brought.
 static SETTLE: OnceLock<std::thread::Thread> = OnceLock::new();
 
 fn settle_loop(n: &'static Native) {
     loop {
         std::thread::park();
-        // Sleep until the deadline after the last predicted draw; a newer
-        // one moves it. (std's sleep is high resolution.)
+        // Sleep until the next deadline (`Gpu::next_due`); a newer frame
+        // moves it. (std's sleep is high resolution.) Back to waiting once
+        // nothing is due, or when a call did not move the deadline on (it
+        // failed, or there was nothing to draw).
         loop {
-            let due = {
-                let gpu = lock(&n.gpu);
-                match gpu.predicted {
-                    Some(at) => at + gpu.settle_after(),
-                    None => break,
-                }
+            let due = lock(&n.gpu).as_ref().and_then(|g| g.next_due());
+            let Some(due) = due else {
+                break;
             };
             let now = std::time::Instant::now();
             if now < due {
@@ -2073,11 +2481,20 @@ fn settle_loop(n: &'static Native) {
                 continue;
             }
             let params = *lock(&n.params);
-            let mut gpu = lock(&n.gpu);
+            let mut guard = lock(&n.gpu);
+            let Some(gpu) = guard.as_mut() else {
+                break;
+            };
             if let Err(e) = gpu.settle(&params) {
                 eprintln!("[FromZero] Native glass draw failed: {e}");
+                if !gpu.alive() {
+                    signal_lost(n);
+                }
+                break;
             }
-            break;
+            if gpu.next_due().is_some_and(|next| next <= due) {
+                break;
+            }
         }
     }
 }
@@ -2111,8 +2528,8 @@ fn close_session(s: Session) {
 }
 
 /// Stop capturing (window hidden or unfocused). The captured pixels are
-/// dropped and the glass is redrawn without them, so the next summon never
-/// flashes a stale desktop.
+/// dropped and the glass is redrawn without them (`Gpu::clear_capture`), so
+/// the next summon never flashes a stale desktop.
 pub fn stop() {
     let Some(n) = NATIVE.get() else {
         return;
@@ -2123,10 +2540,7 @@ pub fn stop() {
         close_session(old);
     }
     let params = *lock(&n.params);
-    let mut gpu = lock(&n.gpu);
-    gpu.src = None;
-    gpu.spare = None;
-    gpu.predict = false;
-    gpu.motion_valid = false;
-    let _ = gpu.draw(&params);
+    if let Some(gpu) = lock(&n.gpu).as_mut() {
+        gpu.clear_capture(&params);
+    }
 }

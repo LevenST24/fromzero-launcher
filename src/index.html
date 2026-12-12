@@ -79,7 +79,7 @@
                 <!-- 底部状态指示栏 -->
                 <footer class="footer">
                     <div id="footer-status" role="status" aria-live="polite">
-                        v0.2.7 · 正在加载...
+                        v0.3.0 · 正在加载...
                     </div>
                     <div class="footer-shortcuts">
                         <span><span class="key-badge">↑↓</span> 选择</span>
@@ -252,7 +252,7 @@
                                 value="28"
                             />
                             <div class="settings-desc">
-                                毛玻璃背景的磨砂模糊程度。
+                                只柔化边缘折射出的画面，弯得越厉害越模糊；中间的玻璃面始终清晰、零延迟。
                             </div>
                         </div>
 
@@ -275,7 +275,7 @@
                                 value="25"
                             />
                             <div class="settings-desc">
-                                WebGL 折射偏移强度，模拟玻璃的光学折射。
+                                玻璃的厚度：越大，边缘把背后的画面弯折得越厉害。
                             </div>
                         </div>
 
@@ -310,19 +310,17 @@
                             <div>
                                 <label
                                     class="settings-label settings-label-inline"
-                                    >Bevel 穹顶圆角模式</label
+                                    >穹顶透镜模式 (Dome)</label
                                 >
                                 <div class="settings-desc">
-                                    开启时使用 Plano-convex
-                                    穹顶折射（类似透镜放大背景），关闭时使用双凸
-                                    pill 折射。
+                                    开启后整块面板变成一枚透镜，中间也会折射放大背景，因此中间不再是零延迟；关闭时只有边缘那一圈弯曲折射。
                                 </div>
                             </div>
                             <label class="switch">
                                 <input
                                     type="checkbox"
                                     id="slider-bevel-mode"
-                                    aria-label="Bevel 穹顶圆角模式"
+                                    aria-label="穹顶透镜模式"
                                 />
                                 <span class="slider"></span>
                             </label>
@@ -376,7 +374,7 @@
                                 value="0.00"
                             />
                             <div class="settings-desc">
-                                镜面反射反射高光亮度。
+                                光源在玻璃弧面上形成的镜面高光亮度。
                             </div>
                         </div>
 
@@ -428,7 +426,7 @@
                                 value="0.28"
                             />
                             <div class="settings-desc">
-                                光线穿过玻璃边缘时产生的红绿蓝光谱分离度。
+                                光线穿过玻璃边缘时红绿蓝分开的程度（色散）；0.12 约等于普通玻璃，越大彩边越明显。
                             </div>
                         </div>
 
@@ -476,7 +474,7 @@
                                 value="0.00"
                             />
                             <div class="settings-desc">
-                                穿过玻璃背景色彩的饱和度调整。
+                                边缘折射画面的饱和度调整；中间的玻璃面不受影响。
                             </div>
                         </div>
 
@@ -502,7 +500,7 @@
                                 value="-0.30"
                             />
                             <div class="settings-desc">
-                                穿过玻璃的光亮增益（负数变暗，正数变亮）。
+                                整块玻璃的基础明暗（负数压暗，正数提亮）；背后画面太亮或太暗时还会自动多压暗或提亮一点，让文字始终看得清。
                             </div>
                         </div>
 
@@ -528,7 +526,7 @@
                                 value="0.20"
                             />
                             <div class="settings-desc">
-                                调节玻璃吸收红色产生冰蓝冷色染色调。
+                                给玻璃叠一层冷蓝色调（深色主题偏深蓝，浅色主题偏浅蓝）。
                             </div>
                         </div>
 
@@ -564,7 +562,7 @@
                         <div class="settings-group">
                             <div class="settings-slider-header">
                                 <label class="settings-label"
-                                    >斜角宽度 (Z-Radius)</label
+                                    >弧边宽度 (Rim Width)</label
                                 >
                                 <span class="settings-slider-value"
                                     ><span id="val-z-radius">35</span>px</span
@@ -574,14 +572,14 @@
                                 type="range"
                                 class="settings-slider"
                                 id="slider-z-radius"
-                                aria-label="立体曲率"
+                                aria-label="弧边宽度"
                                 min="5"
                                 max="150"
                                 step="1"
                                 value="35"
                             />
                             <div class="settings-desc">
-                                玻璃窗口边缘斜切倒角的宽度（像素）。
+                                玻璃边缘弯曲那一圈的宽度（像素），只有这一圈折射背后的画面；穹顶模式下不起作用。
                             </div>
                         </div>
 
