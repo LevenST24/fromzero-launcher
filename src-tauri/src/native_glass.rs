@@ -1034,29 +1034,29 @@ fn init_inner(hwnd: HWND, params: GlassParams) -> windows::core::Result<()> {
 
     let vs_code = compile(
         SHADER,
-        PCSTR(b"VSMain\0".as_ptr()),
-        PCSTR(b"vs_4_0\0".as_ptr()),
+        PCSTR(c"VSMain".as_ptr().cast()),
+        PCSTR(c"vs_4_0".as_ptr().cast()),
     )?;
     let ps_code = compile(
         SHADER,
-        PCSTR(b"PSMain\0".as_ptr()),
-        PCSTR(b"ps_4_0\0".as_ptr()),
+        PCSTR(c"PSMain".as_ptr().cast()),
+        PCSTR(c"ps_4_0".as_ptr().cast()),
     )?;
     let cmp_code = compile(
         COMPARE_SHADER,
-        PCSTR(b"PSCompare\0".as_ptr()),
-        PCSTR(b"ps_4_0\0".as_ptr()),
+        PCSTR(c"PSCompare".as_ptr().cast()),
+        PCSTR(c"ps_4_0".as_ptr().cast()),
     )?;
     let tone_code = compile(
         SHADER,
-        PCSTR(b"PSTone\0".as_ptr()),
-        PCSTR(b"ps_4_0\0".as_ptr()),
+        PCSTR(c"PSTone".as_ptr().cast()),
+        PCSTR(c"ps_4_0".as_ptr().cast()),
     )?;
     let motion_ps = |entry: &[u8]| -> windows::core::Result<ID3D11PixelShader> {
         let code = compile(
             MOTION_SHADER,
             PCSTR(entry.as_ptr()),
-            PCSTR(b"ps_4_0\0".as_ptr()),
+            PCSTR(c"ps_4_0".as_ptr().cast()),
         )?;
         let mut ps = None;
         unsafe { device.CreatePixelShader(&code, None, Some(&mut ps))? };
