@@ -1174,6 +1174,37 @@ input:checked + .slider:before {
     -webkit-clip-path: none !important;
 }
 
+/* The glass face is clear, so whatever is behind it shows through the text
+   area at full detail. Text gets stronger colours and a soft halo of the
+   opposite tone: the halo vanishes where the content behind already
+   contrasts with the text and keeps the text readable where it does not. */
+.launcher-container.liquid-glass-active {
+    --text-halo: 0 0 1px rgba(0, 0, 0, 0.3), 0 0 6px rgba(0, 0, 0, 0.45);
+    --text-secondary: rgba(255, 255, 255, 0.78);
+    --text-dim: rgba(255, 255, 255, 0.58);
+    text-shadow: var(--text-halo);
+}
+
+[data-theme="light"] .launcher-container.liquid-glass-active {
+    --text-halo: 0 0 1px rgba(255, 255, 255, 0.45), 0 0 6px rgba(255, 255, 255, 0.6);
+    --text-secondary: rgba(0, 0, 0, 0.7);
+    --text-dim: rgba(0, 0, 0, 0.52);
+}
+
+.launcher-container.liquid-glass-active .search-input::placeholder {
+    color: rgba(255, 255, 255, 0.64);
+}
+
+[data-theme="light"] .launcher-container.liquid-glass-active .search-input::placeholder {
+    color: rgba(0, 0, 0, 0.52);
+}
+
+/* Form controls (the app cards are buttons) do not inherit text-shadow. */
+.launcher-container.liquid-glass-active :is(button, input, select, textarea),
+.launcher-container.liquid-glass-active .search-input::placeholder {
+    text-shadow: var(--text-halo);
+}
+
 /* ── Settings Grouping and Descriptions ── */
 .settings-section-title {
     font-size: 11px;

@@ -2,8 +2,11 @@ mod capture;
 mod commands;
 mod dwm;
 mod indexer;
+#[cfg(target_os = "windows")]
+mod native_glass;
 mod preview;
 mod settings;
+mod shared_frame;
 
 use crate::commands::AppState;
 use std::sync::Mutex;
@@ -99,56 +102,48 @@ pub fn run() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec!["--autostart"]),
         ))
-        .register_uri_scheme_protocol("bgframe", |_app, _request| {
-            let since_seq: Option<u64> = _request.uri().query().and_then(|q| {
+        // Fallback frame transport (used only until the page has received the
+        // zero-copy shared buffer, or on WebView2 runtimes without it).
+        // Asynchronous so the multi-MB body copy never blocks the UI thread.
+        .register_asynchronous_uri_scheme_protocol("bgframe", |_ctx, request, responder| {
+            let since_seq: Option<u64> = request.uri().query().and_then(|q| {
                 q.split('&')
                     .find(|pair| pair.starts_with("since="))
                     .and_then(|pair| pair.split('=').nth(1))
                     .and_then(|val| val.parse::<u64>().ok())
             });
-
-            let frame_opt = {
-                crate::capture::LATEST_FRAME
+            tauri::async_runtime::spawn_blocking(move || {
+                let empty = || {
+                    tauri::http::Response::builder()
+                        .status(204)
+                        .header("Access-Control-Allow-Origin", "*")
+                        .body(Vec::new())
+                        .unwrap()
+                };
+                let frame_opt = crate::capture::LATEST_FRAME
                     .lock()
                     .ok()
-                    .and_then(|guard| guard.clone())
-            };
-
-            if let Some(since) = since_seq {
-                if let Some(ref f) = frame_opt {
-                    if f.seq <= since {
-                        return tauri::http::Response::builder()
-                            .status(204)
+                    .and_then(|guard| guard.clone());
+                let response = match frame_opt {
+                    Some(f) if since_seq.map_or(true, |since| f.seq > since) => {
+                        tauri::http::Response::builder()
+                            .header("Content-Type", "application/octet-stream")
+                            .header("Cache-Control", "no-store")
+                            .header("X-Frame-Width", f.w.to_string())
+                            .header("X-Frame-Height", f.h.to_string())
+                            .header("X-Frame-Seq", f.seq.to_string())
                             .header("Access-Control-Allow-Origin", "*")
-                            .body(Vec::new())
-                            .unwrap();
+                            .header(
+                                "Access-Control-Expose-Headers",
+                                "X-Frame-Width, X-Frame-Height, X-Frame-Seq",
+                            )
+                            .body((*f.data).clone())
+                            .unwrap()
                     }
-                }
-            }
-
-            match frame_opt {
-                Some(f) => {
-                    let data = (*f.data).clone();
-                    tauri::http::Response::builder()
-                        .header("Content-Type", "application/octet-stream")
-                        .header("Cache-Control", "no-store")
-                        .header("X-Frame-Width", f.w.to_string())
-                        .header("X-Frame-Height", f.h.to_string())
-                        .header("X-Frame-Seq", f.seq.to_string())
-                        .header("Access-Control-Allow-Origin", "*")
-                        .header(
-                            "Access-Control-Expose-Headers",
-                            "X-Frame-Width, X-Frame-Height, X-Frame-Seq",
-                        )
-                        .body(data)
-                        .unwrap()
-                }
-                None => tauri::http::Response::builder()
-                    .status(204)
-                    .header("Access-Control-Allow-Origin", "*")
-                    .body(Vec::new())
-                    .unwrap(),
-            }
+                    _ => empty(),
+                };
+                responder.respond(response);
+            });
         })
         .manage(AppState {
             apps: Mutex::new(Vec::new()),
@@ -174,6 +169,10 @@ pub fn run() {
             commands::start_bg_capture,
             commands::stop_bg_capture,
             commands::set_capture_fps,
+            commands::ack_shared_frame_buffer,
+            commands::request_shared_frame_buffer,
+            commands::glass_backend,
+            commands::set_native_glass_params,
         ])
         .setup(|app| {
             let Some(window) = app.get_webview_window("main") else {
@@ -250,6 +249,27 @@ pub fn run() {
             // 4. Configure System Tray
             setup_tray(app)?;
 
+            // 4.5. Window chrome, capture exclusion and the native glass layer,
+            // all before the window is first shown.
+            // DWMWCP_DONOTROUND: the glass shader shapes the corners itself.
+            // DwmExtendFrameIntoClientArea is NOT used (causes caption buttons
+            // on borderless windows).
+            #[cfg(target_os = "windows")]
+            {
+                remove_dwm_border(&window);
+                exclude_from_capture(&window);
+                let params = native_glass::GlassParams::from_settings(
+                    &settings.glass_settings,
+                    &settings.theme,
+                );
+                match native_glass::init(&window, params) {
+                    Ok(()) => eprintln!("[FromZero] ✓ Native glass layer attached"),
+                    Err(e) => {
+                        eprintln!("[FromZero] Native glass unavailable, using WebGL glass: {e}")
+                    }
+                }
+            }
+
             // 5. Silent Boot/Tray Boot Implementation
             let args: Vec<String> = std::env::args().collect();
             let is_autostart = args.iter().any(|arg| arg == "--autostart");
@@ -261,17 +281,6 @@ pub fn run() {
                 eprintln!(
                     "[FromZero] Booted silently via autostart. Window remains hidden in tray."
                 );
-            }
-
-            // 6. DWM Acrylic (desktop blur) + native rounding.
-            // DWM Acrylic is the only way to blur the desktop behind a transparent WebView2 window.
-            // DWMWCP_ROUND prevents sharp-corner artifacts from the Acrylic material.
-            // DwmExtendFrameIntoClientArea is NOT used (causes caption buttons on borderless windows).
-
-            #[cfg(target_os = "windows")]
-            {
-                remove_dwm_border(&window);
-                exclude_from_capture(&window);
             }
 
             eprintln!("[FromZero] ✓ Setup complete");
