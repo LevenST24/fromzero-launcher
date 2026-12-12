@@ -51,10 +51,45 @@ pub struct GlassSettings {
     pub tint_strength: f64,
     #[serde(default = "default_bevel_mode")]
     pub bevel_mode: bool,
+    /// Version of the glass look the visual parameters were tuned for.
+    /// Missing (0) = settings saved before the v0.3 shader rewrite.
+    #[serde(default)]
+    pub style_version: u32,
+}
+
+/// Bump when the shader changes enough that old visual parameters no longer
+/// make sense; `migrate_style` then resets them to the new defaults while
+/// keeping layout preferences.
+pub const GLASS_STYLE_VERSION: u32 = 2;
+
+impl GlassSettings {
+    /// Reset the optical parameters of settings tuned for an older shader.
+    /// Layout (search bar, results height, corner radius) and FPS are kept.
+    pub fn migrate_style(&mut self) {
+        if self.style_version >= GLASS_STYLE_VERSION {
+            return;
+        }
+        let d = GlassSettings::default();
+        self.glass_blur = d.glass_blur;
+        self.strength = d.strength;
+        self.chroma = d.chroma;
+        self.squircle_n = d.squircle_n;
+        self.edge_hl = d.edge_hl;
+        self.specular = d.specular;
+        self.fresnel = d.fresnel;
+        self.z_radius = d.z_radius;
+        self.opacity = d.opacity;
+        self.distortion = d.distortion;
+        self.saturation = d.saturation;
+        self.brightness = d.brightness;
+        self.tint_strength = d.tint_strength;
+        self.bevel_mode = d.bevel_mode;
+        self.style_version = GLASS_STYLE_VERSION;
+    }
 }
 
 fn default_glass_blur() -> i32 {
-    20
+    10
 }
 fn default_glass_fps() -> i32 {
     60
@@ -63,7 +98,7 @@ fn default_strength() -> i32 {
     28
 }
 fn default_chroma() -> f64 {
-    0.05
+    0.12
 }
 fn default_squircle_n() -> f64 {
     4.5
@@ -79,10 +114,10 @@ fn default_results_height() -> i32 {
 }
 
 fn default_edge_hl() -> f64 {
-    0.05
+    0.60
 }
 fn default_specular() -> f64 {
-    0.50
+    0.60
 }
 fn default_fresnel() -> f64 {
     1.00
@@ -91,7 +126,7 @@ fn default_corner_radius() -> f64 {
     30.0
 }
 fn default_z_radius() -> f64 {
-    100.0
+    36.0
 }
 fn default_opacity() -> f64 {
     1.00
@@ -106,13 +141,13 @@ fn default_distortion() -> f64 {
     0.00
 }
 fn default_saturation() -> f64 {
-    0.00
+    0.15
 }
 fn default_brightness() -> f64 {
-    -0.20
+    -0.12
 }
 fn default_tint_strength() -> f64 {
-    0.20
+    0.15
 }
 fn default_bevel_mode() -> bool {
     false
@@ -142,6 +177,7 @@ impl Default for GlassSettings {
             brightness: default_brightness(),
             tint_strength: default_tint_strength(),
             bevel_mode: default_bevel_mode(),
+            style_version: GLASS_STYLE_VERSION,
         }
     }
 }
@@ -221,6 +257,7 @@ pub fn load_settings(app_handle: &AppHandle) -> Settings {
                 if let Ok(mut settings) = serde_json::from_str::<Settings>(&content) {
                     settings.glass_settings.glass_fps =
                         settings.glass_settings.glass_fps.clamp(15, 60);
+                    settings.glass_settings.migrate_style();
                     if settings.shortcut == "Shift+Q" {
                         settings.shortcut = default_shortcut();
                     }
@@ -276,7 +313,11 @@ pub fn save_settings(app_handle: &AppHandle, settings: &Settings) -> Result<(), 
     use std::io::Write;
 
     if let Some(path) = get_settings_path(app_handle) {
-        let content = serde_json::to_string_pretty(settings)
+        // The frontend does not round-trip style_version; anything it saves
+        // was edited against the current shader.
+        let mut settings = settings.clone();
+        settings.glass_settings.style_version = GLASS_STYLE_VERSION;
+        let content = serde_json::to_string_pretty(&settings)
             .map_err(|e| format!("Failed to serialize settings: {}", e))?;
 
         let mut tmp_path = path.clone();
@@ -374,6 +415,30 @@ mod tests {
         assert_eq!(settings.shortcut, "Ctrl+Alt+Space");
         assert_eq!(settings.theme, "dark");
         assert!(!settings.autostart);
+    }
+
+    #[test]
+    fn test_glass_style_migration_resets_optics_keeps_layout() {
+        let json = r#"{"glass_settings": {"z_radius": 100.0, "edge_hl": 0.05, "search_height": 52, "corner_radius": 24.0}}"#;
+        let mut settings: Settings = serde_json::from_str(json).unwrap();
+        assert_eq!(settings.glass_settings.style_version, 0);
+        settings.glass_settings.migrate_style();
+        let g = &settings.glass_settings;
+        assert_eq!(g.style_version, GLASS_STYLE_VERSION);
+        assert_eq!(g.z_radius, default_z_radius());
+        assert_eq!(g.edge_hl, default_edge_hl());
+        assert_eq!(g.search_height, 52);
+        assert_eq!(g.corner_radius, 24.0);
+    }
+
+    #[test]
+    fn test_glass_style_current_version_untouched() {
+        let mut g = GlassSettings {
+            z_radius: 80.0,
+            ..GlassSettings::default()
+        };
+        g.migrate_style();
+        assert_eq!(g.z_radius, 80.0);
     }
 
     #[test]

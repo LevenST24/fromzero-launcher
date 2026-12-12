@@ -19,6 +19,12 @@ async fn restart_capture_for_window(app_handle: &AppHandle) -> Result<(), String
     let size = window.outer_size().map_err(|e| e.to_string())?;
     let scale = window.scale_factor().unwrap_or(1.0);
     let pad_phys = (40.0 * scale).round() as u32; // 40 CSS px padding
+    #[cfg(target_os = "windows")]
+    crate::shared_frame::ensure_for_window(
+        &window,
+        size.width + 2 * pad_phys,
+        size.height + 2 * pad_phys,
+    );
     let window_for_capture = window.clone();
     let capture_epoch = crate::capture::lifecycle_epoch();
     tokio::task::spawn_blocking(move || {
@@ -179,8 +185,7 @@ pub async fn scan_apps(
         tokio::spawn(async move {
             let app_handle_bg_clone = app_handle_bg.clone();
             let apps_now =
-                tokio::task::spawn_blocking(move || indexer::scan_all(&app_handle_bg_clone))
-                    .await;
+                tokio::task::spawn_blocking(move || indexer::scan_all(&app_handle_bg_clone)).await;
 
             if let Ok(new_apps) = apps_now {
                 // Compare against the in-memory cache to avoid holding a deep copy
@@ -495,6 +500,12 @@ pub fn show_and_focus_window(window: &tauri::WebviewWindow) {
     if let (Ok(pos), Ok(size)) = (window.outer_position(), window.outer_size()) {
         let scale = window.scale_factor().unwrap_or(1.0);
         let pad_phys = (40.0 * scale).round() as u32;
+        #[cfg(target_os = "windows")]
+        crate::shared_frame::ensure_for_window(
+            window,
+            size.width + 2 * pad_phys,
+            size.height + 2 * pad_phys,
+        );
         let window_for_capture = window.clone();
         let capture_epoch = crate::capture::lifecycle_epoch();
         std::thread::spawn(move || {
@@ -1090,6 +1101,13 @@ pub async fn stop_bg_capture() -> Result<(), String> {
     })
     .await
     .map_err(|e| e.to_string())
+}
+
+/// The page confirms it received the zero-copy frame buffer with this id;
+/// from now on the capture thread writes frames there.
+#[tauri::command]
+pub fn ack_shared_frame_buffer(id: u32) {
+    crate::shared_frame::acknowledge(id);
 }
 
 #[tauri::command]

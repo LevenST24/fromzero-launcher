@@ -29,6 +29,7 @@ import {
   applyVisualSettings,
   setGlassFps,
   debouncedSetCaptureFps,
+  requestGlassRedraw,
 } from "./glass.js";
 
 let backupGlassSettings = null;
@@ -136,6 +137,7 @@ function syncSlidersToConfig(config) {
 
 export function applyTheme(theme) {
   document.documentElement.setAttribute("data-theme", theme);
+  requestGlassRedraw();
 }
 
 function switchTab(tab) {

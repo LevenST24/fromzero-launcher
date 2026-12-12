@@ -1,5 +1,10 @@
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use windows::Win32::Graphics::Direct3D11::{
+    ID3D11Device, ID3D11Texture2D, D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE,
+    D3D11_MAP_READ, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows_capture::{
     capture::{Context, GraphicsCaptureApiHandler},
     frame::Frame,
@@ -42,14 +47,109 @@ fn control_slot() -> &'static Mutex<Option<CaptureCtrl>> {
     CONTROL.get_or_init(|| Mutex::new(None))
 }
 
-pub struct CaptureHandler;
+/// Persistent CPU-readable copy target. windows-capture's `buffer_crop`
+/// allocates a new staging texture for every frame; reusing one avoids a
+/// D3D11 allocation per frame on the capture thread.
+struct Staging {
+    texture: ID3D11Texture2D,
+    w: u32,
+    h: u32,
+}
+
+pub struct CaptureHandler {
+    staging: Option<Staging>,
+}
+
+impl CaptureHandler {
+    /// Copy the crop region of `frame` into a staging texture, map it, and hand
+    /// the row-pitched pixels to `sink`.
+    fn read_crop(
+        &mut self,
+        frame: &Frame,
+        crop: (u32, u32, u32, u32),
+        sink: impl FnOnce(&[u8], u32, u32, usize),
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let (x0, y0, x1, y1) = crop;
+        let (fw, fh) = (frame.width(), frame.height());
+        let x1 = x1.min(fw);
+        let y1 = y1.min(fh);
+        if x1 <= x0 || y1 <= y0 {
+            return Ok(());
+        }
+        let (w, h) = (x1 - x0, y1 - y0);
+
+        // SAFETY: the texture belongs to the live frame; device/context are
+        // the ones windows-capture created it with.
+        unsafe {
+            let src = frame.as_raw_texture();
+            let device: ID3D11Device = src.GetDevice()?;
+            let context = device.GetImmediateContext()?;
+
+            let reuse = matches!(&self.staging, Some(s) if s.w == w && s.h == h);
+            if !reuse {
+                let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+                src.GetDesc(&mut src_desc);
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: w,
+                    Height: h,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: src_desc.Format,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_STAGING,
+                    BindFlags: 0,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                    MiscFlags: 0,
+                };
+                let mut tex = None;
+                device.CreateTexture2D(&desc, None, Some(&mut tex))?;
+                let texture = tex.ok_or("CreateTexture2D returned null")?;
+                self.staging = Some(Staging { texture, w, h });
+            }
+            let staging = &self.staging.as_ref().ok_or("staging missing")?.texture;
+
+            let region = D3D11_BOX {
+                left: x0,
+                top: y0,
+                front: 0,
+                right: x1,
+                bottom: y1,
+                back: 1,
+            };
+            context.CopySubresourceRegion(staging, 0, 0, 0, 0, src, 0, Some(&region));
+
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            let pitch = mapped.RowPitch as usize;
+            let data = std::slice::from_raw_parts(mapped.pData as *const u8, pitch * h as usize);
+            sink(data, w, h, pitch);
+            context.Unmap(staging, 0);
+        }
+        Ok(())
+    }
+}
+
+/// Copy `h` rows of `w` RGBA pixels from a pitched source into a packed slice.
+fn copy_rows(dst: &mut [u8], src: &[u8], w: u32, h: u32, pitch: usize) {
+    let row = w as usize * 4;
+    if pitch == row {
+        dst.copy_from_slice(&src[..row * h as usize]);
+        return;
+    }
+    for (y, out) in dst.chunks_exact_mut(row).take(h as usize).enumerate() {
+        out.copy_from_slice(&src[y * pitch..y * pitch + row]);
+    }
+}
 
 impl GraphicsCaptureApiHandler for CaptureHandler {
     type Flags = ();
     type Error = Box<dyn std::error::Error + Send + Sync>;
 
     fn new(_ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
-        Ok(Self)
+        Ok(Self { staging: None })
     }
 
     fn on_frame_arrived(
@@ -60,36 +160,36 @@ impl GraphicsCaptureApiHandler for CaptureHandler {
         let Ok(crop) = CROP.lock() else {
             return Ok(());
         };
-        let (x0, y0, x1, y1) = *crop;
-        drop(crop);
+        let crop = *crop;
 
-        let mut cropped = frame.buffer_crop(x0, y0, x1, y1)?;
-        let bytes = cropped.as_nopadding_buffer()?;
+        self.read_crop(frame, crop, |src, w, h, pitch| {
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed) + 1;
 
-        let src_w = x1 - x0;
-        let src_h = y1 - y0;
+            // Fast path: write straight into the page-visible shared buffer.
+            if crate::shared_frame::publish_with(w, h, seq, |dst| copy_rows(dst, src, w, h, pitch))
+            {
+                return;
+            }
 
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed) + 1;
-
-        let Ok(mut slot) = LATEST_FRAME.lock() else {
-            return Ok(());
-        };
-        // Reclaim the previous frame's buffer if nobody else holds it,
-        // reusing its capacity instead of allocating ~1MB per frame.
-        let mut buf = slot
-            .take()
-            .and_then(|old| Arc::try_unwrap(old.data).ok())
-            .unwrap_or_default();
-        buf.clear();
-        buf.extend_from_slice(bytes);
-
-        *slot = Some(FrameData {
-            w: src_w,
-            h: src_h,
-            seq,
-            data: Arc::new(buf),
-        });
-        Ok(())
+            // Fallback: keep the latest frame for the bgframe:// protocol.
+            let Ok(mut slot) = LATEST_FRAME.lock() else {
+                return;
+            };
+            // Reclaim the previous frame's buffer if nobody else holds it,
+            // reusing its capacity instead of allocating per frame.
+            let mut buf = slot
+                .take()
+                .and_then(|old| Arc::try_unwrap(old.data).ok())
+                .unwrap_or_default();
+            buf.resize(w as usize * h as usize * 4, 0);
+            copy_rows(&mut buf, src, w, h, pitch);
+            *slot = Some(FrameData {
+                w,
+                h,
+                seq,
+                data: Arc::new(buf),
+            });
+        })
     }
 
     fn on_closed(&mut self) -> Result<(), Self::Error> {
@@ -132,6 +232,7 @@ fn stop_session() {
     if let Ok(mut frame) = LATEST_FRAME.lock() {
         *frame = None;
     }
+    crate::shared_frame::clear();
 }
 
 /// Start graphics capture on the primary monitor.

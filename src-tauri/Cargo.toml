@@ -31,6 +31,17 @@ zip = { version = "8.6.0", default-features = false, features = ["deflate"] }
 # List-only 7z preview; defaults pull compress/util we don't need for headers
 sevenz-rust2 = { version = "0.21.3", default-features = false }
 
+[target.'cfg(windows)'.dependencies]
+# Zero-copy capture -> webview frame transport (ICoreWebView2SharedBuffer) and
+# a reusable D3D11 staging texture. Versions must match the ones tauri/wry and
+# windows-capture already link (webview2-com 0.38 / windows 0.61).
+webview2-com = "0.38"
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi_Common",
+] }
+
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-global-shortcut = "2"
 tauri-plugin-single-instance = "2"

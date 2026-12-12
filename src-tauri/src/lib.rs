@@ -4,6 +4,7 @@ mod dwm;
 mod indexer;
 mod preview;
 mod settings;
+mod shared_frame;
 
 use crate::commands::AppState;
 use std::sync::Mutex;
@@ -99,56 +100,48 @@ pub fn run() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec!["--autostart"]),
         ))
-        .register_uri_scheme_protocol("bgframe", |_app, _request| {
-            let since_seq: Option<u64> = _request.uri().query().and_then(|q| {
+        // Fallback frame transport (used only until the page has received the
+        // zero-copy shared buffer, or on WebView2 runtimes without it).
+        // Asynchronous so the multi-MB body copy never blocks the UI thread.
+        .register_asynchronous_uri_scheme_protocol("bgframe", |_ctx, request, responder| {
+            let since_seq: Option<u64> = request.uri().query().and_then(|q| {
                 q.split('&')
                     .find(|pair| pair.starts_with("since="))
                     .and_then(|pair| pair.split('=').nth(1))
                     .and_then(|val| val.parse::<u64>().ok())
             });
-
-            let frame_opt = {
-                crate::capture::LATEST_FRAME
+            tauri::async_runtime::spawn_blocking(move || {
+                let empty = || {
+                    tauri::http::Response::builder()
+                        .status(204)
+                        .header("Access-Control-Allow-Origin", "*")
+                        .body(Vec::new())
+                        .unwrap()
+                };
+                let frame_opt = crate::capture::LATEST_FRAME
                     .lock()
                     .ok()
-                    .and_then(|guard| guard.clone())
-            };
-
-            if let Some(since) = since_seq {
-                if let Some(ref f) = frame_opt {
-                    if f.seq <= since {
-                        return tauri::http::Response::builder()
-                            .status(204)
+                    .and_then(|guard| guard.clone());
+                let response = match frame_opt {
+                    Some(f) if since_seq.map_or(true, |since| f.seq > since) => {
+                        tauri::http::Response::builder()
+                            .header("Content-Type", "application/octet-stream")
+                            .header("Cache-Control", "no-store")
+                            .header("X-Frame-Width", f.w.to_string())
+                            .header("X-Frame-Height", f.h.to_string())
+                            .header("X-Frame-Seq", f.seq.to_string())
                             .header("Access-Control-Allow-Origin", "*")
-                            .body(Vec::new())
-                            .unwrap();
+                            .header(
+                                "Access-Control-Expose-Headers",
+                                "X-Frame-Width, X-Frame-Height, X-Frame-Seq",
+                            )
+                            .body((*f.data).clone())
+                            .unwrap()
                     }
-                }
-            }
-
-            match frame_opt {
-                Some(f) => {
-                    let data = (*f.data).clone();
-                    tauri::http::Response::builder()
-                        .header("Content-Type", "application/octet-stream")
-                        .header("Cache-Control", "no-store")
-                        .header("X-Frame-Width", f.w.to_string())
-                        .header("X-Frame-Height", f.h.to_string())
-                        .header("X-Frame-Seq", f.seq.to_string())
-                        .header("Access-Control-Allow-Origin", "*")
-                        .header(
-                            "Access-Control-Expose-Headers",
-                            "X-Frame-Width, X-Frame-Height, X-Frame-Seq",
-                        )
-                        .body(data)
-                        .unwrap()
-                }
-                None => tauri::http::Response::builder()
-                    .status(204)
-                    .header("Access-Control-Allow-Origin", "*")
-                    .body(Vec::new())
-                    .unwrap(),
-            }
+                    _ => empty(),
+                };
+                responder.respond(response);
+            });
         })
         .manage(AppState {
             apps: Mutex::new(Vec::new()),
@@ -174,6 +167,7 @@ pub fn run() {
             commands::start_bg_capture,
             commands::stop_bg_capture,
             commands::set_capture_fps,
+            commands::ack_shared_frame_buffer,
         ])
         .setup(|app| {
             let Some(window) = app.get_webview_window("main") else {
