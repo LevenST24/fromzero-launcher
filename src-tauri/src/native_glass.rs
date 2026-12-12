@@ -1,0 +1,1313 @@
+//! Native liquid glass (Windows).
+//!
+//! The page inside the WebView cannot see what is behind its own window, so
+//! the WebGL glass has to be fed screen captures through the CPU (staging
+//! readback, shared memory, texture upload, Chromium's compositor). That puts
+//! it several frames behind the desktop. This module draws the glass natively
+//! instead:
+//!
+//! * A DirectComposition visual is attached to the launcher window *below*
+//!   the WebView2 child window and shows a premultiplied-alpha surface.
+//! * The flat face of the glass is left transparent. DWM composes the real
+//!   desktop through it in the same frame, so it has no latency at all; the
+//!   shader only lays a flat tint and light over it, like a sheet of glass on
+//!   a screen. (The tint follows the average brightness behind the window, so
+//!   the launcher's text stays readable over white pages.)
+//! * Only the curved rim, where real glass bends light, needs the pixels
+//!   behind the window. They come from Windows.Graphics.Capture on our own
+//!   D3D11 device; each new frame is drawn by the GPU straight from the
+//!   capture texture and committed immediately, so the rim trails the desktop
+//!   by one refresh (measured: 4.25 ms on a 240 Hz panel, p95 4.5 ms).
+//! * Frames identical to the one on screen (the capture re-delivers the
+//!   desktop after each update of our own layer) are detected on the GPU and
+//!   skipped, so a still screen costs no drawing at all.
+//!
+//! The launcher window (including this visual) is excluded from capture, so
+//! the glass never sees itself. A DirectComposition surface is used rather
+//! than a swap chain: there is no Present call, so FPS overlays that hook
+//! Present (RivaTuner/Afterburner) do not paint themselves onto the launcher.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+use serde::Deserialize;
+use windows::core::{Interface, PCSTR};
+use windows::Foundation::{TimeSpan, TypedEventHandler};
+use windows::Graphics::Capture::{
+    Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+};
+use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+use windows::Graphics::DirectX::DirectXPixelFormat;
+use windows::Graphics::SizeInt32;
+use windows::Win32::Foundation::{HMODULE, HWND, POINT, RECT};
+use windows::Win32::Graphics::Direct3D::Fxc::{D3DCompile, D3DCOMPILE_OPTIMIZATION_LEVEL3};
+use windows::Win32::Graphics::Direct3D::{
+    ID3DBlob, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_10_0,
+    D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+    D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11CreateDevice, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
+    ID3D11PixelShader, ID3D11Query, ID3D11RenderTargetView, ID3D11SamplerState,
+    ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader, D3D11_ASYNC_GETDATA_DONOTFLUSH,
+    D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX,
+    D3D11_BUFFER_DESC, D3D11_COMPARISON_NEVER, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_QUERY_DESC, D3D11_QUERY_OCCLUSION,
+    D3D11_RESOURCE_MISC_GENERATE_MIPS, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+    D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT, D3D11_VIEWPORT,
+};
+use windows::Win32::Graphics::DirectComposition::{
+    DCompositionCreateDevice2, IDCompositionDesktopDevice, IDCompositionSurface,
+    IDCompositionTarget, IDCompositionVisual2,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8_UNORM,
+    DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1,
+};
+use windows::Win32::Graphics::Gdi::{
+    ClientToScreen, GetMonitorInfoW, MonitorFromWindow, HMONITOR, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST,
+};
+use windows::Win32::System::Com::CoIncrementMTAUsage;
+use windows::Win32::System::WinRT::Direct3D11::{
+    CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
+};
+use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+
+/// Captured pixels kept around the window: the rim samples up to ~45 px
+/// inward and the light blur a few px further.
+const MARGIN: i32 = 96;
+const CAPTURE_FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
+const POOL_BUFFERS: i32 = 2;
+
+// =============================================
+// Parameters (sent by the settings UI)
+// =============================================
+
+/// Glass look, mirroring the frontend's `glassSettings` (camelCase keys) plus
+/// the theme. Unknown keys (layout, FPS) are ignored.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct GlassParams {
+    pub glass_blur: f32,
+    pub strength: f32,
+    pub chroma: f32,
+    pub squircle_n: f32,
+    pub edge_hl: f32,
+    pub specular: f32,
+    pub fresnel: f32,
+    pub corner_radius: f32,
+    pub z_radius: f32,
+    pub opacity: f32,
+    pub shadow_opacity: f32,
+    pub shadow_spread: f32,
+    pub distortion: f32,
+    pub saturation: f32,
+    pub brightness: f32,
+    pub tint_strength: f32,
+    pub bevel_mode: bool,
+    pub dark: bool,
+}
+
+impl GlassParams {
+    pub fn from_settings(g: &crate::settings::GlassSettings, theme: &str) -> Self {
+        Self {
+            glass_blur: g.glass_blur as f32,
+            strength: g.strength as f32,
+            chroma: g.chroma as f32,
+            squircle_n: g.squircle_n as f32,
+            edge_hl: g.edge_hl as f32,
+            specular: g.specular as f32,
+            fresnel: g.fresnel as f32,
+            corner_radius: g.corner_radius as f32,
+            z_radius: g.z_radius as f32,
+            opacity: g.opacity as f32,
+            shadow_opacity: g.shadow_opacity as f32,
+            shadow_spread: g.shadow_spread as f32,
+            distortion: g.distortion as f32,
+            saturation: g.saturation as f32,
+            brightness: g.brightness as f32,
+            tint_strength: g.tint_strength as f32,
+            bevel_mode: g.bevel_mode,
+            dark: theme != "light",
+        }
+    }
+}
+
+impl Default for GlassParams {
+    fn default() -> Self {
+        Self::from_settings(&crate::settings::GlassSettings::default(), "dark")
+    }
+}
+
+/// Shader constants; layout must match `cbuffer Glass` (16-byte rows).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Constants {
+    res: [f32; 2],
+    src_origin: [f32; 2],
+    src_size: [f32; 2],
+    center: [f32; 2],
+    size: [f32; 2],
+    radius: f32,
+    squircle: f32,
+    bezel: f32,
+    px: f32,
+    refract: f32,
+    chroma: f32,
+    edge_hl: f32,
+    spec: f32,
+    fresnel: f32,
+    distort: f32,
+    sat: f32,
+    bright: f32,
+    tint: f32,
+    bevel: f32,
+    dark: f32,
+    has_frame: f32,
+    blur: f32,
+    opacity: f32,
+    shadow_alpha: f32,
+    shadow_spread: f32,
+    shadow_off_y: f32,
+    top_mip: f32,
+    target_off: [f32; 2],
+    adapt: f32,
+    _pad1: f32,
+}
+
+// =============================================
+// HLSL
+// =============================================
+
+/// Counts the pixels in which two copies of the backdrop differ (each one
+/// that differs survives the discard and is counted by an occlusion query).
+const COMPARE_SHADER: &str = r#"
+Texture2D<float4> gA : register(t0);
+Texture2D<float4> gB : register(t1);
+float4 PSCompare(float4 pos : SV_Position) : SV_Target
+{
+    int3 p = int3(int2(pos.xy), 0);
+    float3 d = abs(gA.Load(p).rgb - gB.Load(p).rgb);
+    if (max(d.r, max(d.g, d.b)) < 0.5 / 255.0)
+        discard;
+    return float4(1.0, 1.0, 1.0, 1.0);
+}
+"#;
+
+const SHADER: &str = r#"
+Texture2D<float4> gSrc : register(t0);
+SamplerState gSamp : register(s0);
+
+cbuffer Glass : register(b0)
+{
+    float2 gRes;
+    float2 gSrcOrigin;   // client (0,0) in source-texture pixels
+    float2 gSrcSize;
+    float2 gCenter;      // panel centre (client px)
+    float2 gSize;        // panel size
+    float gRadius;
+    float gSquircle;
+    float gBezel;        // width of the curved rim
+    float gPx;           // physical px per CSS px
+    float gRefract;
+    float gChroma;
+    float gEdgeHL;
+    float gSpec;
+    float gFresnel;
+    float gDistort;
+    float gSat;
+    float gBright;
+    float gTint;
+    float gBevel;
+    float gDark;
+    float gHasFrame;     // 0 until the first capture frame arrives
+    float gBlur;         // px
+    float gOpacity;
+    float gShadowAlpha;
+    float gShadowSpread;
+    float gShadowOffY;
+    float gTopMip;       // mip level of the source copy that is 1x1 (its average)
+    float2 gTargetOff;   // where this update lands inside the surface texture
+    float gAdapt;        // 0..1: dim/lift the body tone to keep the UI readable
+    float gPad1;
+};
+
+struct VSOut { float4 pos : SV_Position; };
+
+VSOut VSMain(uint id : SV_VertexID)
+{
+    VSOut o;
+    float2 uv = float2((id << 1) & 2, id & 2);
+    o.pos = float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+    return o;
+}
+
+static const float IOR = 1.5;
+
+// Rounded rectangle whose corners are superellipses of exponent n.
+float sdSquircleRect(float2 p, float2 b, float r, float n)
+{
+    float2 q = abs(p) - b + r;
+    float2 m = max(q, 0.0) / max(r, 1e-3);
+    float corner = pow(pow(m.x, n) + pow(m.y, n), 1.0 / n) * r;
+    return min(max(q.x, q.y), 0.0) + corner - r;
+}
+
+float shapeSDF(float2 px)
+{
+    float2 h = gSize * 0.5;
+    float r = min(gRadius, min(h.x, h.y));
+    return sdSquircleRect(px - gCenter, h, r, max(gSquircle, 2.0));
+}
+
+// Same outline with corners at least `rmin` round. Its gradient gives the rim
+// normals: where the rim is wider than the corner radius, the true outline's
+// inner offset has a crease, and normals taken from it would swirl.
+float normalSDF(float2 px, float rmin)
+{
+    float2 h = gSize * 0.5;
+    float r = min(max(gRadius, rmin), min(h.x, h.y));
+    return sdSquircleRect(px - gCenter, h, r, max(gSquircle, 2.0));
+}
+
+float hash21(float2 p)
+{
+    p = frac(p * float2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return frac(p.x * p.y);
+}
+
+float valueNoise(float2 p)
+{
+    float2 i = floor(p);
+    float2 f = frac(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return lerp(lerp(hash21(i), hash21(i + float2(1, 0)), f.x),
+                lerp(hash21(i + float2(0, 1)), hash21(i + float2(1, 1)), f.x), f.y);
+}
+
+float3 sampleSrc(float2 px)
+{
+    return gSrc.SampleLevel(gSamp, (px + gSrcOrigin) / gSrcSize, 0).rgb;
+}
+
+// Light 5-tap disc of radius r: keeps the strongly bent rim from shimmering.
+float3 sampleGlass(float2 px, float r)
+{
+    if (r < 0.3) return sampleSrc(px);
+    return (sampleSrc(px) * 2.0
+          + sampleSrc(px + float2( r,        r * 0.5))
+          + sampleSrc(px + float2(-r,       -r * 0.5))
+          + sampleSrc(px + float2( r * 0.5, -r))
+          + sampleSrc(px + float2(-r * 0.5,  r))) / 6.0;
+}
+
+// Lateral displacement (px) of the ray leaving the glass at this point.
+float2 refractOffset(float3 N, float ior, float depth)
+{
+    float3 T = refract(float3(0.0, 0.0, -1.0), N, 1.0 / ior);
+    return T.xy / max(-T.z, 0.25) * depth;
+}
+
+// Composite a flat layer (colour c, coverage a) over premultiplied (P, A).
+void over(inout float3 P, inout float A, float3 c, float a)
+{
+    P = c * a + P * (1.0 - a);
+    A = a + A * (1.0 - a);
+}
+
+float4 PSMain(VSOut i) : SV_Target
+{
+    float2 px = i.pos.xy - gTargetOff;
+
+
+    float sdf = shapeSDF(px);
+    float aa = 0.75 * gPx;
+
+    // Outside the panel: optional drop shadow.
+    if (sdf > aa)
+    {
+        float s = max(shapeSDF(px - float2(0.0, gShadowOffY)), 0.0);
+        float spread = max(gShadowSpread, 1.0);
+        return float4(0, 0, 0, exp(-s * s / (spread * spread)) * 0.6 * gShadowAlpha);
+    }
+
+    float mask = saturate(0.5 - sdf / aa);
+    float d = max(-sdf, 0.0);                // distance to the rim, inward
+    float2 halfSize = gSize * 0.5;
+
+    // Surface profile (height falls off towards the rim).
+    // Bezel: a band of width W whose slope eases in as (1-t)^2 — zero slope
+    // and zero curvature where it meets the flat face, ~60 degrees at the rim.
+    // The slope is bounded so the refracted image is compressed smoothly
+    // instead of folding over itself, as a real bevel this shallow would.
+    // Dome: one plano-convex lens over the whole panel.
+    float W, t, slope;
+    if (gBevel < 0.5)
+    {
+        W = max(gBezel, 2.0);
+        t = saturate(d / W);
+        slope = 1.8 * (1.0 - t) * (1.0 - t);
+    }
+    else
+    {
+        W = min(halfSize.x, halfSize.y);
+        t = saturate(d / W);
+        slope = 1.2 * (1.0 - t) * (1.0 - t);
+    }
+    // The outermost ~2 px turn down steeply (the polished edge): a thin line
+    // that catches the light.
+    float lip = exp(-d / (1.5 * gPx));
+
+    // Outward rim normal (SDF gradient); only needed near the rim.
+    float2 n2 = float2(0.0, -1.0);
+    if (slope > 1e-3 || d < 12.0 * gPx)
+    {
+        float rn = W * 1.25;
+        float2 g = float2(normalSDF(px + float2(1, 0), rn) - normalSDF(px - float2(1, 0), rn),
+                          normalSDF(px + float2(0, 1), rn) - normalSDF(px - float2(0, 1), rn));
+        n2 = g / max(length(g), 1e-4);
+    }
+    float3 Nr = normalize(float3(n2 * slope, 1.0));              // refraction
+    float3 N = normalize(float3(n2 * (slope + 3.0 * lip), 1.0)); // reflection
+
+    // ---- Refracted layer -------------------------------------------------
+    // Snell refraction through the surface onto the desktop plane `depth`
+    // below. Drawn only where the surface visibly bends light: where the bend
+    // drops below a pixel the coverage fades out and DWM's own, zero-latency
+    // view of the desktop shows through instead of the captured copy.
+    float depth = W * gRefract * 1.2;
+    float2 off = refractOffset(Nr, IOR, depth);
+    if (gDistort > 0.0)
+    {
+        float2 np = px / (6.0 * gPx);
+        off += (float2(valueNoise(np), valueNoise(np + 17.3)) - 0.5) * gDistort * 120.0 * gPx;
+    }
+    float bend = length(off);
+    float w = gHasFrame * smoothstep(0.35, 1.6, bend);
+    // Softening and colour boost grow with the bend, so where the rim meets
+    // the flat face the copy matches the live desktop next to it (no seam).
+    float grow = smoothstep(1.6, 12.0 * gPx, bend);
+
+    float3 P = 0.0;
+    float A = 0.0;
+    if (w > 0.002)
+    {
+        float r = gBlur * grow;
+        float3 col;
+        if (gChroma > 0.001)
+        {
+            float dI = gChroma * 0.1;   // default 0.012: dense flint glass
+            float2 noise = off - refractOffset(Nr, IOR, depth);
+            float2 offR = refractOffset(Nr, IOR * (1.0 - dI), depth) + noise;
+            float2 offB = refractOffset(Nr, IOR * (1.0 + dI), depth) + noise;
+            col = float3(sampleGlass(px + offR, r).r, sampleGlass(px + off, r).g, sampleGlass(px + offB, r).b);
+        }
+        else
+        {
+            col = sampleGlass(px + off, r);
+        }
+        float lum = dot(col, float3(0.2126, 0.7152, 0.0722));
+        col = saturate(lerp(lum.xxx, col, 1.0 + gSat * grow));
+        P = col * w;
+        A = w;
+    }
+
+    // ---- Body tone: flat layers over the rim and the clear face alike -----
+    // The face itself stays clear (DWM shows the live desktop through it);
+    // only its overall tone follows what is behind, one frame late, which is
+    // invisible for a tone: over bright pages the dark theme dims just enough
+    // for white text to stay readable, and the light theme lifts dark ones.
+    float dimA = saturate(-gBright);
+    float liftA = saturate(gBright) * 0.6;
+    if (gHasFrame > 0.5 && gAdapt > 0.0)
+    {
+        float3 avg = gSrc.SampleLevel(gSamp, float2(0.5, 0.5), gTopMip).rgb;
+        float lumAvg = dot(avg, float3(0.2126, 0.7152, 0.0722));
+        if (gDark > 0.5)
+            dimA = max(dimA, saturate(1.0 - 0.42 / max(lumAvg, 1e-3)) * gAdapt);
+        else
+            liftA = max(liftA, saturate((0.62 - lumAvg) / max(1.0 - lumAvg, 1e-3)) * gAdapt);
+    }
+    over(P, A, float3(0, 0, 0), dimA);
+    over(P, A, float3(1, 1, 1), liftA);
+    float3 tintC = gDark > 0.5 ? float3(0.06, 0.11, 0.22) : float3(0.80, 0.89, 1.0);
+    over(P, A, tintC, saturate(gTint) * 0.4);
+
+    // ---- Lighting ----------------------------------------------------------
+    float2 L2 = normalize(float2(-0.55, -0.85));   // key light, upper left
+    float facing = dot(n2, L2);
+    float bezelMask = 1.0 - smoothstep(0.0, 1.0, t);
+
+    // Fresnel: grazing parts of the rim reflect a soft sky/ground gradient;
+    // the face reflects the physical ~4% of it.
+    float cosT = saturate(N.z);
+    float F = 0.04 + 0.96 * pow(1.0 - cosT, 5.0);
+    float3 R = reflect(float3(0.0, 0.0, -1.0), N);
+    float sky = saturate(0.5 - R.y * 0.8);
+    float3 env = lerp(float3(0.10, 0.11, 0.13), float3(0.95, 0.97, 1.0), sky);
+    over(P, A, env, min(F * gFresnel * 0.9, 0.85));
+
+    // Thickness: the side facing away from the light reads slightly darker.
+    over(P, A, float3(0, 0, 0), 0.10 * bezelMask * max(-facing, 0.0) * gEdgeHL);
+
+    // Additive light (premultiplied: added without coverage).
+    // A crisp polished edge plus a short falloff; no broad haze, which would
+    // read as frosted plastic rather than clear glass.
+    float line_ = exp(-d / (1.1 * gPx));
+    float glow = exp(-d / (3.0 * gPx));
+    float lit = pow(max(facing, 0.0), 2.0);
+    float back = pow(max(-facing, 0.0), 2.0) * 0.55;
+    float rim = line_ * (0.18 + 0.82 * lit + back) + glow * (0.22 * lit + 0.08 * back);
+    float light = rim * gEdgeHL * 1.1;
+
+    float3 V = float3(0.0, 0.0, 1.0);
+    float3 L1 = normalize(float3(-0.45, -0.70, 0.55));
+    float3 L3 = normalize(float3(0.50, 0.65, 0.60));
+    float s1 = pow(max(dot(N, normalize(L1 + V)), 0.0), 70.0);
+    float s2 = pow(max(dot(N, normalize(L3 + V)), 0.0), 40.0) * 0.35;
+    light += (s1 + s2) * gSpec * bezelMask;
+
+    // Gentle top-down sheen across the face.
+    float yN = saturate((px.y - (gCenter.y - halfSize.y)) / gSize.y);
+    light += gSpec * 0.045 * (1.0 - yN) * (1.0 - yN) * lerp(1.0, 0.6, gDark);
+    P += light;
+
+    float k = mask * saturate(gOpacity);
+    return float4(saturate(P) * k, saturate(A) * k);
+}
+"#;
+
+// =============================================
+// State
+// =============================================
+
+struct SrcCopy {
+    tex: ID3D11Texture2D,
+    srv: ID3D11ShaderResourceView,
+    w: u32,
+    h: u32,
+    /// Mip levels; the last one is 1x1, the average colour behind the glass.
+    mips: u32,
+    /// Screen position of the copy's top-left pixel.
+    origin: (i32, i32),
+}
+
+struct Gpu {
+    hwnd: HWND,
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    dcomp: IDCompositionDesktopDevice,
+    _target: IDCompositionTarget,
+    visual: IDCompositionVisual2,
+    surface: Option<IDCompositionSurface>,
+    surface_size: (u32, u32),
+    /// Render target view of the texture DComp handed out last (it hands out
+    /// the same few textures over and over).
+    rtv: Option<(usize, ID3D11RenderTargetView)>,
+    vs: ID3D11VertexShader,
+    ps: ID3D11PixelShader,
+    cbuf: ID3D11Buffer,
+    sampler: ID3D11SamplerState,
+    /// The backdrop the glass shows now, and the buffer the next frame is
+    /// copied into before it is compared with it.
+    src: Option<SrcCopy>,
+    spare: Option<SrcCopy>,
+    cmp_ps: ID3D11PixelShader,
+    cmp_rt: Option<(u32, u32, ID3D11RenderTargetView)>,
+    query: ID3D11Query,
+}
+
+struct Session {
+    item: GraphicsCaptureItem,
+    pool: Direct3D11CaptureFramePool,
+    session: GraphicsCaptureSession,
+    token: i64,
+    monitor: HMONITOR,
+}
+
+struct Native {
+    hwnd: HWND,
+    winrt_device: IDirect3DDevice,
+    gpu: Mutex<Gpu>,
+    session: Mutex<Option<Session>>,
+    params: Mutex<GlassParams>,
+    /// Bumped by every stop; frame callbacks of older sessions are ignored.
+    epoch: AtomicU64,
+}
+
+// SAFETY: the D3D11 device is created free-threaded (multithread protected);
+// the immediate context and the DirectComposition objects are only used
+// under the `gpu` mutex. The WinRT capture objects are agile. The HWND is a
+// plain handle value.
+unsafe impl Send for Native {}
+unsafe impl Sync for Native {}
+
+static NATIVE: OnceLock<Native> = OnceLock::new();
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// True once the native glass layer is attached to the window.
+pub fn is_ready() -> bool {
+    NATIVE.get().is_some()
+}
+
+// =============================================
+// Setup (UI thread, once)
+// =============================================
+
+/// Attach the glass layer to the launcher window. Must run on the UI thread.
+pub fn init(window: &tauri::WebviewWindow, params: GlassParams) -> Result<(), String> {
+    if is_ready() {
+        return Ok(());
+    }
+    let hwnd = HWND(window.hwnd().map_err(|e| e.to_string())?.0);
+    init_inner(hwnd, params).map_err(|e| format!("{e}"))
+}
+
+fn init_inner(hwnd: HWND, params: GlassParams) -> windows::core::Result<()> {
+    // Lets the capture and render calls run on any thread (implicit MTA).
+    unsafe {
+        let _ = CoIncrementMTAUsage();
+    }
+
+    let (device, context) = create_device(hwnd)?;
+    if let Ok(mt) = context.cast::<ID3D11Multithread>() {
+        unsafe {
+            let _ = mt.SetMultithreadProtected(true);
+        }
+    }
+
+    let vs_code = compile(
+        SHADER,
+        PCSTR(b"VSMain\0".as_ptr()),
+        PCSTR(b"vs_4_0\0".as_ptr()),
+    )?;
+    let ps_code = compile(
+        SHADER,
+        PCSTR(b"PSMain\0".as_ptr()),
+        PCSTR(b"ps_4_0\0".as_ptr()),
+    )?;
+    let cmp_code = compile(
+        COMPARE_SHADER,
+        PCSTR(b"PSCompare\0".as_ptr()),
+        PCSTR(b"ps_4_0\0".as_ptr()),
+    )?;
+    let mut vs = None;
+    let mut ps = None;
+    let mut cmp_ps = None;
+    let mut query = None;
+    unsafe {
+        device.CreateVertexShader(&vs_code, None, Some(&mut vs))?;
+        device.CreatePixelShader(&ps_code, None, Some(&mut ps))?;
+        device.CreatePixelShader(&cmp_code, None, Some(&mut cmp_ps))?;
+        let q = D3D11_QUERY_DESC {
+            Query: D3D11_QUERY_OCCLUSION,
+            MiscFlags: 0,
+        };
+        device.CreateQuery(&q, Some(&mut query))?;
+    }
+
+    let cb_desc = D3D11_BUFFER_DESC {
+        ByteWidth: std::mem::size_of::<Constants>() as u32,
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+        ..Default::default()
+    };
+    let mut cbuf = None;
+    unsafe { device.CreateBuffer(&cb_desc, None, Some(&mut cbuf))? };
+
+    let s_desc = D3D11_SAMPLER_DESC {
+        Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+        AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+        AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+        AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+        ComparisonFunc: D3D11_COMPARISON_NEVER,
+        MaxLOD: f32::MAX,
+        ..Default::default()
+    };
+    let mut sampler = None;
+    unsafe { device.CreateSamplerState(&s_desc, Some(&mut sampler))? };
+
+    // DirectComposition visual below the window's child windows (the
+    // WebView2). Its surfaces are allocated on our device.
+    let dxgi_device: IDXGIDevice = device.cast()?;
+    let dcomp: IDCompositionDesktopDevice = unsafe { DCompositionCreateDevice2(&dxgi_device)? };
+    let target = unsafe { dcomp.CreateTargetForHwnd(hwnd, false)? };
+    let visual = unsafe { dcomp.CreateVisual()? };
+    unsafe {
+        target.SetRoot(&visual)?;
+        dcomp.Commit()?;
+    }
+
+    let winrt_device: IDirect3DDevice =
+        unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device)? }.cast()?;
+
+    let missing = || windows::core::Error::from(windows::Win32::Foundation::E_FAIL);
+    let gpu = Gpu {
+        hwnd,
+        device,
+        context,
+        dcomp,
+        _target: target,
+        visual,
+        surface: None,
+        surface_size: (0, 0),
+        rtv: None,
+        vs: vs.ok_or_else(missing)?,
+        ps: ps.ok_or_else(missing)?,
+        cbuf: cbuf.ok_or_else(missing)?,
+        sampler: sampler.ok_or_else(missing)?,
+        src: None,
+        spare: None,
+        cmp_ps: cmp_ps.ok_or_else(missing)?,
+        cmp_rt: None,
+        query: query.ok_or_else(missing)?,
+    };
+    let native = Native {
+        hwnd,
+        winrt_device,
+        gpu: Mutex::new(gpu),
+        session: Mutex::new(None),
+        params: Mutex::new(params),
+        epoch: AtomicU64::new(1),
+    };
+    if NATIVE.set(native).is_err() {
+        return Ok(());
+    }
+    redraw();
+    Ok(())
+}
+
+/// D3D11 device on the adapter that drives the window's monitor, so capture
+/// frames and presents never cross adapters on hybrid-GPU laptops.
+fn create_device(hwnd: HWND) -> windows::core::Result<(ID3D11Device, ID3D11DeviceContext)> {
+    let levels = [
+        D3D_FEATURE_LEVEL_11_1,
+        D3D_FEATURE_LEVEL_11_0,
+        D3D_FEATURE_LEVEL_10_1,
+        D3D_FEATURE_LEVEL_10_0,
+    ];
+    let adapter = unsafe { adapter_for_monitor(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)) };
+    let mut device = None;
+    let mut context = None;
+    unsafe {
+        let made = match &adapter {
+            Some(a) => D3D11CreateDevice(
+                a,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&levels),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            ),
+            None => Err(windows::core::Error::from(
+                windows::Win32::Foundation::E_FAIL,
+            )),
+        };
+        if made.is_err() {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&levels),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )?;
+        }
+    }
+    let fail = || windows::core::Error::from(windows::Win32::Foundation::E_FAIL);
+    Ok((device.ok_or_else(fail)?, context.ok_or_else(fail)?))
+}
+
+unsafe fn adapter_for_monitor(monitor: HMONITOR) -> Option<IDXGIAdapter> {
+    let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+    let mut i = 0;
+    while let Ok(adapter) = factory.EnumAdapters1(i) {
+        let adapter: IDXGIAdapter1 = adapter;
+        let mut j = 0;
+        while let Ok(output) = adapter.EnumOutputs(j) {
+            if let Ok(desc) = output.GetDesc() {
+                if desc.Monitor == monitor {
+                    return adapter.cast().ok();
+                }
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn compile(src: &str, entry: PCSTR, target: PCSTR) -> windows::core::Result<Vec<u8>> {
+    let mut code: Option<ID3DBlob> = None;
+    let mut errors: Option<ID3DBlob> = None;
+    let result = unsafe {
+        D3DCompile(
+            src.as_ptr() as *const _,
+            src.len(),
+            PCSTR::null(),
+            None,
+            None,
+            entry,
+            target,
+            D3DCOMPILE_OPTIMIZATION_LEVEL3,
+            0,
+            &mut code,
+            Some(&mut errors),
+        )
+    };
+    if let Err(e) = result {
+        let log = errors
+            .map(|b| unsafe { blob_bytes(&b) })
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default();
+        eprintln!("[FromZero] Glass shader compile failed: {log}");
+        return Err(e);
+    }
+    let code =
+        code.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+    Ok(unsafe { blob_bytes(&code) })
+}
+
+unsafe fn blob_bytes(blob: &ID3DBlob) -> Vec<u8> {
+    std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize()).to_vec()
+}
+
+// =============================================
+// Rendering
+// =============================================
+
+fn client_rect_screen(hwnd: HWND) -> Option<(i32, i32, u32, u32)> {
+    let mut rc = RECT::default();
+    let mut pt = POINT { x: 0, y: 0 };
+    unsafe {
+        GetClientRect(hwnd, &mut rc).ok()?;
+        if !ClientToScreen(hwnd, &mut pt).as_bool() {
+            return None;
+        }
+    }
+    Some((
+        pt.x,
+        pt.y,
+        (rc.right - rc.left).max(0) as u32,
+        (rc.bottom - rc.top).max(0) as u32,
+    ))
+}
+
+impl Gpu {
+    /// Copy the part of a capture frame around the window into our own
+    /// texture (a GPU copy of ~1 MP), so the frame can go straight back to the
+    /// pool and later redraws (slider changes) still have pixels to refract.
+    ///
+    /// Returns whether those pixels differ from the ones the glass shows now.
+    /// They often do not: the window is excluded from capture, so each update
+    /// of our own layer makes the capture deliver the unchanged desktop once
+    /// more. Drawing that would trigger the next such delivery, and the glass
+    /// would keep DWM and the GPU busy at the full refresh rate for nothing.
+    fn ingest(
+        &mut self,
+        frame: &ID3D11Texture2D,
+        mon_origin: (i32, i32),
+    ) -> windows::core::Result<bool> {
+        let Some((cx, cy, cw, ch)) = client_rect_screen(self.hwnd) else {
+            return Ok(false);
+        };
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { frame.GetDesc(&mut desc) };
+        let (fw, fh) = (desc.Width as i32, desc.Height as i32);
+        let x0 = (cx - mon_origin.0 - MARGIN).clamp(0, fw);
+        let y0 = (cy - mon_origin.1 - MARGIN).clamp(0, fh);
+        let x1 = (cx - mon_origin.0 + cw as i32 + MARGIN).clamp(0, fw);
+        let y1 = (cy - mon_origin.1 + ch as i32 + MARGIN).clamp(0, fh);
+        if x1 <= x0 || y1 <= y0 {
+            return Ok(self.src.take().is_some());
+        }
+        let (w, h) = ((x1 - x0) as u32, (y1 - y0) as u32);
+        let next = match self.spare.take() {
+            Some(s) if s.w == w && s.h == h => s,
+            _ => self.new_copy(w, h, desc.Format)?,
+        };
+        let region = D3D11_BOX {
+            left: x0 as u32,
+            top: y0 as u32,
+            front: 0,
+            right: x1 as u32,
+            bottom: y1 as u32,
+            back: 1,
+        };
+        unsafe {
+            self.context
+                .CopySubresourceRegion(&next.tex, 0, 0, 0, 0, frame, 0, Some(&region));
+        }
+        let next = SrcCopy {
+            origin: (x0 + mon_origin.0, y0 + mon_origin.1),
+            ..next
+        };
+        if self.same_as_shown(&next) {
+            self.spare = Some(next);
+            return Ok(false);
+        }
+        unsafe { self.context.GenerateMips(&next.srv) };
+        self.spare = self.src.replace(next);
+        Ok(true)
+    }
+
+    fn new_copy(&self, w: u32, h: u32, format: DXGI_FORMAT) -> windows::core::Result<SrcCopy> {
+        let mips = 32 - w.max(h).max(1).leading_zeros();
+        let tdesc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: mips,
+            ArraySize: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            // Render target: needed to generate the mip chain.
+            BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32,
+        };
+        let fail = || windows::core::Error::from(windows::Win32::Foundation::E_FAIL);
+        let mut tex = None;
+        let mut srv = None;
+        unsafe {
+            self.device.CreateTexture2D(&tdesc, None, Some(&mut tex))?;
+            let tex_ref = tex.as_ref().ok_or_else(fail)?;
+            self.device
+                .CreateShaderResourceView(tex_ref, None, Some(&mut srv))?;
+        }
+        Ok(SrcCopy {
+            tex: tex.ok_or_else(fail)?,
+            srv: srv.ok_or_else(fail)?,
+            w,
+            h,
+            mips,
+            origin: (0, 0),
+        })
+    }
+
+    /// Compare a fresh copy with the one on screen, on the GPU: an occlusion
+    /// query counts the pixels that differ. Waiting for the answer costs about
+    /// 0.1 ms; any failure counts as "changed".
+    fn same_as_shown(&mut self, next: &SrcCopy) -> bool {
+        let (w, h) = (next.w, next.h);
+        let cur_srv = match &self.src {
+            Some(c) if c.w == w && c.h == h && c.origin == next.origin => c.srv.clone(),
+            _ => return false,
+        };
+        if !matches!(&self.cmp_rt, Some((rw, rh, _)) if *rw == w && *rh == h) {
+            self.cmp_rt = None;
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_R8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut tex = None;
+            let mut rtv = None;
+            unsafe {
+                if self
+                    .device
+                    .CreateTexture2D(&desc, None, Some(&mut tex))
+                    .is_err()
+                {
+                    return false;
+                }
+                let Some(tex) = tex else {
+                    return false;
+                };
+                if self
+                    .device
+                    .CreateRenderTargetView(&tex, None, Some(&mut rtv))
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+            let Some(rtv) = rtv else {
+                return false;
+            };
+            self.cmp_rt = Some((w, h, rtv));
+        }
+        let Some((_, _, rtv)) = self.cmp_rt.as_ref() else {
+            return false;
+        };
+        let viewport = D3D11_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: w as f32,
+            Height: h as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        unsafe {
+            let ctx = &self.context;
+            ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+            ctx.OMSetBlendState(None, None, 0xffff_ffff);
+            ctx.RSSetViewports(Some(&[viewport]));
+            ctx.IASetInputLayout(None);
+            ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ctx.VSSetShader(&self.vs, None);
+            ctx.PSSetShader(&self.cmp_ps, None);
+            ctx.PSSetShaderResources(0, Some(&[Some(next.srv.clone()), Some(cur_srv)]));
+            ctx.Begin(&self.query);
+            ctx.Draw(3, 0);
+            ctx.End(&self.query);
+            ctx.PSSetShaderResources(0, Some(&[None, None]));
+            ctx.OMSetRenderTargets(None, None);
+            ctx.Flush();
+            let started = std::time::Instant::now();
+            loop {
+                let mut differing = u64::MAX;
+                let polled = ctx.GetData(
+                    &self.query,
+                    Some(&mut differing as *mut u64 as *mut _),
+                    std::mem::size_of::<u64>() as u32,
+                    D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32,
+                );
+                if polled.is_err() {
+                    return false;
+                }
+                if differing != u64::MAX {
+                    return differing == 0;
+                }
+                if started.elapsed() > std::time::Duration::from_millis(4) {
+                    return false;
+                }
+                std::hint::spin_loop();
+            }
+        }
+    }
+    fn draw(&mut self, p: &GlassParams) -> windows::core::Result<()> {
+        let Some((cx, cy, cw, ch)) = client_rect_screen(self.hwnd) else {
+            return Ok(());
+        };
+        if cw == 0 || ch == 0 {
+            return Ok(());
+        }
+        if self.surface.is_none() || (cw, ch) != self.surface_size {
+            let surface = unsafe {
+                self.dcomp.CreateSurface(
+                    cw,
+                    ch,
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                    DXGI_ALPHA_MODE_PREMULTIPLIED,
+                )?
+            };
+            unsafe { self.visual.SetContent(&surface)? };
+            self.surface = Some(surface);
+            self.surface_size = (cw, ch);
+            self.rtv = None;
+        }
+        let Some(surface) = self.surface.clone() else {
+            return Ok(());
+        };
+
+        // The whole surface is redrawn every time. DComp hands out a texture
+        // (possibly an atlas) and the offset of our rectangle inside it.
+        let mut offset = POINT { x: 0, y: 0 };
+        let target: ID3D11Texture2D = unsafe { surface.BeginDraw(None, &mut offset)? };
+        let key = target.as_raw() as usize;
+        if !matches!(&self.rtv, Some((k, _)) if *k == key) {
+            let mut rtv = None;
+            let made = unsafe {
+                self.device
+                    .CreateRenderTargetView(&target, None, Some(&mut rtv))
+            };
+            match (made, rtv) {
+                (Ok(()), Some(rtv)) => self.rtv = Some((key, rtv)),
+                (Err(e), _) => {
+                    unsafe {
+                        let _ = surface.EndDraw();
+                    }
+                    return Err(e);
+                }
+                _ => {
+                    unsafe {
+                        let _ = surface.EndDraw();
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        let rtv = self.rtv.as_ref().map(|(_, v)| v.clone());
+
+        let scale = (unsafe { GetDpiForWindow(self.hwnd) } as f32 / 96.0).max(0.5);
+        let (src_origin, src_size, has_frame, top_mip) = match &self.src {
+            Some(s) => (
+                [(cx - s.origin.0) as f32, (cy - s.origin.1) as f32],
+                [s.w as f32, s.h as f32],
+                1.0,
+                s.mips.saturating_sub(1) as f32,
+            ),
+            None => ([0.0, 0.0], [1.0, 1.0], 0.0, 0.0),
+        };
+        let c = Constants {
+            res: [cw as f32, ch as f32],
+            src_origin,
+            src_size,
+            center: [cw as f32 * 0.5, ch as f32 * 0.5],
+            size: [cw as f32, ch as f32],
+            radius: p.corner_radius * scale,
+            squircle: p.squircle_n,
+            bezel: p.z_radius * scale,
+            px: scale,
+            refract: p.strength / 40.0,
+            chroma: p.chroma,
+            edge_hl: p.edge_hl,
+            spec: p.specular,
+            fresnel: p.fresnel,
+            distort: p.distortion,
+            sat: p.saturation,
+            bright: p.brightness,
+            tint: p.tint_strength,
+            bevel: if p.bevel_mode { 1.0 } else { 0.0 },
+            dark: if p.dark { 1.0 } else { 0.0 },
+            has_frame,
+            blur: p.glass_blur * 0.18,
+            opacity: p.opacity,
+            shadow_alpha: p.shadow_opacity,
+            shadow_spread: p.shadow_spread * scale,
+            shadow_off_y: 8.0 * scale,
+            top_mip,
+            adapt: 1.0,
+            target_off: [offset.x as f32, offset.y as f32],
+
+            ..Default::default()
+        };
+
+        let viewport = D3D11_VIEWPORT {
+            TopLeftX: offset.x as f32,
+            TopLeftY: offset.y as f32,
+            Width: cw as f32,
+            Height: ch as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        let srv = self.src.as_ref().map(|s| s.srv.clone());
+        unsafe {
+            let ctx = &self.context;
+            ctx.UpdateSubresource(
+                &self.cbuf,
+                0,
+                None,
+                &c as *const Constants as *const _,
+                0,
+                0,
+            );
+            ctx.OMSetRenderTargets(Some(&[rtv]), None);
+            ctx.OMSetBlendState(None, None, 0xffff_ffff);
+            ctx.RSSetViewports(Some(&[viewport]));
+            ctx.IASetInputLayout(None);
+            ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ctx.VSSetShader(&self.vs, None);
+            ctx.PSSetShader(&self.ps, None);
+            ctx.PSSetShaderResources(0, Some(&[srv]));
+            ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            ctx.PSSetConstantBuffers(0, Some(&[Some(self.cbuf.clone())]));
+            ctx.Draw(3, 0);
+            // Unbind the surface texture before handing it back to DComp.
+            ctx.OMSetRenderTargets(None, None);
+            surface.EndDraw()?;
+            // Shown at DWM's next composition; no vsync wait here.
+            self.dcomp.Commit()?;
+        }
+        Ok(())
+    }
+}
+
+/// Redraw with the current parameters and the last captured pixels.
+fn redraw() {
+    let Some(n) = NATIVE.get() else {
+        return;
+    };
+    let params = *lock(&n.params);
+    let mut gpu = lock(&n.gpu);
+    if let Err(e) = gpu.draw(&params) {
+        eprintln!("[FromZero] Native glass draw failed: {e}");
+    }
+}
+
+/// New look from the settings UI (slider drag, theme switch).
+pub fn set_params(params: GlassParams) {
+    let Some(n) = NATIVE.get() else {
+        return;
+    };
+    *lock(&n.params) = params;
+    redraw();
+}
+
+// =============================================
+// Capture lifecycle (window shown/focused <-> hidden)
+// =============================================
+
+/// Start feeding the rim with live pixels. Idempotent.
+pub fn start() -> Result<(), String> {
+    let Some(n) = NATIVE.get() else {
+        return Err("native glass not initialised".into());
+    };
+    let mut slot = lock(&n.session);
+    let monitor = unsafe { MonitorFromWindow(n.hwnd, MONITOR_DEFAULTTONEAREST) };
+    if let Some(s) = slot.as_ref() {
+        if s.monitor == monitor {
+            return Ok(());
+        }
+    }
+    if let Some(old) = slot.take() {
+        close_session(old);
+    }
+    let epoch = n.epoch.load(Ordering::Acquire);
+    let session =
+        open_session(n, monitor, epoch).map_err(|e| format!("capture start failed: {e}"))?;
+    *slot = Some(session);
+    Ok(())
+}
+
+fn open_session(
+    n: &'static Native,
+    monitor: HMONITOR,
+    epoch: u64,
+) -> windows::core::Result<Session> {
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        let _ = GetMonitorInfoW(monitor, &mut mi);
+    }
+    let mon_origin = (mi.rcMonitor.left, mi.rcMonitor.top);
+
+    let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+    let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(monitor)? };
+    let size = item.Size()?;
+    let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+        &n.winrt_device,
+        CAPTURE_FORMAT,
+        POOL_BUFFERS,
+        size,
+    )?;
+    let session = pool.CreateCaptureSession(&item)?;
+    let _ = session.SetIsCursorCaptureEnabled(false);
+    let _ = session.SetIsBorderRequired(false);
+    // Do not throttle: deliver every composed frame (240 Hz panels included).
+    let _ = session.SetMinUpdateInterval(TimeSpan { Duration: 10_000 });
+
+    let last_size = Mutex::new(size);
+    let token = pool.FrameArrived(&TypedEventHandler::<
+        Direct3D11CaptureFramePool,
+        windows::core::IInspectable,
+    >::new(move |pool, _| {
+        if let Some(pool) = pool.as_ref() {
+            if let Err(e) = on_frame(n, pool, epoch, mon_origin, &last_size) {
+                if n.epoch.load(Ordering::Acquire) == epoch {
+                    eprintln!("[FromZero] Native glass frame failed: {e}");
+                }
+            }
+        }
+        Ok(())
+    }))?;
+    session.StartCapture()?;
+    Ok(Session {
+        item,
+        pool,
+        session,
+        token,
+        monitor,
+    })
+}
+
+fn on_frame(
+    n: &'static Native,
+    pool: &Direct3D11CaptureFramePool,
+    epoch: u64,
+    mon_origin: (i32, i32),
+    last_size: &Mutex<SizeInt32>,
+) -> windows::core::Result<()> {
+    let frame = pool.TryGetNextFrame()?;
+    if n.epoch.load(Ordering::Acquire) != epoch {
+        let _ = frame.Close();
+        return Ok(());
+    }
+    let size = frame.ContentSize()?;
+    {
+        let mut last = lock(last_size);
+        if size.Width != last.Width || size.Height != last.Height {
+            *last = size;
+            let _ = frame.Close();
+            return pool.Recreate(&n.winrt_device, CAPTURE_FORMAT, POOL_BUFFERS, size);
+        }
+    }
+    let tex: ID3D11Texture2D = unsafe {
+        frame
+            .Surface()?
+            .cast::<IDirect3DDxgiInterfaceAccess>()?
+            .GetInterface()?
+    };
+
+    let params = *lock(&n.params);
+    let mut gpu = lock(&n.gpu);
+    // A stop that ran while we waited for the lock wins.
+    if n.epoch.load(Ordering::Acquire) != epoch {
+        let _ = frame.Close();
+        return Ok(());
+    }
+    let changed = gpu.ingest(&tex, mon_origin);
+    let _ = frame.Close();
+    if changed? {
+        gpu.draw(&params)?;
+    }
+    Ok(())
+}
+
+fn close_session(s: Session) {
+    let _ = s.pool.RemoveFrameArrived(s.token);
+    let _ = s.session.Close();
+    let _ = s.pool.Close();
+    drop(s.item);
+}
+
+/// Stop capturing (window hidden or unfocused). The captured pixels are
+/// dropped and the glass is redrawn without them, so the next summon never
+/// flashes a stale desktop.
+pub fn stop() {
+    let Some(n) = NATIVE.get() else {
+        return;
+    };
+    n.epoch.fetch_add(1, Ordering::AcqRel);
+    let old = lock(&n.session).take();
+    if let Some(old) = old {
+        close_session(old);
+    }
+    let params = *lock(&n.params);
+    let mut gpu = lock(&n.gpu);
+    gpu.src = None;
+    gpu.spare = None;
+    let _ = gpu.draw(&params);
+}

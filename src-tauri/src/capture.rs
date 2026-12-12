@@ -254,6 +254,14 @@ pub fn start_for_epoch(
         return Ok(false);
     }
 
+    // The native glass layer draws the rim itself, straight from its own
+    // capture session; the CPU frame path below is only for the WebGL fallback.
+    #[cfg(target_os = "windows")]
+    if crate::native_glass::is_ready() {
+        crate::native_glass::start()?;
+        return Ok(true);
+    }
+
     let monitor = Monitor::primary().map_err(|e| e.to_string())?;
     let mon_w = monitor.width().map_err(|e| e.to_string())?;
     let mon_h = monitor.height().map_err(|e| e.to_string())?;
@@ -313,5 +321,7 @@ pub fn stop() {
     let _lifecycle_guard = LIFECYCLE_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    #[cfg(target_os = "windows")]
+    crate::native_glass::stop();
     stop_session();
 }

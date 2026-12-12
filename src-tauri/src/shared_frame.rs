@@ -140,22 +140,43 @@ fn current_slot_bytes() -> usize {
         .unwrap_or(0)
 }
 
+/// Set once the page has registered its `sharedbufferreceived` listener.
+/// WebView2 drops a buffer posted before that (the window is shown, and the
+/// capture pre-warmed, while the page is still loading), so nothing is posted
+/// until the page asks for it.
+static PAGE_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Make sure a shared buffer big enough for `w x h` RGBA frames exists and has
 /// been posted to the page. Allocation runs asynchronously on the UI thread;
 /// frames keep flowing through the fallback path until the page acknowledges.
 #[cfg(target_os = "windows")]
 pub fn ensure_for_window(window: &tauri::WebviewWindow, w: u32, h: u32) {
+    if PAGE_READY.load(Ordering::Acquire) {
+        post_buffer(window, w, h, false);
+    }
+}
+
+/// The page is listening: (re)post a buffer even if one exists already, since
+/// a page that just (re)loaded holds no view of it.
+#[cfg(target_os = "windows")]
+pub fn page_ready(window: &tauri::WebviewWindow, w: u32, h: u32) {
+    PAGE_READY.store(true, Ordering::Release);
+    post_buffer(window, w, h, true);
+}
+
+#[cfg(target_os = "windows")]
+fn post_buffer(window: &tauri::WebviewWindow, w: u32, h: u32, force: bool) {
     let needed = w as usize * h as usize * 4;
-    if needed == 0 || needed <= current_slot_bytes() {
+    if needed == 0 || (!force && needed <= current_slot_bytes()) {
         return;
     }
     // Round up to 256 KiB so small DPI/size jitter does not reallocate.
     let slot_bytes = needed.div_ceil(256 * 1024) * 256 * 1024;
-    if PENDING_BYTES.swap(slot_bytes as u64, Ordering::AcqRel) == slot_bytes as u64 {
+    if !force && PENDING_BYTES.swap(slot_bytes as u64, Ordering::AcqRel) == slot_bytes as u64 {
         return;
     }
     let result = window.with_webview(move |webview| {
-        if let Err(e) = create_and_post(&webview, slot_bytes) {
+        if let Err(e) = create_and_post(&webview, slot_bytes, force) {
             eprintln!("[FromZero] Shared frame buffer unavailable, using fallback: {e}");
         }
         PENDING_BYTES.store(0, Ordering::Release);
@@ -178,13 +199,14 @@ thread_local! {
 fn create_and_post(
     webview: &tauri::webview::PlatformWebview,
     slot_bytes: usize,
+    force: bool,
 ) -> Result<(), String> {
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         ICoreWebView2Environment12, ICoreWebView2_17, COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_ONLY,
     };
     use windows::core::{Interface, PCWSTR};
 
-    if slot_bytes <= current_slot_bytes() {
+    if !force && slot_bytes <= current_slot_bytes() {
         return Ok(());
     }
     let total = HEADER_BYTES + SLOTS * slot_bytes;

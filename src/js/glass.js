@@ -108,6 +108,16 @@ let watchdogTimer = null;
 let lastFrameTime = 0;
 let lastRecentLayoutKey = "";
 
+// Which renderer draws the glass (asked from the backend once at startup):
+// "native" — a composition layer under this page, drawn by the backend
+//   straight from its own capture (src-tauri/src/native_glass.rs); the page
+//   stays transparent and only sends it the glass parameters.
+// "webgl"  — captured frames are shipped to the page and drawn in #bg-canvas.
+let backend = null;
+let backendReady = null;
+let nativeParamsBusy = false;
+let nativeParamsDirty = false;
+
 // =============================================
 // Window Focus/Blur Management & State Machine
 // =============================================
@@ -147,6 +157,8 @@ function stopWatchdog() {
 }
 
 export async function handleWindowFocus() {
+  if (backendReady) await backendReady;
+  if (backend === "native") return startNativeGlass();
   // Guard against redundant re-entry: on startup this is called once early
   // (right after settings load) and again from the window 'focus' event. If a
   // render loop is already pumping and we're not in the dormant Acrylic state,
@@ -201,6 +213,25 @@ export async function handleWindowFocus() {
   }, 50);
 }
 
+// Native glass: the layer is already on screen (lights only until the first
+// capture frame), so showing the window needs no state dance — just make
+// sure the rim's capture is running.
+async function startNativeGlass() {
+  lastShowTime = Date.now();
+  glassState = "LiquidGlass";
+  try {
+    await invoke("start_bg_capture");
+  } catch (e) {
+    console.warn("[FromZero] Native glass capture unavailable:", e);
+  }
+  setTimeout(() => {
+    if (searchInput) {
+      searchInput.focus();
+      searchInput.select();
+    }
+  }, 50);
+}
+
 async function handleWindowBlur() {
   const gen = ++captureGeneration;
   glassState = "Stopping";
@@ -208,7 +239,7 @@ async function handleWindowBlur() {
   stopWatchdog();
 
   const container = launcherContainer;
-  if (container) {
+  if (container && backend !== "native") {
     container.classList.add("blurred");
     container.classList.remove("liquid-glass-active");
   }
@@ -236,15 +267,58 @@ async function handleWindowBlur() {
 }
 
 export function initGlassLifecycle() {
-  initSharedFrameTransport();
+  backendReady = invoke("glass_backend")
+    .catch(() => "webgl")
+    .then((b) => {
+      backend = b;
+      if (b === "native") enterNativeMode();
+      else initSharedFrameTransport();
+    });
   window.addEventListener("focus", handleWindowFocus);
   window.addEventListener("blur", handleWindowBlur);
   lastShowTime = Date.now();
 }
 
+function enterNativeMode() {
+  // The page stays fully transparent: no canvas, no fallback plate.
+  if (bgCanvas) bgCanvas.style.display = "none";
+  if (launcherContainer) {
+    launcherContainer.classList.remove("blurred");
+    launcherContainer.classList.add("liquid-glass-active");
+  }
+  // The native renderer follows the display's refresh rate; the frame-rate
+  // setting only applies to the WebGL fallback.
+  const fpsGroup = document.getElementById("slider-glass-fps")?.closest(".settings-group");
+  if (fpsGroup) fpsGroup.style.display = "none";
+  pushNativeParams();
+  console.log("[FromZero] Native liquid glass active");
+}
+
+// Send the current look to the native renderer. At most one call in flight;
+// slider drags coalesce into the latest values.
+function pushNativeParams() {
+  if (backend !== "native") return;
+  if (nativeParamsBusy) {
+    nativeParamsDirty = true;
+    return;
+  }
+  nativeParamsBusy = true;
+  const dark = document.documentElement.getAttribute("data-theme") !== "light";
+  invoke("set_native_glass_params", { params: { ...glassSettings, dark } })
+    .catch((e) => console.warn("[FromZero] Native glass params rejected:", e))
+    .finally(() => {
+      nativeParamsBusy = false;
+      if (nativeParamsDirty) {
+        nativeParamsDirty = false;
+        pushNativeParams();
+      }
+    });
+}
+
 // Redraw the glass with the current frame (e.g. after a theme change).
 export function requestGlassRedraw() {
   needsRedraw = true;
+  pushNativeParams();
 }
 
 // Update FPS from the settings UI (slider input)
@@ -266,6 +340,7 @@ export function applyVisualSettings(config) {
     if (key === "glassBlur" || key === "glassFps") continue;
     glassSettings[key] = config[key] ?? glassSettings[key];
   }
+  pushNativeParams();
 
   container.style.setProperty(
     "--search-height",
@@ -337,41 +412,50 @@ function parseSharedMeta(e) {
 export function initSharedFrameTransport() {
   const wv = window.chrome && window.chrome.webview;
   if (!wv || typeof wv.addEventListener !== "function") return;
-  wv.addEventListener("sharedbufferreceived", (e) => {
-    const meta = parseSharedMeta(e);
-    if (meta.kind !== SHARED_KIND) return;
-    let buffer;
+  wv.addEventListener("sharedbufferreceived", onSharedBufferReceived);
+  // A buffer posted before this listener existed is dropped by WebView2 (the
+  // window is shown, and capture pre-warmed, before the page has loaded), so
+  // ask for one now that the page is ready to receive it.
+  invoke("request_shared_frame_buffer").catch((err) =>
+    console.warn("[FromZero] Zero-copy frame transport unavailable:", err),
+  );
+}
+
+function onSharedBufferReceived(e) {
+  const wv = window.chrome.webview;
+  const meta = parseSharedMeta(e);
+  if (meta.kind !== SHARED_KIND) return;
+  let buffer;
+  try {
+    buffer = e.getBuffer();
+  } catch (err) {
+    console.warn("[FromZero] Shared frame buffer unreadable:", err);
+    return;
+  }
+  const header = new Uint32Array(buffer, 0, meta.headerBytes / 4);
+  if (header[0] !== SHARED_MAGIC) {
+    console.warn("[FromZero] Shared frame buffer has unexpected layout");
+    return;
+  }
+  const previous = sharedFrames;
+  sharedFrames = {
+    buffer,
+    header,
+    bytes: new Uint8Array(buffer),
+    slotBytes: meta.slotBytes,
+    headerBytes: meta.headerBytes,
+    slots: meta.slots,
+  };
+  lastSharedCounter = -1;
+  if (previous && typeof wv.releaseBuffer === "function") {
     try {
-      buffer = e.getBuffer();
-    } catch (err) {
-      console.warn("[FromZero] Shared frame buffer unreadable:", err);
-      return;
-    }
-    const header = new Uint32Array(buffer, 0, meta.headerBytes / 4);
-    if (header[0] !== SHARED_MAGIC) {
-      console.warn("[FromZero] Shared frame buffer has unexpected layout");
-      return;
-    }
-    const previous = sharedFrames;
-    sharedFrames = {
-      buffer,
-      header,
-      bytes: new Uint8Array(buffer),
-      slotBytes: meta.slotBytes,
-      headerBytes: meta.headerBytes,
-      slots: meta.slots,
-    };
-    lastSharedCounter = -1;
-    if (previous && typeof wv.releaseBuffer === "function") {
-      try {
-        wv.releaseBuffer(previous.buffer);
-      } catch (_) {}
-    }
-    invoke("ack_shared_frame_buffer", { id: meta.id }).catch((err) =>
-      console.warn("[FromZero] Shared frame ack failed:", err),
-    );
-    console.log("[FromZero] Zero-copy glass frame transport active");
-  });
+      wv.releaseBuffer(previous.buffer);
+    } catch (_) {}
+  }
+  invoke("ack_shared_frame_buffer", { id: meta.id }).catch((err) =>
+    console.warn("[FromZero] Shared frame ack failed:", err),
+  );
+  console.log("[FromZero] Zero-copy glass frame transport active");
 }
 
 // Poll the shared header once per vsync. Returns true when a new frame was
@@ -440,7 +524,14 @@ function renderLoop(token) {
     lastFrameTime = Date.now();
     // The backend already limits capture to glassFps, so every new frame is
     // drawn on the very next vsync.
-    if (pollSharedFrame()) needsRedraw = true;
+    if (pollSharedFrame()) {
+      needsRedraw = true;
+    } else if (!hasFrame) {
+      // WGC only delivers a frame when the screen changes. A frame captured
+      // before the page acknowledged the buffer went to the fallback slot, so
+      // on a still desktop it would never be shown: fetch it from there.
+      pollFallbackFrame(token);
+    }
   } else {
     pollFallbackFrame(token);
   }
@@ -740,7 +831,6 @@ function initWebGL(canvas) {
       antialias: false, // full-screen quad: AA is done analytically in the shader
       preserveDrawingBuffer: false,
       premultipliedAlpha: false,
-      desynchronized: true, // low-latency canvas: skip one compositor frame
       powerPreference: "high-performance",
     });
     if (!gl) {

@@ -2,6 +2,8 @@ mod capture;
 mod commands;
 mod dwm;
 mod indexer;
+#[cfg(target_os = "windows")]
+mod native_glass;
 mod preview;
 mod settings;
 mod shared_frame;
@@ -168,6 +170,9 @@ pub fn run() {
             commands::stop_bg_capture,
             commands::set_capture_fps,
             commands::ack_shared_frame_buffer,
+            commands::request_shared_frame_buffer,
+            commands::glass_backend,
+            commands::set_native_glass_params,
         ])
         .setup(|app| {
             let Some(window) = app.get_webview_window("main") else {
@@ -244,6 +249,27 @@ pub fn run() {
             // 4. Configure System Tray
             setup_tray(app)?;
 
+            // 4.5. Window chrome, capture exclusion and the native glass layer,
+            // all before the window is first shown.
+            // DWMWCP_DONOTROUND: the glass shader shapes the corners itself.
+            // DwmExtendFrameIntoClientArea is NOT used (causes caption buttons
+            // on borderless windows).
+            #[cfg(target_os = "windows")]
+            {
+                remove_dwm_border(&window);
+                exclude_from_capture(&window);
+                let params = native_glass::GlassParams::from_settings(
+                    &settings.glass_settings,
+                    &settings.theme,
+                );
+                match native_glass::init(&window, params) {
+                    Ok(()) => eprintln!("[FromZero] ✓ Native glass layer attached"),
+                    Err(e) => {
+                        eprintln!("[FromZero] Native glass unavailable, using WebGL glass: {e}")
+                    }
+                }
+            }
+
             // 5. Silent Boot/Tray Boot Implementation
             let args: Vec<String> = std::env::args().collect();
             let is_autostart = args.iter().any(|arg| arg == "--autostart");
@@ -255,17 +281,6 @@ pub fn run() {
                 eprintln!(
                     "[FromZero] Booted silently via autostart. Window remains hidden in tray."
                 );
-            }
-
-            // 6. DWM Acrylic (desktop blur) + native rounding.
-            // DWM Acrylic is the only way to blur the desktop behind a transparent WebView2 window.
-            // DWMWCP_ROUND prevents sharp-corner artifacts from the Acrylic material.
-            // DwmExtendFrameIntoClientArea is NOT used (causes caption buttons on borderless windows).
-
-            #[cfg(target_os = "windows")]
-            {
-                remove_dwm_border(&window);
-                exclude_from_capture(&window);
             }
 
             eprintln!("[FromZero] ✓ Setup complete");

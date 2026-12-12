@@ -1110,6 +1110,53 @@ pub fn ack_shared_frame_buffer(id: u32) {
     crate::shared_frame::acknowledge(id);
 }
 
+/// The page has registered its shared-buffer listener and wants a buffer.
+#[tauri::command]
+pub fn request_shared_frame_buffer(app: AppHandle) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        let window = app
+            .get_webview_window("main")
+            .ok_or("Main window not found")?;
+        let size = window.outer_size().map_err(|e| e.to_string())?;
+        let scale = window.scale_factor().unwrap_or(1.0);
+        let pad_phys = (40.0 * scale).round() as u32;
+        crate::shared_frame::page_ready(
+            &window,
+            size.width + 2 * pad_phys,
+            size.height + 2 * pad_phys,
+        );
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = app;
+    Ok(())
+}
+
+/// Which renderer draws the glass: "native" (a composition layer under the
+/// webview, see native_glass.rs) or "webgl" (captured frames drawn in the
+/// page).
+#[tauri::command]
+pub fn glass_backend() -> &'static str {
+    #[cfg(target_os = "windows")]
+    if crate::native_glass::is_ready() {
+        return "native";
+    }
+    "webgl"
+}
+
+/// Live glass parameters from the settings UI for the native renderer.
+#[cfg(target_os = "windows")]
+#[tauri::command]
+pub fn set_native_glass_params(params: crate::native_glass::GlassParams) {
+    crate::native_glass::set_params(params);
+}
+
+#[cfg(not(target_os = "windows"))]
+#[tauri::command]
+pub fn set_native_glass_params(params: serde_json::Value) {
+    let _ = params;
+}
+
 #[tauri::command]
 pub async fn set_capture_fps(app: AppHandle, fps: u32) -> Result<(), String> {
     let fps_clamped = fps.clamp(15, 60);
