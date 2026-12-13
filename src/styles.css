@@ -1205,6 +1205,100 @@ input:checked + .slider:before {
     text-shadow: var(--text-halo);
 }
 
+/* Native glass: the search bar is a smaller slab of glass lying on the
+   face, and the native layer draws its rim (refraction and edge light).
+   The page keeps a lighter smoked plate, the drop shadow and a quieter
+   focus ring; a brighter placeholder keeps the text at least as readable
+   as on the denser plate elsewhere. */
+.launcher-container.native-slab .search-bar {
+    background:
+        linear-gradient(
+            180deg,
+            rgba(255, 255, 255, 0.05) 0%,
+            rgba(255, 255, 255, 0) 60%
+        ),
+        rgba(10, 12, 18, 0.42);
+    border-color: rgba(255, 255, 255, 0.05);
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.22);
+}
+
+[data-theme="light"] .launcher-container.native-slab .search-bar {
+    background:
+        linear-gradient(
+            180deg,
+            rgba(255, 255, 255, 0.66) 0%,
+            rgba(255, 255, 255, 0.44) 100%
+        ),
+        rgba(252, 253, 255, 0.32);
+    border-color: rgba(0, 0, 0, 0.05);
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.08);
+}
+
+.launcher-container.native-slab .search-input::placeholder {
+    color: rgba(255, 255, 255, 0.74);
+}
+
+[data-theme="light"] .launcher-container.native-slab .search-input::placeholder {
+    color: rgba(0, 0, 0, 0.6);
+}
+
+.launcher-container.native-slab .search-bar:focus-within {
+    border-color: rgba(110, 158, 255, 0.35);
+    box-shadow:
+        0 0 0 3px rgba(110, 158, 255, 0.1),
+        0 8px 22px rgba(0, 0, 0, 0.26);
+}
+
+[data-theme="light"] .launcher-container.native-slab .search-bar:focus-within {
+    border-color: rgba(42, 106, 255, 0.32);
+    box-shadow:
+        0 0 0 3px rgba(42, 106, 255, 0.09),
+        0 8px 22px rgba(0, 0, 0, 0.1);
+}
+
+/* The selected result is a thin plate of glass over the list: a lit top
+   edge, a soft shade along its bottom and a slight lift, with the accent
+   bar kept. */
+.launcher-container.liquid-glass-active .result-item.selected {
+    background:
+        linear-gradient(
+            180deg,
+            rgba(255, 255, 255, 0.09) 0%,
+            rgba(255, 255, 255, 0.02) 100%
+        ),
+        linear-gradient(
+            90deg,
+            rgba(110, 158, 255, 0.2) 0%,
+            rgba(110, 158, 255, 0.07) 100%
+        );
+    box-shadow:
+        inset 3px 0 0 var(--accent),
+        inset 0 1px 0 rgba(255, 255, 255, 0.16),
+        inset 0 -1px 0 rgba(0, 0, 0, 0.18),
+        inset 0 0 0 1px var(--selected-border),
+        0 2px 8px rgba(0, 0, 0, 0.14);
+}
+
+[data-theme="light"] .launcher-container.liquid-glass-active .result-item.selected {
+    background:
+        linear-gradient(
+            180deg,
+            rgba(255, 255, 255, 0.55) 0%,
+            rgba(255, 255, 255, 0.2) 100%
+        ),
+        linear-gradient(
+            90deg,
+            rgba(42, 106, 255, 0.14) 0%,
+            rgba(42, 106, 255, 0.05) 100%
+        );
+    box-shadow:
+        inset 3px 0 0 var(--accent),
+        inset 0 1px 0 rgba(255, 255, 255, 0.9),
+        inset 0 -1px 0 rgba(0, 0, 0, 0.06),
+        inset 0 0 0 1px var(--selected-border),
+        0 2px 8px rgba(0, 0, 0, 0.06);
+}
+
 /* ── Settings Grouping and Descriptions ── */
 .settings-section-title {
     font-size: 11px;

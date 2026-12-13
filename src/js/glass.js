@@ -290,8 +290,46 @@ function enterNativeMode() {
   // setting only applies to the WebGL fallback.
   const fpsGroup = document.getElementById("slider-glass-fps")?.closest(".settings-group");
   if (fpsGroup) fpsGroup.style.display = "none";
+  watchSearchSlab();
   pushNativeParams();
   console.log("[FromZero] Native liquid glass active");
+}
+
+// Outside dome mode the native layer draws the search bar as a smaller slab
+// of glass lying on the face: it needs the bar's place and corner radius, in
+// CSS px of the page (zero width: no slab).
+function searchSlab() {
+  const bar = document.querySelector(".search-bar");
+  if (!bar || glassSettings.bevelMode) return { lens: [0, 0, 0, 0], lensRadius: 0 };
+  const r = bar.getBoundingClientRect();
+  const radius = parseFloat(getComputedStyle(bar).borderTopLeftRadius) || 0;
+  return { lens: [r.left, r.top, r.width, r.height], lensRadius: radius };
+}
+
+// Keep the slab on the bar: the bar follows the window size and the layout
+// settings, and its margin and height animate for 0.2 s (followed at every
+// frame meanwhile).
+function watchSearchSlab() {
+  const bar = document.querySelector(".search-bar");
+  if (!bar) return;
+  new ResizeObserver(() => pushNativeParams()).observe(bar);
+  window.addEventListener("resize", () => pushNativeParams());
+  let moving = 0;
+  const follow = () => {
+    pushNativeParams();
+    if (moving > 0) requestAnimationFrame(follow);
+  };
+  const isMove = (e) => e.target === bar && /^(margin|height)/.test(e.propertyName);
+  bar.addEventListener("transitionrun", (e) => {
+    if (isMove(e) && moving++ === 0) requestAnimationFrame(follow);
+  });
+  const settled = (e) => {
+    if (!isMove(e)) return;
+    moving = Math.max(0, moving - 1);
+    pushNativeParams();
+  };
+  bar.addEventListener("transitionend", settled);
+  bar.addEventListener("transitioncancel", settled);
 }
 
 // Send the current look to the native renderer. At most one call in flight;
@@ -304,7 +342,10 @@ function pushNativeParams() {
   }
   nativeParamsBusy = true;
   const dark = document.documentElement.getAttribute("data-theme") !== "light";
-  invoke("set_native_glass_params", { params: { ...glassSettings, dark } })
+  const slab = searchSlab();
+  // The page's own plate under the bar gets lighter where the slab is drawn.
+  launcherContainer?.classList.toggle("native-slab", slab.lens[2] > 0);
+  invoke("set_native_glass_params", { params: { ...glassSettings, dark, ...slab } })
     .catch((e) => console.warn("[FromZero] Native glass params rejected:", e))
     .finally(() => {
       nativeParamsBusy = false;
