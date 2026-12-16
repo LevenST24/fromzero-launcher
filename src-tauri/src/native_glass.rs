@@ -7,7 +7,7 @@
 //! instead:
 //!
 //! * A DirectComposition visual is attached to the launcher window *below*
-//!   the WebView2 child window and shows a premultiplied-alpha surface.
+//!   the WebView2 child window and shows a premultiplied-alpha layer.
 //! * The flat face of the glass is left transparent. DWM composes the real
 //!   desktop through it in the same frame, so it has no latency at all; the
 //!   shader only lays a flat tint and light over it, like a sheet of glass on
@@ -16,23 +16,27 @@
 //! * Only the curved rim, where real glass bends light, needs the pixels
 //!   behind the window. They come from Windows.Graphics.Capture on our own
 //!   D3D11 device; each new frame is drawn by the GPU straight from the
-//!   capture texture and committed immediately, so the rim trails the desktop
-//!   by one refresh (measured: 4.25 ms on a 240 Hz panel, p95 4.5 ms).
+//!   capture texture and handed to DWM at once. An update that is early
+//!   enough is shown in the same refresh as the desktop it was drawn from;
+//!   any other one a refresh later, drawn ahead to where the desktop has
+//!   scrolled by then.
 //! * Frames identical to the one on screen (the capture re-delivers the
 //!   desktop after each update of our own layer) are detected on the GPU and
 //!   skipped, so a still screen costs no drawing at all. While the GPU is
 //!   busy with other work, the thread sleeps until the answer is there.
 //!
 //! The launcher window (including this visual) is excluded from capture, so
-//! the glass never sees itself. A DirectComposition surface is used rather
-//! than a swap chain: there is no Present call, so FPS overlays that hook
+//! the glass never sees itself. Its updates reach DWM through the composition
+//! swapchain API of Windows 11, or a DirectComposition surface where that does
+//! not serve, and never through a DXGI swap chain: FPS overlays that hook its
 //! Present (RivaTuner/Afterburner) do not paint themselves onto the launcher.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use serde::Deserialize;
-use windows::core::{Interface, PCSTR, PCWSTR};
+use windows::core::{h, w, IUnknown, Interface, Owned, GUID, HRESULT, PCSTR, PCWSTR};
+use windows::Foundation::Metadata::ApiInformation;
 use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Graphics::Capture::{
     Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureDirtyRegionMode,
@@ -41,7 +45,13 @@ use windows::Graphics::Capture::{
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
-use windows::Win32::Foundation::{HANDLE, HMODULE, HWND, LUID, POINT, RECT};
+use windows::Win32::Foundation::{
+    HANDLE, HMODULE, HWND, LUID, POINT, PRESENTATION_ERROR_LOST, RECT, WAIT_OBJECT_0,
+};
+use windows::Win32::Graphics::CompositionSwapchain::{
+    IPresentationBuffer, IPresentationFactory, IPresentationManager, IPresentationSurface,
+    SystemInterruptTime,
+};
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCompile, D3DCOMPILE_OPTIMIZATION_LEVEL3};
 use windows::Win32::Graphics::Direct3D::{
     ID3DBlob, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_10_0,
@@ -55,13 +65,15 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11Texture2D, ID3D11VertexShader, D3D11_ASYNC_GETDATA_DONOTFLUSH,
     D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX,
     D3D11_BUFFER_DESC, D3D11_COMPARISON_NEVER, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-    D3D11_FENCE_FLAG_NONE, D3D11_FILTER_ANISOTROPIC, D3D11_QUERY_DESC, D3D11_QUERY_OCCLUSION,
-    D3D11_RESOURCE_MISC_GENERATE_MIPS, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
-    D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT, D3D11_VIEWPORT,
+    D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS, D3D11_FENCE_FLAG_NONE,
+    D3D11_FILTER_ANISOTROPIC, D3D11_QUERY_DESC, D3D11_QUERY_OCCLUSION,
+    D3D11_RESOURCE_MISC_GENERATE_MIPS, D3D11_RESOURCE_MISC_SHARED,
+    D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
+    D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT, D3D11_VIEWPORT,
 };
 use windows::Win32::Graphics::DirectComposition::{
-    DCompositionCreateDevice2, IDCompositionDesktopDevice, IDCompositionDevice,
-    IDCompositionSurface, IDCompositionTarget, IDCompositionVisual2,
+    DCompositionCreateDevice2, DCompositionCreateSurfaceHandle, IDCompositionDesktopDevice,
+    IDCompositionDevice, IDCompositionSurface, IDCompositionTarget, IDCompositionVisual2,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -76,11 +88,17 @@ use windows::Win32::Graphics::Gdi::{
     ENUM_CURRENT_SETTINGS, HMONITOR, MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::Com::CoIncrementMTAUsage;
-use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject, INFINITE};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use windows::Win32::System::Threading::{
+    CreateEventW, CreateWaitableTimerExW, SetEvent, SetWaitableTimer, WaitForSingleObject,
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, TIMER_ALL_ACCESS,
+};
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+use windows::Win32::System::WindowsProgramming::QueryInterruptTimePrecise;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
@@ -267,7 +285,6 @@ Texture2D<float4> gCoarse : register(t3);  // x = mean difference, y = samples
 Texture2D<float4> gFine : register(t4);
 Texture2D<float4> gMotion : register(t5);  // xy = shift (px), z = confidence
 Texture2D<float4> gLast : register(t6);    // the same for the frame before (zero if none)
-SamplerState gSamp : register(s0);
 
 cbuffer Glass : register(b0)
 {
@@ -288,8 +305,10 @@ float luma(float3 c)
 }
 
 // Sum of |src(x) - prev(x - c)| and the number of samples, over one band of
-// the panel on mip `mip` (every `step` texels), counting only the samples
-// where the content changed.
+// the panel on mip `mip` (one in every `step` by `step` texels), counting
+// only the samples where the content changed. Each one sits elsewhere in its
+// square: on a plain grid, lines of text spaced like the grid show the same
+// part of every line to all samples, and shifts a few px apart look alike.
 float2 bandScore(int2 c, int mip, int step, int band)
 {
     uint w, h, levels;
@@ -305,9 +324,12 @@ float2 bandScore(int2 c, int mip, int step, int band)
     float n = 0.0;
     [loop] for (int r = r0; r < r1; r++)
     {
-        int y = lo.y + r * step;
-        [loop] for (int x = lo.x; x < hi.x; x += step)
+        [loop] for (int c0 = 0; lo.x + c0 * step < hi.x; c0++)
         {
+            int x = lo.x + c0 * step + (c0 * 5 + r * 7) % step;
+            int y = lo.y + r * step + (c0 * 7 + r * 11) % step;
+            if (x >= hi.x || y >= hi.y)
+                continue;
             float a = luma(gSrc.Load(int3(x, y, mip)).rgb);
             if (abs(a - luma(gPrev.Load(int3(x, y, mip)).rgb)) < CHANGED)
                 continue;
@@ -416,25 +438,27 @@ float4 PSPick(float4 pos : SV_Position) : SV_Target
 // the glass takes the gate of their neighbours.
 float4 PSGate(float4 pos : SV_Position) : SV_Target
 {
-    float2 mv = gMotion.Load(int3(0, 0, 0)).xy;
+    int2 mv = int2(round(gMotion.Load(int3(0, 0, 0)).xy));
     uint w, h, levels;
     gSrc.GetDimensions(0, w, h, levels);
-    int2 dim = int2(max(w >> 2, 1u), max(h >> 2, 1u));
-    int2 cell = int2(pos.xy) * 8;   // 8 texels of mip 2 = 32 px
+    int2 dim = int2(w, h);
+    int2 cell = int2(pos.xy) * 32;
+    // On single pixels: what scrolled by whole pixels matches exactly, fine
+    // text too, which a smaller copy would blur differently at every shift.
     float e0 = 0.0;
     float e1 = 0.0;
     float n = 0.0;
-    [unroll] for (int y = 1; y < 8; y += 2)
+    [loop] for (int y = 2; y < 32; y += 4)
     {
-        [unroll] for (int x = 1; x < 8; x += 2)
+        [loop] for (int x = 2; x < 32; x += 4)
         {
-            int2 t = cell + int2(x, y);
+            // Odd rows and columns in turns, so that thin lines get hit.
+            int2 t = cell + int2(x + ((y >> 2) & 1), y + ((x >> 2) & 1));
             if (t.x < dim.x && t.y < dim.y)
             {
-                float a = luma(gSrc.Load(int3(t, 2)).rgb);
-                e0 += abs(a - luma(gPrev.Load(int3(t, 2)).rgb));
-                float2 uv = (float2(t) + 0.5 - mv * 0.25) / float2(dim);
-                e1 += abs(a - luma(gPrev.SampleLevel(gSamp, uv, 2.0).rgb));
+                float a = luma(gSrc.Load(int3(t, 0)).rgb);
+                e0 += abs(a - luma(gPrev.Load(int3(t, 0)).rgb));
+                e1 += abs(a - luma(gPrev.Load(int3(clamp(t - mv, int2(0, 0), dim - 1), 0)).rgb));
                 n += 1.0;
             }
         }
@@ -1015,6 +1039,221 @@ struct SrcCopy {
     origin: (i32, i32),
 }
 
+/// What the glass is drawn into.
+enum Layer {
+    /// Buffers of our own that DWM shows in turns (the composition swapchain
+    /// API of Windows 11). An update takes less CPU time than through a
+    /// surface, DWM can still take it up in the refresh it is working on, and
+    /// it can be held back for the next one.
+    Buffers(Buffers),
+    /// A DirectComposition surface (older systems), and the render target
+    /// view of the texture it handed out last (it hands out the same few
+    /// textures over and over).
+    Surface(
+        IDCompositionSurface,
+        Option<(usize, ID3D11RenderTargetView)>,
+    ),
+}
+
+struct Buffers {
+    manager: IPresentationManager,
+    surface: IPresentationSurface,
+    list: Vec<(ID3D11RenderTargetView, IPresentationBuffer)>,
+    /// `surface` as content for the visual, until the first update is in it.
+    content: Option<IUnknown>,
+    /// Set once `manager` cannot show anything any more.
+    lost: Owned<HANDLE>,
+    /// What both APIs know `surface` by.
+    _handle: Owned<HANDLE>,
+}
+
+/// One on the screen, one on its way there, one to draw into.
+const BUFFERS: usize = 3;
+
+impl Buffers {
+    fn new(
+        device: &ID3D11Device,
+        dcomp: &IDCompositionDesktopDevice,
+        w: u32,
+        h: u32,
+    ) -> windows::core::Result<Self> {
+        const COMPOSITIONOBJECT_ALL_ACCESS: u32 = 3;
+        let fail = || windows::core::Error::from(windows::Win32::Foundation::E_FAIL);
+        let factory = presentation_factory(device).ok_or_else(fail)?;
+        unsafe {
+            let manager = factory.CreatePresentationManager()?;
+            let handle = Owned::new(DCompositionCreateSurfaceHandle(
+                COMPOSITIONOBJECT_ALL_ACCESS,
+                None,
+            )?);
+            let surface = manager.CreatePresentationSurface(*handle)?;
+            surface.SetAlphaMode(DXGI_ALPHA_MODE_PREMULTIPLIED)?;
+            surface.SetSourceRect(&RECT {
+                left: 0,
+                top: 0,
+                right: w as i32,
+                bottom: h as i32,
+            })?;
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: (D3D11_RESOURCE_MISC_SHARED.0 | D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0)
+                    as u32,
+            };
+            let mut list = Vec::with_capacity(BUFFERS);
+            for _ in 0..BUFFERS {
+                let mut tex = None;
+                let mut rtv = None;
+                device.CreateTexture2D(&desc, None, Some(&mut tex))?;
+                let tex = tex.ok_or_else(fail)?;
+                device.CreateRenderTargetView(&tex, None, Some(&mut rtv))?;
+                list.push((rtv.ok_or_else(fail)?, manager.AddBufferFromResource(&tex)?));
+            }
+            let content = dcomp.CreateSurfaceFromHandle(*handle)?;
+            let lost = Owned::new(manager.GetLostEvent()?);
+            Ok(Buffers {
+                manager,
+                surface,
+                list,
+                content: Some(content),
+                lost,
+                _handle: handle,
+            })
+        }
+    }
+
+    /// A buffer that DWM is done with, if there is one. An error once the
+    /// manager is lost, since none is ever handed back then.
+    fn free(
+        &self,
+    ) -> windows::core::Result<Option<&(ID3D11RenderTargetView, IPresentationBuffer)>> {
+        let free = self
+            .list
+            .iter()
+            .find(|(_, b)| unsafe { b.IsAvailable() }.is_ok_and(|free| free != 0));
+        if free.is_none() && unsafe { WaitForSingleObject(*self.lost, 0) } == WAIT_OBJECT_0 {
+            return Err(PRESENTATION_ERROR_LOST.into());
+        }
+        Ok(free)
+    }
+}
+
+/// Whether the capture can tell which parts of the screen a frame changed
+/// (Windows 11 24H2 and later).
+fn reports_dirty_regions() -> bool {
+    ApiInformation::IsPropertyPresent(
+        h!("Windows.Graphics.Capture.GraphicsCaptureSession"),
+        h!("DirtyRegionMode"),
+    )
+    .unwrap_or(false)
+}
+
+/// `CreatePresentationFactory` of dcomp.dll. It is looked up at run time:
+/// Windows 10 does not have it, and the launcher would not start there with
+/// an import of it.
+fn presentation_factory(device: &ID3D11Device) -> Option<IPresentationFactory> {
+    type Create = unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *const GUID,
+        *mut *mut core::ffi::c_void,
+    ) -> HRESULT;
+    unsafe {
+        let dll = GetModuleHandleW(w!("dcomp.dll")).ok()?;
+        let create = GetProcAddress(dll, PCSTR(c"CreatePresentationFactory".as_ptr().cast()))?;
+        // SAFETY: the documented signature of that function.
+        let create: Create = std::mem::transmute(create);
+        let mut raw = std::ptr::null_mut();
+        create(device.as_raw(), &IPresentationFactory::IID, &mut raw)
+            .ok()
+            .ok()?;
+        if raw.is_null() {
+            return None;
+        }
+        let factory = IPresentationFactory::from_raw(raw);
+        (factory.IsPresentationSupported() != 0).then_some(factory)
+    }
+}
+
+/// Which refresh an update of the glass reaches the screen in. One that is
+/// sent early enough still makes the refresh of the very frame it was drawn
+/// from: the rim then shows what the live face next to it shows. While what is
+/// behind moves, any other one is drawn ahead, to where it will be a refresh
+/// later, and is shown then and no sooner (`Gpu::show`). Where the line runs
+/// depends on the system, the GPU and its load. It is learned from the updates
+/// that were not held back: they come back with the time stamp of the refresh
+/// they made (`Gpu::changes_near`).
+struct Landing {
+    /// Updates decided on earlier than this, counted from the time stamp of
+    /// their frame, are taken to make its refresh (100 ns).
+    limit: i64,
+    /// The update sent last, until it comes back: when it was decided on
+    /// (counted the same way), and the time stamp of its frame.
+    sent: Option<(i64, i64)>,
+}
+
+impl Landing {
+    /// Where the line was measured (Windows 11, 240 Hz), with some room; or no
+    /// update at all in time, where none come back to learn it from.
+    fn new(come_back: bool) -> Self {
+        Landing {
+            limit: if come_back { -15_000 } else { i64::MIN },
+            sent: None,
+        }
+    }
+
+    fn in_time(&self, phase: i64) -> bool {
+        phase < self.limit
+    }
+
+    /// The update sent last was in the refresh stamped `stamp`. One that came
+    /// too late moves the line by more than one that was in time against
+    /// expectation: holding an update back costs nothing that shows, while one
+    /// that misses its refresh leaves the rim behind for that long.
+    fn came_back(&mut self, stamp: i64, refresh: i64) {
+        let Some((phase, frame)) = self.sent.take() else {
+            return;
+        };
+        let in_time = stamp - frame < refresh / 2;
+        if in_time != self.in_time(phase) {
+            let step = if in_time { refresh / 80 } else { -refresh / 10 };
+            self.limit = (self.limit + step).clamp(-refresh, refresh);
+        }
+    }
+}
+
+/// The clock of the capture's time stamps (100 ns).
+fn clock() -> i64 {
+    static HZ: OnceLock<i64> = OnceLock::new();
+    let (mut hz, mut now) = (0, 0);
+    unsafe {
+        let hz = *HZ.get_or_init(|| {
+            let _ = QueryPerformanceFrequency(&mut hz);
+            hz.max(1)
+        });
+        let _ = QueryPerformanceCounter(&mut now);
+        (i128::from(now) * 10_000_000 / i128::from(hz)) as i64
+    }
+}
+
+/// Where one update of the glass is drawn (`Gpu::canvas`).
+struct Canvas {
+    rtv: ID3D11RenderTargetView,
+    /// Where our rectangle lies in the view's texture.
+    at: POINT,
+    /// The buffer to show (None: the surface takes its texture back).
+    buffer: Option<IPresentationBuffer>,
+}
+
 struct Gpu {
     hwnd: HWND,
     device: ID3D11Device,
@@ -1031,11 +1270,17 @@ struct Gpu {
     dcomp: IDCompositionDesktopDevice,
     _target: IDCompositionTarget,
     visual: IDCompositionVisual2,
-    surface: Option<IDCompositionSurface>,
-    surface_size: (u32, u32),
-    /// Render target view of the texture DComp handed out last (it hands out
-    /// the same few textures over and over).
-    rtv: Option<(usize, ID3D11RenderTargetView)>,
+    /// Made at the first draw, and again for a new window size (the one
+    /// before stays until the new one shows something).
+    layer: Option<Layer>,
+    old_layer: Option<Layer>,
+    layer_size: (u32, u32),
+    /// Cleared when buffers do not work here: the surface is used then.
+    use_buffers: bool,
+    /// Draws in a row that found no free buffer, and when the last one was:
+    /// what they would have shown is still to be drawn (`settle`).
+    owed: u32,
+    owed_at: std::time::Instant,
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
     cbuf: ID3D11Buffer,
@@ -1049,6 +1294,11 @@ struct Gpu {
     cmp_ps: ID3D11PixelShader,
     cmp_rt: Option<(u32, u32, ID3D11RenderTargetView)>,
     query: ID3D11Query,
+    /// Frames in a row that differed from the one before (as far as known),
+    /// and whether the answer for one that was not waited for is still to be
+    /// read (`ingest`).
+    changing: u32,
+    unread: bool,
     /// Puts the wait for the compare's answer to sleep (None without fences).
     fence: Option<Fence>,
     /// Tone pass: one pixel holding the bright and dark levels of what is
@@ -1072,12 +1322,18 @@ struct Gpu {
     prev_time: i64,
     /// Refresh period of the monitor captured (100 ns).
     refresh: i64,
-    /// The next draw predicts the rim; the motion targets hold the result
-    /// for `src` and the frame before it; when the last draw predicted.
+    /// What is behind moves from frame to frame, so a rim shown a refresh
+    /// later is drawn ahead; the motion targets hold the result for `src` and
+    /// the frame before it; when the last draw was one drawn ahead.
     predict: bool,
     motion_valid: bool,
     predicted: Option<std::time::Instant>,
+    landing: Landing,
 }
+
+/// Changed frames in a row after which the next one is taken to be changed
+/// too (`Gpu::ingest`).
+const SURE_CHANGING: u32 = 4;
 
 /// Grid sizes of MOTION_SHADER (2 * COARSE_R + 1, 2 * FINE_R + 1, BANDS)
 /// and its gate block (px).
@@ -1195,6 +1451,8 @@ struct Native {
     /// Auto-reset event the GPU sets when work a thread waits for is done
     /// (`Fence`); one thread waits at a time, holding `gpu`.
     done: HANDLE,
+    /// Goes off at the glass's next deadline (`schedule`, `settle_loop`).
+    timer: HANDLE,
 }
 
 // SAFETY: the D3D11 device is created free-threaded (multithread protected);
@@ -1235,6 +1493,10 @@ fn init_inner(hwnd: HWND, params: GlassParams) -> windows::core::Result<()> {
     }
     let lost = unsafe { CreateEventW(None, false, false, PCWSTR::null())? };
     let done = unsafe { CreateEventW(None, false, false, PCWSTR::null())? };
+    // High resolution where the system has it (Windows 10 1803 and later).
+    let make_timer =
+        |flags| unsafe { CreateWaitableTimerExW(None, PCWSTR::null(), flags, TIMER_ALL_ACCESS.0) };
+    let timer = make_timer(CREATE_WAITABLE_TIMER_HIGH_RESOLUTION).or_else(|_| make_timer(0))?;
     let gpu = Gpu::new(hwnd, lost, done)?;
     let native = Native {
         hwnd,
@@ -1245,17 +1507,15 @@ fn init_inner(hwnd: HWND, params: GlassParams) -> windows::core::Result<()> {
         epoch: AtomicU64::new(1),
         lost,
         done,
+        timer,
     };
     if NATIVE.set(native).is_err() {
         return Ok(());
     }
     if let Some(n) = NATIVE.get() {
-        if let Ok(h) = std::thread::Builder::new()
+        let _ = std::thread::Builder::new()
             .name("glass-settle".into())
-            .spawn(move || settle_loop(n))
-        {
-            let _ = SETTLE.set(h.thread().clone());
-        }
+            .spawn(move || settle_loop(n));
         let _ = std::thread::Builder::new()
             .name("glass-recover".into())
             .spawn(move || recover_loop(n));
@@ -1431,6 +1691,9 @@ impl Gpu {
         let adapter = unsafe { dxgi_device.GetAdapter() }
             .ok()
             .and_then(|a| adapter_luid(&a));
+        // Buffers are used where our updates come back with the time stamp of
+        // their refresh: without it there is no telling when they are shown.
+        let come_back = reports_dirty_regions();
         // Wakes the recovery thread when the driver removes the device.
         let removed_cookie = device
             .cast::<ID3D11Device4>()
@@ -1449,9 +1712,12 @@ impl Gpu {
             dcomp,
             _target: target,
             visual,
-            surface: None,
-            surface_size: (0, 0),
-            rtv: None,
+            layer: None,
+            old_layer: None,
+            layer_size: (0, 0),
+            use_buffers: come_back,
+            owed: 0,
+            owed_at: std::time::Instant::now(),
             vs: vs.ok_or_else(fail)?,
             ps,
             cbuf: cbuf.ok_or_else(fail)?,
@@ -1462,6 +1728,8 @@ impl Gpu {
             cmp_ps,
             cmp_rt: None,
             query: query.ok_or_else(fail)?,
+            changing: 0,
+            unread: false,
             fence,
             tone_ps,
             tone,
@@ -1477,6 +1745,7 @@ impl Gpu {
             predict: false,
             motion_valid: false,
             predicted: None,
+            landing: Landing::new(come_back),
         })
     }
 
@@ -1532,7 +1801,9 @@ impl Drop for Gpu {
 }
 
 /// D3D11 device on `adapter` (the one that drives the window's monitor), or
-/// on the default hardware adapter.
+/// on the default hardware adapter. Without the driver's own worker threads:
+/// NVIDIA's took more CPU time for the glass's few draws per refresh than
+/// our calls themselves.
 fn create_device(
     adapter: Option<&IDXGIAdapter>,
 ) -> windows::core::Result<(ID3D11Device, ID3D11DeviceContext)> {
@@ -1542,6 +1813,8 @@ fn create_device(
         D3D_FEATURE_LEVEL_10_1,
         D3D_FEATURE_LEVEL_10_0,
     ];
+    let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT
+        | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS;
     let mut device = None;
     let mut context = None;
     unsafe {
@@ -1550,7 +1823,7 @@ fn create_device(
                 a,
                 D3D_DRIVER_TYPE_UNKNOWN,
                 HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                flags,
                 Some(&levels),
                 D3D11_SDK_VERSION,
                 Some(&mut device),
@@ -1566,7 +1839,7 @@ fn create_device(
                 None,
                 D3D_DRIVER_TYPE_HARDWARE,
                 HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                flags,
                 Some(&levels),
                 D3D11_SDK_VERSION,
                 Some(&mut device),
@@ -1667,12 +1940,20 @@ impl Gpu {
     /// of our own layer makes the capture deliver the unchanged desktop once
     /// more. Drawing that would trigger the next such delivery, and the glass
     /// would keep DWM and the GPU busy at the full refresh rate for nothing.
+    ///
+    /// With `dirty`, such a delivery has been told from a change already
+    /// (`changes_near`). Then, while one frame after the other differs (a
+    /// scroll, a video), the next one is taken to differ too, so that it is
+    /// drawn without waiting for the GPU's answer. One in eight is compared
+    /// all the same, its answer read at the frame after it; one that did not
+    /// differ ends this.
     fn ingest(
         &mut self,
         frame: &ID3D11Texture2D,
         mon_origin: (i32, i32),
         time: i64,
         refresh: i64,
+        dirty: bool,
     ) -> windows::core::Result<bool> {
         self.refresh = refresh;
         let Some((cx, cy, cw, ch)) = client_rect_screen(self.hwnd) else {
@@ -1710,7 +1991,29 @@ impl Gpu {
             origin: (x0 + mon_origin.0, y0 + mon_origin.1),
             ..next
         };
-        if self.same_as_shown(&next) {
+        if self.unread {
+            if let Ok(Some(differing)) = self.compared() {
+                self.unread = false;
+                if differing == 0 {
+                    self.changing = 0;
+                }
+            }
+        }
+        let same = if dirty && self.changing >= SURE_CHANGING {
+            if !self.unread && self.changing % 8 == 0 {
+                self.unread = self.start_compare(&next);
+            }
+            false
+        } else {
+            self.unread = false;
+            self.same_as_shown(&next)
+        };
+        self.changing = if same {
+            0
+        } else {
+            self.changing.saturating_add(1)
+        };
+        if same {
             // `spare` no longer holds the frame before `src`; the motion
             // found from it still holds.
             self.spare = Some(next);
@@ -1737,10 +2040,16 @@ impl Gpu {
     /// Whether a frame may change what the glass shows: it reports a change
     /// where the glass reads the screen (the window and MARGIN around it, in
     /// the frame's monitor coordinates), or the window moved since `src` was
-    /// copied. A region that is exactly the window is our own update coming
-    /// back (the window is excluded from the capture, see `ingest`): nothing
-    /// behind changed. Anything it cannot tell counts as a change.
-    fn changes_near(&self, frame: &Direct3D11CaptureFrame, mon_origin: (i32, i32)) -> bool {
+    /// copied. A region that is exactly the window (what of it is on the
+    /// monitor) is our own update coming back (the window is excluded from the
+    /// capture, see `ingest`): nothing behind changed. Anything it cannot tell
+    /// counts as a change.
+    fn changes_near(
+        &mut self,
+        frame: &Direct3D11CaptureFrame,
+        mon_origin: (i32, i32),
+        mon_size: SizeInt32,
+    ) -> bool {
         let Some(win) = client_rect_screen(self.hwnd) else {
             return true;
         };
@@ -1756,12 +2065,30 @@ impl Gpu {
         let Ok(count) = rects.Size() else {
             return true;
         };
-        (0..count).any(|i| {
-            rects.GetAt(i).map_or(true, |r| {
-                let own = r.X == wx && r.Y == wy && r.Width == ww && r.Height == wh;
-                !own && r.X < x1 && r.X + r.Width > x0 && r.Y < y1 && r.Y + r.Height > y0
-            })
-        })
+        let own = (
+            wx.max(0),
+            wy.max(0),
+            (wx + ww).min(mon_size.Width),
+            (wy + wh).min(mon_size.Height),
+        );
+        let (mut near, mut came_back) = (false, false);
+        for i in 0..count {
+            let Ok(r) = rects.GetAt(i) else {
+                return true;
+            };
+            let (rx1, ry1) = (r.X + r.Width, r.Y + r.Height);
+            if (r.X, r.Y, rx1, ry1) == own {
+                came_back = true;
+            } else {
+                near |= r.X < x1 && rx1 > x0 && r.Y < y1 && ry1 > y0;
+            }
+        }
+        if came_back {
+            if let Ok(stamp) = frame.SystemRelativeTime() {
+                self.landing.came_back(stamp.Duration, self.refresh);
+            }
+        }
+        near
     }
 
     /// Called by the settle thread: once nothing new came in for 2.25
@@ -1776,10 +2103,19 @@ impl Gpu {
         if settled {
             self.predict = false;
         }
-        if settled || (self.fading() && self.last_draw.elapsed() >= self.refresh_period()) {
+        if settled
+            || (self.fading() && self.last_draw.elapsed() >= self.refresh_period())
+            || (self.owed > 0 && self.owed_at.elapsed() >= self.owed_after())
+        {
             self.draw(p)?;
         }
         Ok(())
+    }
+
+    /// When to try again after `owed` draws found no free buffer: at the next
+    /// refresh, then less and less often while DWM takes none up.
+    fn owed_after(&self) -> std::time::Duration {
+        self.refresh_period() * (1 << (self.owed.clamp(1, 8) - 1))
     }
 
     fn settle_after(&self) -> std::time::Duration {
@@ -1932,11 +2268,10 @@ impl Gpu {
         })
     }
 
-    /// Compare a fresh copy with the one on screen, on the GPU: an occlusion
-    /// query counts the pixels that differ. The answer comes after about
-    /// 0.2 ms; a longer wait (the GPU busy with other work) is slept through
-    /// on a fence rather than polled. Any failure counts as "changed".
-    fn same_as_shown(&mut self, next: &SrcCopy) -> bool {
+    /// Have the GPU compare a fresh copy with the one on screen: an occlusion
+    /// query counts the pixels that differ (`compared`). False if it could not
+    /// (then the two count as different).
+    fn start_compare(&mut self, next: &SrcCopy) -> bool {
         let (w, h) = (next.w, next.h);
         let cur_srv = match &self.src {
             Some(c) if c.w == w && c.h == h && c.origin == next.origin => c.srv.clone(),
@@ -2011,51 +2346,167 @@ impl Gpu {
             ctx.End(&self.query);
             ctx.PSSetShaderResources(0, Some(&[None, None]));
             ctx.OMSetRenderTargets(None, None);
-            // The answer comes after 0.1-0.5 ms (measured: 0.19 ms on average
-            // while a page scrolls behind): polled for up to SPIN, which
-            // answers soonest. Past that the GPU is busy with other work (a
-            // game, a video), and the thread sleeps until it is done instead
-            // of polling for up to 4 ms at every frame.
-            const SPIN: std::time::Duration = std::time::Duration::from_micros(500);
-            let limit = std::time::Duration::from_millis(4);
-            let started = std::time::Instant::now();
-            let mut fence = match self.fence.as_mut() {
-                Some(f) => f.signal().then_some(&*f),
-                None => {
-                    ctx.Flush();
-                    None
-                }
-            };
-            loop {
-                let mut differing = u64::MAX;
-                let polled = ctx.GetData(
-                    &self.query,
-                    Some(&mut differing as *mut u64 as *mut _),
-                    std::mem::size_of::<u64>() as u32,
-                    D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32,
-                );
-                if polled.is_err() {
-                    return false;
-                }
-                if differing != u64::MAX {
-                    return differing == 0;
-                }
-                let waited = started.elapsed();
-                if waited > limit {
-                    return false;
-                }
-                if waited > SPIN {
-                    if let Some(f) = fence.take() {
-                        if !f.sleep(limit - waited) {
-                            return false;
-                        }
-                        continue;
-                    }
-                }
-                std::hint::spin_loop();
+        }
+        true
+    }
+
+    /// How many pixels the last compare found to differ; None while the GPU
+    /// has not got to it yet.
+    fn compared(&self) -> windows::core::Result<Option<u64>> {
+        let mut differing = u64::MAX;
+        unsafe {
+            self.context.GetData(
+                &self.query,
+                Some(&mut differing as *mut u64 as *mut _),
+                std::mem::size_of::<u64>() as u32,
+                D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32,
+            )?;
+        }
+        Ok((differing != u64::MAX).then_some(differing))
+    }
+
+    /// Compare a fresh copy with the one on screen and wait for the answer. It
+    /// comes after about 0.2 ms; a longer wait (the GPU busy with other work)
+    /// is slept through on a fence rather than polled. Any failure counts as
+    /// "changed".
+    fn same_as_shown(&mut self, next: &SrcCopy) -> bool {
+        if !self.start_compare(next) {
+            return false;
+        }
+        // The answer comes after 0.1-0.5 ms (measured: 0.19 ms on average
+        // while a page scrolls behind): polled for up to SPIN, which answers
+        // soonest. Past that the GPU is busy with other work (a game, a
+        // video), and the thread sleeps until it is done instead of polling
+        // for up to 4 ms at every frame.
+        const SPIN: std::time::Duration = std::time::Duration::from_micros(500);
+        let limit = std::time::Duration::from_millis(4);
+        let started = std::time::Instant::now();
+        let mut signalled = match self.fence.as_mut() {
+            Some(f) => f.signal(),
+            None => {
+                unsafe { self.context.Flush() };
+                false
             }
+        };
+        loop {
+            match self.compared() {
+                Err(_) => return false,
+                Ok(Some(differing)) => return differing == 0,
+                Ok(None) => {}
+            }
+            let waited = started.elapsed();
+            if waited > limit {
+                return false;
+            }
+            if waited > SPIN && std::mem::take(&mut signalled) {
+                let done = self.fence.as_ref().map(|f| f.sleep(limit - waited));
+                if done != Some(true) {
+                    return false;
+                }
+                continue;
+            }
+            std::hint::spin_loop();
         }
     }
+
+    /// Where to draw the next update for a window of this size. None while
+    /// DWM still holds every buffer.
+    fn canvas(&mut self, w: u32, h: u32) -> windows::core::Result<Option<Canvas>> {
+        if self.layer.is_none() || (w, h) != self.layer_size {
+            let mut layer = None;
+            if self.use_buffers {
+                match Buffers::new(&self.device, &self.dcomp, w, h) {
+                    Ok(b) => layer = Some(Layer::Buffers(b)),
+                    Err(_) => self.use_buffers = false,
+                }
+            }
+            let layer = match layer {
+                Some(l) => l,
+                None => unsafe {
+                    let surface = self.dcomp.CreateSurface(
+                        w,
+                        h,
+                        DXGI_FORMAT_B8G8R8A8_UNORM,
+                        DXGI_ALPHA_MODE_PREMULTIPLIED,
+                    )?;
+                    self.visual.SetContent(&surface)?;
+                    Layer::Surface(surface, None)
+                },
+            };
+            self.old_layer = self.layer.replace(layer);
+            self.layer_size = (w, h);
+        }
+        match self.layer.as_mut() {
+            Some(Layer::Buffers(b)) => Ok(b.free()?.map(|(rtv, buffer)| Canvas {
+                rtv: rtv.clone(),
+                at: POINT::default(),
+                buffer: Some(buffer.clone()),
+            })),
+            // The whole surface is redrawn every time. DComp hands out a
+            // texture (possibly an atlas) and where our rectangle lies in it.
+            Some(Layer::Surface(surface, known)) => {
+                let mut at = POINT::default();
+                let target: ID3D11Texture2D = unsafe { surface.BeginDraw(None, &mut at)? };
+                let key = target.as_raw() as usize;
+                let rtv = match known.take() {
+                    Some((k, rtv)) if k == key => Ok(Some(rtv)),
+                    _ => {
+                        let mut rtv = None;
+                        unsafe {
+                            self.device
+                                .CreateRenderTargetView(&target, None, Some(&mut rtv))
+                        }
+                        .map(|()| rtv)
+                    }
+                };
+                match rtv {
+                    Ok(Some(rtv)) => {
+                        *known = Some((key, rtv.clone()));
+                        let buffer = None;
+                        Ok(Some(Canvas { rtv, at, buffer }))
+                    }
+                    other => {
+                        unsafe {
+                            let _ = surface.EndDraw();
+                        }
+                        other.map(|_| None)
+                    }
+                }
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Hand a drawn update to DWM, which shows it at its next composition (no
+    /// vsync wait here) or, in a buffer, at the first one for a refresh at
+    /// `from` or later (on the clock of the capture's time stamps).
+    fn show(&mut self, canvas: Canvas, from: Option<i64>) -> windows::core::Result<()> {
+        unsafe {
+            match (self.layer.as_mut(), canvas.buffer) {
+                (Some(Layer::Buffers(b)), Some(buffer)) => {
+                    // Counted on the interrupt time clock; 0: at once.
+                    let value = from.map_or(0, |at| {
+                        QueryInterruptTimePrecise().saturating_add_signed(at - clock())
+                    });
+                    b.surface.SetBuffer(&buffer)?;
+                    b.manager.SetTargetTime(SystemInterruptTime { value })?;
+                    b.manager.Present()?;
+                    if let Some(content) = b.content.take() {
+                        self.visual.SetContent(&content)?;
+                        self.dcomp.Commit()?;
+                    }
+                }
+                (Some(Layer::Surface(surface, _)), _) => {
+                    surface.EndDraw()?;
+                    self.dcomp.Commit()?;
+                }
+                _ => {}
+            }
+        }
+        self.old_layer = None;
+        Ok(())
+    }
+
     fn draw(&mut self, p: &GlassParams) -> windows::core::Result<()> {
         let Some((cx, cy, cw, ch)) = client_rect_screen(self.hwnd) else {
             return Ok(());
@@ -2063,52 +2514,17 @@ impl Gpu {
         if cw == 0 || ch == 0 {
             return Ok(());
         }
-        if self.surface.is_none() || (cw, ch) != self.surface_size {
-            let surface = unsafe {
-                self.dcomp.CreateSurface(
-                    cw,
-                    ch,
-                    DXGI_FORMAT_B8G8R8A8_UNORM,
-                    DXGI_ALPHA_MODE_PREMULTIPLIED,
-                )?
-            };
-            unsafe { self.visual.SetContent(&surface)? };
-            self.surface = Some(surface);
-            self.surface_size = (cw, ch);
-            self.rtv = None;
-        }
-        let Some(surface) = self.surface.clone() else {
-            return Ok(());
-        };
-
-        // The whole surface is redrawn every time. DComp hands out a texture
-        // (possibly an atlas) and the offset of our rectangle inside it.
-        let mut offset = POINT { x: 0, y: 0 };
-        let target: ID3D11Texture2D = unsafe { surface.BeginDraw(None, &mut offset)? };
-        let key = target.as_raw() as usize;
-        if !matches!(&self.rtv, Some((k, _)) if *k == key) {
-            let mut rtv = None;
-            let made = unsafe {
-                self.device
-                    .CreateRenderTargetView(&target, None, Some(&mut rtv))
-            };
-            match (made, rtv) {
-                (Ok(()), Some(rtv)) => self.rtv = Some((key, rtv)),
-                (Err(e), _) => {
-                    unsafe {
-                        let _ = surface.EndDraw();
-                    }
-                    return Err(e);
-                }
-                _ => {
-                    unsafe {
-                        let _ = surface.EndDraw();
-                    }
-                    return Ok(());
-                }
+        let canvas = match self.canvas(cw, ch) {
+            Ok(Some(canvas)) => canvas,
+            Ok(None) => {
+                self.owed = self.owed.saturating_add(1);
+                self.owed_at = std::time::Instant::now();
+                return Ok(());
             }
-        }
-        let rtv = self.rtv.as_ref().map(|(_, v)| v.clone());
+            Err(e) => return self.layer_failed(e, p),
+        };
+        self.owed = 0;
+        let offset = canvas.at;
 
         let scale = (unsafe { GetDpiForWindow(self.hwnd) } as f32 / 96.0).max(0.5);
         let lens = p.lens.map(|v| v * scale);
@@ -2131,6 +2547,11 @@ impl Gpu {
             ),
             None => ([0.0, 0.0], [1.0, 1.0], 0.0, 0.0),
         };
+        // Drawn ahead while what is behind moves at every refresh, unless this
+        // update still makes the refresh of the frame it is drawn from.
+        let phase = clock() - self.src_time;
+        let in_time = self.fresh && self.landing.in_time(phase);
+        let ahead = self.predict && has_frame > 0.0 && !in_time;
         let c = Constants {
             res: [cw as f32, ch as f32],
             src_origin,
@@ -2167,11 +2588,7 @@ impl Gpu {
             tone_light: TONE_LIGHT,
             tone_pow: TONE_POW,
             tone_mip: TONE_MIP,
-            predict: if self.predict && has_frame > 0.0 {
-                1.0
-            } else {
-                0.0
-            },
+            predict: if ahead { 1.0 } else { 0.0 },
             target_off: [offset.x as f32, offset.y as f32],
             lens: if has_lens { lens } else { [0.0; 4] },
             lens_r: p.lens_radius * scale,
@@ -2224,12 +2641,11 @@ impl Gpu {
                 ctx.Draw(3, 0);
             }
         }
-        // Motion of what is behind, for the rim's prediction (about 0.15 ms of
-        // GPU time per frame, and only while it moves at every refresh).
-        let predict =
-            self.predict && srv.is_some() && (self.motion_valid || self.estimate_motion());
-        self.motion_valid = predict;
-        let (motion, gate) = match (predict, self.motion.gate.as_ref()) {
+        // Motion of what is behind, for a rim drawn ahead (about 0.15 ms of GPU
+        // time per frame).
+        let ahead = ahead && srv.is_some() && (self.motion_valid || self.estimate_motion());
+        self.motion_valid |= ahead;
+        let (motion, gate) = match (ahead, self.motion.gate.as_ref()) {
             (true, Some((_, _, g))) => (
                 Some(self.motion.out[self.motion.cur].srv.clone()),
                 Some(g.srv.clone()),
@@ -2238,7 +2654,7 @@ impl Gpu {
         };
         unsafe {
             let ctx = &self.context;
-            ctx.OMSetRenderTargets(Some(&[rtv]), None);
+            ctx.OMSetRenderTargets(Some(&[Some(canvas.rtv.clone())]), None);
             ctx.RSSetViewports(Some(&[viewport]));
             ctx.PSSetShader(&self.ps, None);
             ctx.PSSetShaderResources(
@@ -2252,20 +2668,24 @@ impl Gpu {
                 ]),
             );
             ctx.Draw(3, 0);
-            // Unbind the surface texture before handing it back to DComp, and
-            // the small targets before the next passes render into them.
+            // Unbind the target before handing it to DWM, and the small
+            // targets before the next passes render into them.
             ctx.PSSetShaderResources(0, Some(&[None, None, None, None, None]));
             ctx.OMSetRenderTargets(None, None);
-            surface.EndDraw()?;
-            // Shown at DWM's next composition; no vsync wait here.
-            self.dcomp.Commit()?;
         }
+        // Drawn ahead by a refresh, it is to be shown a refresh after its frame.
+        let from = (ahead && self.fresh && canvas.buffer.is_some())
+            .then_some(self.src_time + self.refresh / 2);
+        if let Err(e) = self.show(canvas, from) {
+            return self.layer_failed(e, p);
+        }
+        self.landing.sent = (self.fresh && from.is_none()).then_some((phase, self.src_time));
         // The settle deadline runs from when the last new frame drawn ahead
         // went out (after the GPU work, or a frame a refresh late would find
         // its prediction taken back); a redraw of the same frame (a fade
         // step, new parameters) keeps it.
         let sent = std::time::Instant::now();
-        self.predicted = match (predict, self.fresh) {
+        self.predicted = match (ahead, self.fresh) {
             (false, _) => None,
             (true, true) => Some(sent),
             (true, false) => self.predicted.or(Some(sent)),
@@ -2274,6 +2694,22 @@ impl Gpu {
         self.drawn_fade = fade;
         self.last_draw = sent;
         Ok(())
+    }
+
+    /// The layer took no update. If only the buffers fail, not the devices, a
+    /// surface is used from now on.
+    fn layer_failed(
+        &mut self,
+        e: windows::core::Error,
+        p: &GlassParams,
+    ) -> windows::core::Result<()> {
+        if !self.use_buffers || !self.alive() {
+            return Err(e);
+        }
+        eprintln!("[FromZero] Native glass: buffers failed ({e}), using a surface");
+        self.use_buffers = false;
+        self.layer = None;
+        self.draw(p)
     }
 
     fn refresh_period(&self) -> std::time::Duration {
@@ -2286,16 +2722,15 @@ impl Gpu {
     }
 
     /// When the settle thread is next due: when the prediction is to be taken
-    /// back, and a refresh after the last draw while the captured layer fades in.
+    /// back, a refresh after the last draw while the captured layer fades in,
+    /// and when a draw that found no free buffer is to be made.
     fn next_due(&self) -> Option<std::time::Instant> {
         let settle = self.predicted.map(|at| at + self.settle_after());
         let fade = self
             .fading()
             .then(|| self.last_draw + self.refresh_period());
-        match (settle, fade) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        let owed = (self.owed > 0).then(|| self.owed_at + self.owed_after());
+        [settle, fade, owed].into_iter().flatten().min()
     }
 
     /// The capture stopped: drop its pixels, so the next summon never shows a
@@ -2311,8 +2746,12 @@ impl Gpu {
         }
         self.src = None;
         self.spare = None;
+        self.fresh = false;
+        self.changing = 0;
         self.predict = false;
+        self.predicted = None;
         self.motion_valid = false;
+        self.landing.sent = None;
         self.first_drawn = None;
         self.drawn_fade = 0.0;
         let _ = self.draw(p);
@@ -2340,10 +2779,13 @@ fn redraw() {
     };
     let params = *lock(&n.params);
     if let Some(gpu) = lock(&n.gpu).as_mut() {
-        if let Err(e) = gpu.draw(&params) {
-            eprintln!("[FromZero] Native glass draw failed: {e}");
-            if !gpu.alive() {
-                signal_lost(n);
+        match gpu.draw(&params) {
+            Ok(()) => schedule(n, gpu),
+            Err(e) => {
+                eprintln!("[FromZero] Native glass draw failed: {e}");
+                if !gpu.alive() {
+                    signal_lost(n);
+                }
             }
         }
     }
@@ -2413,6 +2855,7 @@ fn ensure_gpu(n: &Native, monitor: HMONITOR) -> windows::core::Result<(IDirect3D
     *gpu = None;
     let mut g = Gpu::new(n.hwnd, n.lost, n.done)?;
     let _ = g.draw(&params);
+    schedule(n, &g);
     let device = g.winrt_device.clone();
     *gpu = Some(g);
     Ok((device, true))
@@ -2611,8 +3054,9 @@ fn on_frame(
     last_size: &Mutex<SizeInt32>,
 ) -> windows::core::Result<()> {
     let frame = pool.TryGetNextFrame()?;
+    let frame = Held(frame);
+    let frame = &frame.0;
     if n.epoch.load(Ordering::Acquire) != epoch {
-        let _ = frame.Close();
         return Ok(());
     }
     let size = frame.ContentSize()?;
@@ -2627,77 +3071,80 @@ fn on_frame(
             };
         }
     }
+    let params = *lock(&n.params);
+    let mut guard = lock(&n.gpu);
+    let Some(gpu) = guard.as_mut() else {
+        return Ok(());
+    };
+    // A stop that ran while we waited for the lock wins; a frame that
+    // changes nothing the glass shows is skipped.
+    if n.epoch.load(Ordering::Acquire) != epoch
+        || (dirty && !gpu.changes_near(frame, mon_origin, size))
+    {
+        return Ok(());
+    }
     let tex: ID3D11Texture2D = unsafe {
         frame
             .Surface()?
             .cast::<IDirect3DDxgiInterfaceAccess>()?
             .GetInterface()?
     };
-
     let time = frame.SystemRelativeTime().map(|t| t.Duration).unwrap_or(0);
-
-    let params = *lock(&n.params);
-    let mut guard = lock(&n.gpu);
-    let Some(gpu) = guard.as_mut() else {
-        let _ = frame.Close();
-        return Ok(());
-    };
-    // A stop that ran while we waited for the lock wins; a frame that
-    // changes nothing the glass shows is skipped.
-    if n.epoch.load(Ordering::Acquire) != epoch || (dirty && !gpu.changes_near(&frame, mon_origin))
-    {
-        let _ = frame.Close();
-        return Ok(());
-    }
-    let changed = gpu.ingest(&tex, mon_origin, time, refresh);
-    let _ = frame.Close();
-    if changed? {
+    if gpu.ingest(&tex, mon_origin, time, refresh, dirty)? {
         gpu.draw(&params)?;
-        if gpu.predicted.is_some() || gpu.fading() {
-            if let Some(t) = SETTLE.get() {
-                t.unpark();
-            }
-        }
+        schedule(n, gpu);
     }
     Ok(())
 }
 
+/// A capture frame, handed back to its pool when dropped: only once the glass
+/// is on its way to the screen, since that alone takes about 0.1 ms.
+struct Held(Direct3D11CaptureFrame);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = self.0.Close();
+    }
+}
+
+/// Set the settle thread's timer to the glass's next deadline, if there is
+/// one. While frames keep coming, each one moves it on before it goes off.
+fn schedule(n: &Native, gpu: &Gpu) {
+    let Some(due) = gpu.next_due() else {
+        return;
+    };
+    let left = due.saturating_duration_since(std::time::Instant::now());
+    // Relative times are negative, in units of 100 ns.
+    let ticks = -(left.as_nanos() as i64 / 100).max(1);
+    unsafe {
+        let _ = SetWaitableTimer(n.timer, &ticks, 0, None, None, false);
+    }
+}
+
 /// The thread that takes the prediction back once what is behind stops, and
 /// draws the fade-in steps that no new frame brought.
-static SETTLE: OnceLock<std::thread::Thread> = OnceLock::new();
-
 fn settle_loop(n: &'static Native) {
     loop {
-        std::thread::park();
-        // Sleep until the next deadline (`Gpu::next_due`); a newer frame
-        // moves it. (std's sleep is high resolution.) Back to waiting once
-        // nothing is due, or when a call did not move the deadline on (it
-        // failed, or there was nothing to draw).
-        loop {
-            let due = lock(&n.gpu).as_ref().and_then(|g| g.next_due());
-            let Some(due) = due else {
-                break;
-            };
-            let now = std::time::Instant::now();
-            if now < due {
-                std::thread::sleep(due - now);
-                continue;
+        unsafe {
+            WaitForSingleObject(n.timer, INFINITE);
+        }
+        let params = *lock(&n.params);
+        let mut guard = lock(&n.gpu);
+        let Some(gpu) = guard.as_mut() else {
+            continue;
+        };
+        if let Err(e) = gpu.settle(&params) {
+            eprintln!("[FromZero] Native glass draw failed: {e}");
+            if !gpu.alive() {
+                signal_lost(n);
             }
-            let params = *lock(&n.params);
-            let mut guard = lock(&n.gpu);
-            let Some(gpu) = guard.as_mut() else {
-                break;
-            };
-            if let Err(e) = gpu.settle(&params) {
-                eprintln!("[FromZero] Native glass draw failed: {e}");
-                if !gpu.alive() {
-                    signal_lost(n);
-                }
-                break;
-            }
-            if gpu.next_due().is_some_and(|next| next <= due) {
-                break;
-            }
+            continue;
+        }
+        // A deadline that has passed and still stands (there was nothing to
+        // draw) is left to the next frame.
+        let now = std::time::Instant::now();
+        if gpu.next_due().is_some_and(|due| due > now) {
+            schedule(n, gpu);
         }
     }
 }
@@ -2745,5 +3192,6 @@ pub fn stop() {
     let params = *lock(&n.params);
     if let Some(gpu) = lock(&n.gpu).as_mut() {
         gpu.clear_capture(&params);
+        schedule(n, gpu);
     }
 }
