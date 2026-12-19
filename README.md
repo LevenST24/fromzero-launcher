@@ -5,7 +5,7 @@
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-green.svg?style=flat-square&logo=windows)](https://microsoft.com)
 [![License](https://img.shields.io/badge/License-MIT-brightgreen.svg?style=flat-square)](LICENSE)
 
-**FromZero Launcher** 是一款专为 Windows 10/11 深度定制的极简、高性能与视觉奢华并重的桌面助手及本地工作空间导航器。为解决桌面混乱而生，项目基于 **Tauri v2 + Rust + Vanilla JS/HTML/CSS** 现代架构构建，以极低的空间开销（**约 18MB 内存占用**）及卓越的响应速度（**检索耗时 < 1ms**），提供融会原生亚克力（Acrylic）视觉与高频操作体验的数字绿洲。
+**FromZero Launcher** 是适用于 Windows 10/11 的快捷启动器，基于 **Tauri v2、Rust 和原生 JavaScript** 构建。按快捷键即可搜索应用、浏览文件、预览文档或调用搜索引擎。
 
 ---
 
@@ -26,17 +26,19 @@
 * **🖼️ 图片预览**：支持 `.png`、`.jpg`、`.gif`、`.webp`、`.svg` 等主流格式的自适应缩略图渲染。
 * **📄 PDF 预览**：后端安全读取 PDF 字节流并转化为沙箱级 Blob URL，在独立 `<iframe>` 中完整展示 PDF 排版与图表。
 * **🎵 音频预览**：深度适配 `.ogg`（语音素材、音效）、`.mp3`、`.wav` 等音频文件，在右侧原位生成包含播放/暂停、进度条、音量调节的高清音频播放器。
-* **💻 文本预览**：对代码文件或文本文档自动呈现首 30 行内容（限制文本长度以保证大文件瞬时载入的流畅度）。
-* **📁 目录预览**：选中文件夹时，预览区域将直接树状列出该目录下的前 10 项子目录或文件。
+* **💻 文本预览**：对代码文件或文本文档自动呈现首 40 行内容（限制文本长度以保证大文件瞬时载入的流畅度）。
+* **📁 目录预览**：选中文件夹时，预览区域将直接树状列出该目录下的前 20 项子目录或文件。
 
-### 4. 融合物理位移检测的悬浮滑动选择 (Scroll-Safe Hover Selection)
-* **光标滑动即选中**：鼠标光标在左侧结果列表中轻轻拂过时，即可瞬时选中项目并切换右侧预览（仅 50ms 极短防抖延迟）。
-* **滚动拦截算法 (Scroll Protection)**：在滚轮滚动列表时，为防止位置位移导致列表项目在静态光标下移动从而错误触发 `mouseenter` 事件造成回弹或卡顿，我们引入了屏幕坐标差值（Screen Coordinate Delta）校验机制。只有当用户**真正物理移动鼠标**时才会引发选中状态更新，使鼠标滚轮滚动流畅自然。
+### 4. 键盘和鼠标选择
+* 按 ↑ 或 ↓ 移动选择，按 Enter 打开。选中文件或目录后按 Shift+Enter 可在资源管理器中打开上级目录。
+* 移动鼠标可以切换预览。滚动列表或追加文件结果时，静止的指针不会改变选择。
+* 修改查询或按 Esc 会取消等待中的打开操作。输入法组词期间，回车只交给输入法处理。
 
-### 5. 本地文件导航与拼音模糊检索 (File Explorer & Pinyin Search)
-* **拼音首字母 + 全拼模糊搜索**：内存中构建高效的中文索引树，键入 `wx` 瞬时定位 `微信`。
-* **目录直接导航**：直接输入盘符或绝对路径（如 `C:\Windows`、`E:\yuzusoft`），即可展开目录结构并支持按 `Backspace` 快速返回上级目录。
-* **多盘模糊搜索**：支持在全局使用 `f 关键词`（或 `find 关键词`）瞬间扫描检索系统常用文件夹与外置驱动器中的文件。
+### 5. 应用、拼音和文件搜索
+* **应用优先**。首次启动时先加载开始菜单，再在后台查找其他盘和自定义目录中的应用。后续启动优先读取缓存。输入 `微信`、`wx` 或 `weixin` 即可搜索，按匹配度显示前 7 个应用。
+* **文件补充**。普通查询至少有两个字符时，暂停输入约 180 毫秒后会搜索桌面、文档、下载和图片目录。匹配的文件追加在应用之后，直接打开应用无需等待文件扫描。
+* **专门查找文件**。输入 `f 关键词` 或 `find 关键词` 可同时搜索其他本地固定盘和可移动盘，支持单字。搜索深度和结果数量有限，映射的网络盘不参与扫描。
+* **目录导航**。输入 `C:\Windows\` 浏览目录，输入 `C:\Windows\sys` 在该目录内筛选。最多显示排序靠前的 50 项。浏览目录时，在路径末尾按 Backspace 可返回上级目录。
 
 ### 6. 网络重定向与系统控制指令 (Web Redirect & System Command)
 * **搜索引擎重定向**：支持类似 `g Tauri`（Google 检索）、`b Rust`（百度检索）的前缀直接调用默认浏览器。
@@ -70,24 +72,32 @@
 ## 🚀 开发者指南
 
 ### 环境依赖
-* **Node.js** (推荐 v18+) - 用于前端构建及 Tauri CLI 调度。
-* **Rust** (推荐 1.75+) 及 Microsoft C++ Build Tools - 用于编译底层高性能二进制模块。
+* **Node.js** (推荐 v20+) - 用于前端构建及 Tauri CLI 调度。
+* **Rust** (推荐当前稳定版) 及 Microsoft C++ Build Tools - 用于编译底层高性能二进制模块。
 
 ### 1. 本地开发调试
 ```bash
 # 安装开发依赖
-npm install
+npm ci
 
 # 启动热重载开发模式 (Tauri Dev)
 npm run tauri dev
 ```
 启动后，按全局默认快捷键 **`Ctrl+Alt+Space`** (或自定义快捷键) 即可随时在系统前台唤起或渐隐隐藏启动器。
 
-### 2. 生成发布生产包
+### 2. 验证修改
+```bash
+npm run check
+npm test
+npm run test:browser
+```
+浏览器测试使用 Node.js 20+ 和本机的 Microsoft Edge。测试载入项目页面，模拟 Tauri 接口和延迟返回的文件，不会启动真实应用或执行系统指令。使用 Chrome 时可在 PowerShell 中先设置 `$env:BROWSER_CHANNEL = "chrome"`。
+
+### 3. 生成 Windows 版本
 ```bash
 npm run tauri build
 ```
-编译成功后，在 `src-tauri/target/release/` 下将产出一个仅约 **10MB** 且**无任何外部运行库依赖**的超小独立主程序 `fromzero-launcher.exe`。
+编译成功后，在 `src-tauri/target/release/` 下可找到主程序 `fromzero-launcher.exe`。
 
 ---
 
@@ -105,7 +115,7 @@ fromzero-launcher/
 │       ├── lib.rs          # 核心生命周期、单实例、bgframe 帧协议、托盘事件集成
 │       ├── commands.rs     # 系统安全锁、异步文件查找、目录导航、捕获预热接口
 │       ├── capture.rs      # Windows Graphics Capture 会话管理（复用 + 裁剪热更新）
-│       ├── indexer.rs      # 多线程开始菜单遍历、拼音首字母建树、后台异步提取图标
+│       ├── indexer.rs      # 开始菜单解析、便携应用扫描、拼音索引与后台图标提取
 │       ├── settings.rs     # 全局持久化设置（自定义快捷键、视觉参数）原子化读写
 │       ├── dwm.rs          # Windows 原生 DWM 属性接口动态包装实现
 │       └── preview/        # 文件预览管线（office / archive 文本抽取）

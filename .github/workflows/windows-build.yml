@@ -23,6 +23,9 @@ jobs:
 
       - run: npm ci
 
+      - name: Search and preview regression tests (Edge)
+        run: npm run test:browser
+
       - name: Build (exe + installers)
         run: npx tauri build
 
