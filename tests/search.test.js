@@ -48,9 +48,8 @@ async function launcher(t, { delayScan = false } = {}) {
         if (args.query === "slow") {
           return new Promise((resolve) => pending.push(resolve));
         }
-        if (args.query === "wx") {
-          return ["微信", "微信助手"].map((name) => ({ name, path: name + ".lnk", target: name }));
-        }
+        const names = { w: ["微信", "微信助手", "WPS"], wx: ["微信", "微信助手"] }[args.query];
+        if (names) return names.map((name) => ({ name, path: name + ".lnk", target: name }));
         return [];
       }
       if (["search_files", "list_directory", "read_preview_bytes"].includes(cmd)) {
@@ -294,4 +293,115 @@ test("web fallback runs only after a completed inline search with no hits", asyn
     cmd: "open_search",
     url: "https://baidu.com/s?wd=" + encodeURIComponent("未找到 & more"),
   }]);
+});
+
+test("typing patches the rows in place instead of rebuilding the list", async (t) => {
+  const { page, input, titles, resolve } = await launcher(t);
+  await input.fill("w");
+  assert.deepEqual(await titles(), ["微信", "微信助手", "WPS", '在 百度 搜索: "w"']);
+  await page.evaluate(() => {
+    window.rows = [...document.querySelectorAll(".result-item")];
+    window.icon = document.querySelector(".result-icon");
+    window.added = 0;
+    new MutationObserver((records) => {
+      for (const record of records) {
+        for (const node of record.addedNodes) if (node.classList?.contains("result-item")) added++;
+      }
+    }).observe(document.getElementById("results-list"), { childList: true });
+  });
+  await input.fill("wx");
+  assert.deepEqual(await titles(), ["微信", "微信助手"]);
+  assert.deepEqual(await page.evaluate(() => [
+    rows[0] === document.querySelector(".result-item"),
+    rows[1].isConnected,
+    rows[2].isConnected,
+    icon === document.querySelector(".result-icon"),
+    added,
+  ]), [true, true, false, true, 0]);
+  await page.clock.runFor(180);
+  await resolve([file("wx.txt")]);
+  assert.deepEqual(await titles(), ["微信", "微信助手", "wx.txt", '在 百度 搜索: "wx"']);
+  // Only the file row and the web fallback are new, and they do not slide in
+  // under rows that are already on screen.
+  assert.equal(await page.evaluate(() => added), 2);
+  assert.deepEqual(await page.locator(".result-item").evaluateAll((rows) =>
+    rows.map((row) => getComputedStyle(row).animationName)), ["itemSlide", "itemSlide", "none", "none"]);
+});
+
+test("refining a path keeps the rows until the new listing patches them", async (t) => {
+  const { page, input, titles, resolve } = await launcher(t);
+  const dir = (name) => ({ name, path: "C:\\" + name, is_dir: true });
+  await input.fill("C:\\");
+  await page.clock.runFor(180);
+  await resolve([dir("Users"), dir("Windows")]);
+  await page.evaluate(() => { window.rows = [...document.querySelectorAll(".result-item")]; });
+  await input.fill("C:\\W");
+  assert.deepEqual(await titles(), ["Users", "Windows"]);
+  // The old rows are inert until then.
+  await page.locator(".result-item").first().dispatchEvent("dblclick");
+  assert.equal(await input.inputValue(), "C:\\W");
+  await page.clock.runFor(180);
+  await resolve([dir("Windows")]);
+  assert.deepEqual(await titles(), ["Windows"]);
+  assert.equal(await page.evaluate(() => rows[0] === document.querySelector(".result-item")), true);
+});
+
+test("hiding keeps a finished list, so summoning again repaints and asks for nothing", async (t) => {
+  const { page, input, calls, resolve } = await launcher(t);
+  await input.fill("wx");
+  await page.clock.runFor(180);
+  await resolve([file("wx.txt")]);
+  await page.evaluate(() => {
+    window.mutations = 0;
+    new MutationObserver((records) => { mutations += records.length; }).observe(
+      document.getElementById("results-list"),
+      { childList: true, subtree: true, attributes: true, characterData: true },
+    );
+  });
+  await input.press("Escape");
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await page.evaluate(() => {
+    document.hasFocus = () => false;
+    window.dispatchEvent(new Event("blur"));
+    delete document.hasFocus;
+    window.dispatchEvent(new Event("focus"));
+  });
+  assert.equal(await page.evaluate(() => mutations), 0);
+  assert.equal((await calls("search_apps")).length, 1);
+  assert.equal((await calls("search_files")).length, 1);
+  await input.press("ArrowDown");
+  await input.press("Enter");
+  assert.equal((await calls("launch_app"))[0].path, "微信助手.lnk");
+});
+
+test("hiding before the files arrive stops the scan and focus reruns the query", async (t) => {
+  const { page, input, calls, titles, resolve } = await launcher(t);
+  await input.fill("wx");
+  await input.press("Escape");
+  await page.clock.runFor(500);
+  assert.deepEqual(await calls("search_files"), []);
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  assert.equal((await calls("search_apps")).length, 2);
+  await page.clock.runFor(180);
+  await resolve([file("wx.txt")]);
+  assert.deepEqual(await titles(), ["微信", "微信助手", "wx.txt", '在 百度 搜索: "wx"']);
+});
+
+test("an app list refresh while hidden waits for the next summon", async (t) => {
+  const { page, input, calls, resolve } = await launcher(t);
+  await input.fill("wx");
+  await page.clock.runFor(180);
+  await resolve([]);
+  await page.evaluate(() => {
+    document.hasFocus = () => false;
+    listeners["apps-updated"]({ payload: [] });
+  });
+  await page.clock.runFor(500);
+  assert.equal((await calls("search_apps")).length, 1);
+  assert.equal((await calls("search_files")).length, 1);
+  await page.evaluate(() => {
+    delete document.hasFocus;
+    window.dispatchEvent(new Event("focus"));
+  });
+  assert.equal((await calls("search_apps")).length, 2);
 });

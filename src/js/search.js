@@ -167,6 +167,14 @@ export function cancelSearch() {
   hidePreview();
 }
 
+// Hiding keeps a finished list exactly as it is, so summoning the launcher
+// again repaints nothing and asks the backend for nothing. Unfinished work
+// stops (no disk scan while hidden) and focus reruns it. System commands are
+// never marked done: a half-confirmed shutdown must not survive hiding.
+export function suspendSearch() {
+  if (!activeSearch?.done) cancelSearch();
+}
+
 export function resumeSearch() {
   if (!activeSearch && !state.isComposing && searchInput?.value.trim()) {
     handleSearch();
@@ -174,9 +182,12 @@ export function resumeSearch() {
 }
 
 export function refreshAppSearch() {
-  if (activeSearch?.includeApps && !activeSearch.userSelected && !state.isComposing) {
-    handleSearch();
+  if (!activeSearch?.includeApps || activeSearch.userSelected || state.isComposing) {
+    return;
   }
+  // While hidden, drop the outdated list instead; focus reruns the query.
+  if (document.hasFocus()) handleSearch();
+  else cancelSearch();
 }
 
 function fileResult(file) {
@@ -229,7 +240,8 @@ async function loadFiles(search) {
         badge: "错误",
         data: query,
       }];
-      renderResults();
+      search.done = true;
+      renderResults({ reveal: true });
       return;
     }
   } finally {
@@ -237,12 +249,14 @@ async function loadFiles(search) {
     if (activeSearch === search) resultsList?.removeAttribute("aria-busy");
   }
 
-  // Keep existing app nodes (and the user's selection) while appending files.
+  // The app rows (and the user's selection) stay as they are; only the file
+  // rows are new. Without app rows this is the query's first render.
   const appCount = state.filteredItems.length;
   const limit = includeApps ? 15 : command === "search_files" ? 20 : 50;
   state.filteredItems.push(...files.slice(0, limit).map(fileResult));
   if (includeApps) appendFallback(query);
-  renderResults(appCount);
+  search.done = true;
+  renderResults({ reveal: !appCount });
   if (!appCount && files.length) triggerPreview(state.filteredItems[0]);
 }
 
@@ -255,7 +269,13 @@ function scheduleFiles(search, command, args, defer) {
     return (search.files ??= loadFiles(search));
   };
   resultsList?.setAttribute("aria-busy", "true");
-  if (!state.filteredItems.length) renderResults(0, "正在搜索…");
+  // Rows on screen stay until the results replace them (inert meanwhile), so
+  // refining a query does not blank the list. An explicit `f` search can take
+  // seconds, so it says so instead of showing another query's files.
+  const slowScan = command === "search_files" && !args.isInline;
+  if (!state.filteredItems.length && (slowScan || !hasRows())) {
+    renderResults({ empty: "正在搜索…" });
+  }
   if (defer) {
     search.timer = setTimeout(search.runFiles, FILE_DELAY_MS);
   } else {
@@ -293,13 +313,17 @@ export function handleSearch({ deferFiles = false } = {}) {
   searchInput.removeAttribute("aria-activedescendant");
   const empty = !query.trim();
   if (welcomeScreen) welcomeScreen.style.display = empty ? "block" : "none";
-  if (resultsList) {
-    resultsList.style.display = empty ? "none" : "flex";
-    clearChildren(resultsList);
-  }
+  if (resultsList) resultsList.style.display = empty ? "none" : "flex";
   searchInput.setAttribute("aria-expanded", String(!empty));
   if (searchIndicator) searchIndicator.textContent = "🔍";
-  if (empty) return;
+  if (empty) {
+    if (resultsList) clearChildren(resultsList);
+    lastRenderedSelectedIndex = -1;
+    return;
+  }
+  // The old rows stay until the new results patch them in place, so typing
+  // neither blanks the list nor replays its entrance animation. They are
+  // inert meanwhile: filteredItems is empty.
   const search = { query };
   activeSearch = search;
   search.ready = startSearch(search, deferFiles);
@@ -322,14 +346,18 @@ async function startSearch(search, deferFiles) {
       badge: cmd.badge,
       data: cmd.key,
     }));
-    renderResults();
-    return;
+    renderResults({ reveal: true });
+    return; // never done: see suspendSearch
   }
 
   const fileMatch = query.match(/^(?:f|find)\s+(.*)$/i);
   if (fileMatch) {
     const term = fileMatch[1].trim();
-    if (!term) return renderResults(0, "请输入文件名");
+    if (!term) {
+      search.done = true;
+      renderResults({ empty: "请输入文件名" });
+      return;
+    }
     scheduleFiles(search, "search_files", { query: term, isInline: false }, deferFiles);
     return;
   }
@@ -360,7 +388,8 @@ async function startSearch(search, deferFiles) {
       badge: "网页",
       data: url,
     }];
-    renderResults();
+    search.done = true;
+    renderResults({ reveal: true });
     return;
   }
 
@@ -382,10 +411,11 @@ async function startSearch(search, deferFiles) {
   }
   if (Array.from(query.trim()).length < 2) {
     appendFallback(query);
-    renderResults();
+    search.done = true;
+    renderResults({ reveal: true });
     return;
   }
-  if (state.filteredItems.length) renderResults();
+  if (state.filteredItems.length) renderResults({ reveal: true });
   // The web fallback comes last. Never briefly select it while a matching
   // file could still arrive and become the first result.
   scheduleFiles(search, "search_files", { query, isInline: true }, true);
@@ -394,80 +424,128 @@ async function startSearch(search, deferFiles) {
 /** Tracks last selected DOM index to avoid O(n) classList thrash on hover */
 let lastRenderedSelectedIndex = -1;
 
-function renderResults(start = 0, emptyMessage = "无搜索匹配项") {
-  if (!resultsList) return;
-  if (!start) {
-    clearChildren(resultsList);
-    lastRenderedSelectedIndex = -1;
+const PLAIN_EMOJI_ICONS = new Set(["⚡", "📂", "🌐"]);
+
+function hasRows() {
+  return !!resultsList?.firstElementChild?.classList.contains("result-item");
+}
+
+// An app icon also carries the app path that the icon-ready listener matches.
+function iconKey(item) {
+  return item.type === "app" && item.data
+    ? `${item.data.path}|${item.icon ?? ""}`
+    : String(item.icon ?? "");
+}
+
+function createRowIcon(item) {
+  if (PLAIN_EMOJI_ICONS.has(item.icon)) {
+    const span = document.createElement("span");
+    span.className = "result-icon emoji";
+    span.textContent = item.icon;
+    return span;
   }
-  if (state.filteredItems.length === 0) {
-    const emptyDiv = document.createElement("div");
-    emptyDiv.className = "results-empty";
-    emptyDiv.textContent = emptyMessage;
-    resultsList.appendChild(emptyDiv);
-    if (searchInput) searchInput.removeAttribute("aria-activedescendant");
+  const icon = createIconElement(item.icon, "result-icon");
+  if (item.type === "app" && item.data) {
+    icon.setAttribute("data-app-path", item.data.path);
+    icon.setAttribute("data-icon-path", item.data.icon_path);
+  }
+  return icon;
+}
+
+// Only a list that appears from nothing slides in. Rows added to a list that
+// is already on screen appear at once, so a late file result or a longer
+// match list costs one paint instead of an animation.
+function createRow(index, slideIn) {
+  const row = document.createElement("div");
+  row.className = "result-item";
+  row.id = `result-option-${index}`;
+  row.setAttribute("role", "option");
+  row.setAttribute("data-index", index);
+  if (slideIn) row.style.animationDelay = `${Math.min(index * 15, 150)}ms`;
+  else row.style.animation = "none";
+  const iconWrapper = document.createElement("div");
+  iconWrapper.className = "result-icon-wrapper";
+  const info = document.createElement("div");
+  info.className = "result-info";
+  const title = document.createElement("div");
+  title.className = "result-title";
+  const subtitle = document.createElement("div");
+  subtitle.className = "result-subtitle";
+  info.append(title, subtitle);
+  const badge = document.createElement("span");
+  badge.className = "result-badge";
+  const action = document.createElement("span");
+  action.className = "result-action";
+  action.textContent = "↵ 打开";
+  row.append(iconWrapper, info, badge, action);
+  return row;
+}
+
+function setText(element, text) {
+  const value = String(text ?? "");
+  if (element.textContent !== value) element.textContent = value;
+}
+
+function fillRow(row, item, index) {
+  const selected = index === state.selectedIndex;
+  row.classList.toggle("selected", selected);
+  if (row.getAttribute("aria-selected") !== String(selected)) {
+    row.setAttribute("aria-selected", String(selected));
+  }
+  const [iconWrapper, info, badge] = row.children;
+  const key = iconKey(item);
+  if (iconWrapper.dataset.icon !== key) {
+    iconWrapper.dataset.icon = key;
+    iconWrapper.replaceChildren(createRowIcon(item));
+  }
+  setText(info.children[0], item.title);
+  setText(info.children[1], item.subtitle);
+  setText(badge, item.badge);
+}
+
+// Rows are reused by position. A kept row only has its changed text or icon
+// patched, so it neither replays the entrance animation nor reloads its
+// icon; only rows past the old end are created. `reveal` scrolls the
+// selection into view for the first render of a query.
+function renderResults({ reveal = false, empty = "无搜索匹配项" } = {}) {
+  if (!resultsList) return;
+  const items = state.filteredItems;
+  const first = resultsList.firstElementChild;
+  if (!items.length) {
+    lastRenderedSelectedIndex = -1;
+    searchInput?.removeAttribute("aria-activedescendant");
+    if (first?.classList.contains("results-empty") && !first.nextElementSibling) {
+      setText(first, empty);
+      return;
+    }
+    clearChildren(resultsList);
+    const placeholder = document.createElement("div");
+    placeholder.className = "results-empty";
+    placeholder.textContent = empty;
+    resultsList.appendChild(placeholder);
     return;
   }
+  const hadRows = hasRows();
+  if (first && !hadRows) clearChildren(resultsList);
+  const rows = resultsList.children;
+  while (rows.length > items.length) resultsList.lastElementChild.remove();
+  const kept = rows.length;
   // Batch DOM inserts to avoid repeated reflows while building the list
   const fragment = document.createDocumentFragment();
-  state.filteredItems.forEach((item, index) => {
-    if (index < start) return;
-    const el = document.createElement("div");
-    el.className = `result-item ${index === state.selectedIndex ? "selected" : ""}`;
-    el.id = `result-option-${index}`;
-    el.setAttribute("role", "option");
-    el.setAttribute(
-      "aria-selected",
-      index === state.selectedIndex ? "true" : "false",
-    );
-    el.style.animationDelay = `${Math.min((index - start) * 15, 150)}ms`;
-    const iconWrapper = document.createElement("div");
-    iconWrapper.className = "result-icon-wrapper";
-    if (item.icon === "⚡" || item.icon === "📂" || item.icon === "🌐") {
-      const emojiSpan = document.createElement("span");
-      emojiSpan.className = "result-icon emoji";
-      emojiSpan.textContent = item.icon;
-      iconWrapper.appendChild(emojiSpan);
-    } else {
-      const iconEl = createIconElement(item.icon, "result-icon");
-      if (item.type === "app" && item.data) {
-        iconEl.setAttribute("data-app-path", item.data.path);
-        iconEl.setAttribute("data-icon-path", item.data.icon_path);
-      }
-      iconWrapper.appendChild(iconEl);
+  items.forEach((item, index) => {
+    let row = rows[index];
+    if (index >= kept) {
+      row = createRow(index, !hadRows);
+      fragment.appendChild(row);
     }
-    const info = document.createElement("div");
-    info.className = "result-info";
-    const title = document.createElement("div");
-    title.className = "result-title";
-    title.textContent = item.title;
-    const subtitle = document.createElement("div");
-    subtitle.className = "result-subtitle";
-    subtitle.textContent = item.subtitle;
-    info.appendChild(title);
-    info.appendChild(subtitle);
-    const badge = document.createElement("span");
-    badge.className = "result-badge";
-    badge.textContent = item.badge;
-    const action = document.createElement("span");
-    action.className = "result-action";
-    action.textContent = "↵ 打开";
-    el.appendChild(iconWrapper);
-    el.appendChild(info);
-    el.appendChild(badge);
-    el.appendChild(action);
-    el.setAttribute("data-index", index);
-    fragment.appendChild(el);
+    fillRow(row, item, index);
   });
   resultsList.appendChild(fragment);
-  if (start) return;
   lastRenderedSelectedIndex = state.selectedIndex;
-  const selectedEl = resultsList.children[state.selectedIndex];
-  if (selectedEl) {
-    selectedEl.scrollIntoView({ block: "nearest" });
-    if (searchInput)
-      searchInput.setAttribute("aria-activedescendant", selectedEl.id);
-  }
+  const selectedEl = rows[state.selectedIndex];
+  if (!selectedEl) return;
+  if (reveal) selectedEl.scrollIntoView({ block: "nearest" });
+  searchInput?.setAttribute("aria-activedescendant", selectedEl.id);
 }
 
 export function updateSelectionVisual() {

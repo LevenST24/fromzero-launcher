@@ -22,6 +22,7 @@ import {
   prepareSelection,
   refreshAppSearch,
   resumeSearch,
+  suspendSearch,
   renderRecentApps,
   createIconElement,
   updateSelectionVisual,
@@ -79,7 +80,7 @@ function bindCoreUiEvents() {
   window.addEventListener("keydown", handleGlobalKeys);
   window.addEventListener("blur", () => {
     // Focusing the embedded PDF can blur the top-level window too.
-    if (!document.hasFocus()) cancelSearch();
+    if (!document.hasFocus()) suspendSearch();
   });
   window.addEventListener("pagehide", cancelSearch);
   window.addEventListener("focus", resumeSearch);
@@ -248,7 +249,7 @@ async function handleGlobalKeys(e) {
     }
   } else if (e.key === "Escape") {
     e.preventDefault();
-    cancelSearch();
+    suspendSearch();
     try {
       await appWindow.hide();
     } catch (e) {
