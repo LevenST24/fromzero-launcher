@@ -369,8 +369,9 @@ fn pick_main_exe(group: &[&ExeCandidate], app_name: &str) -> usize {
     best
 }
 
-/// Local secondary drives only. Explicit file search can include removable
-/// storage, while automatic application discovery only visits fixed disks.
+/// Local secondary drives only. Explicit file search also visits removable
+/// storage and RAM disks, while automatic application discovery only visits
+/// fixed disks. Network and optical drives are never scanned.
 #[cfg(target_os = "windows")]
 pub fn secondary_drives(include_removable: bool) -> Vec<String> {
     let system_drive = std::env::var("SystemDrive")
@@ -389,9 +390,9 @@ pub fn secondary_drives(include_removable: bool) -> Vec<String> {
         }
         let root = format!("{}:\\", letter);
         if let Ok(c) = std::ffi::CString::new(root.clone()) {
-            // DRIVE_FIXED == 3, DRIVE_REMOVABLE == 2
+            // DRIVE_REMOVABLE == 2, DRIVE_FIXED == 3, DRIVE_RAMDISK == 6
             let dtype = unsafe { winapi::um::fileapi::GetDriveTypeA(c.as_ptr()) };
-            if dtype == 3 || (include_removable && dtype == 2) {
+            if dtype == 3 || (include_removable && matches!(dtype, 2 | 6)) {
                 roots.push(root);
             }
         }

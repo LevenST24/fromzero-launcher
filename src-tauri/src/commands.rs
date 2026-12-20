@@ -656,14 +656,11 @@ fn visible_entry(entry: &std::fs::DirEntry) -> Option<(String, std::fs::Metadata
         return None;
     }
     let metadata = entry.metadata().ok()?;
-    if metadata.file_type().is_symlink() {
-        return None;
-    }
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::fs::MetadataExt;
-        // Hidden, system and reparse points (including junctions).
-        if metadata.file_attributes() & (0x2 | 0x4 | 0x400) != 0 {
+        // Hidden and system.
+        if metadata.file_attributes() & (0x2 | 0x4) != 0 {
             return None;
         }
     }
@@ -672,6 +669,18 @@ fn visible_entry(entry: &std::fs::DirEntry) -> Option<(String, std::fs::Metadata
         return None;
     }
     Some((name, metadata))
+}
+
+/// Links and other reparse points (junctions included). Directory listings and
+/// previews show them; recursion never follows them, so it cannot loop.
+fn is_link(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_type().is_symlink() || metadata.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(target_os = "windows"))]
+    metadata.file_type().is_symlink()
 }
 
 fn file_item_from_meta(
@@ -903,6 +912,9 @@ fn search_recursive(
         let Some((name, metadata)) = visible_entry(&entry) else {
             continue;
         };
+        if is_link(&metadata) {
+            continue;
+        }
         let matched = name.to_lowercase().contains(query);
         if metadata.is_dir() && depth_left > 0 {
             let path = entry.path();
@@ -1296,6 +1308,35 @@ mod tests {
         results.clear();
         search_recursive(&dir.0, "entry", &mut results, 3, &token);
         assert_eq!(results.len(), MAX_FILE_RESULTS);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn listings_show_junctions_but_recursion_skips_them() {
+        let dir = TestDir::new("junction");
+        // Not "target": that name is skipped like node_modules.
+        let target = dir.0.join("real");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("Match.txt"), b"x").unwrap();
+        // Junctions need no privileges, unlike symbolic links.
+        let created = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(dir.0.join("link"))
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(created.status.success(), "{created:?}");
+        let token = SearchToken::new(&Arc::default());
+        let listed = list_directory_sync(dir.0.to_str().unwrap(), "link", &token).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "link");
+        let preview =
+            crate::preview::build_preview(&dir.0, &|entry| visible_entry(entry).is_none()).unwrap();
+        assert!(preview.content.lines().any(|line| line.ends_with(" link")));
+        let mut results = Vec::new();
+        search_recursive(&dir.0, "match", &mut results, 3, &token);
+        assert_eq!(results.len(), 1);
+        assert!(Path::new(&results[0].path).ends_with("real/Match.txt"));
     }
 
     #[test]
