@@ -1,10 +1,62 @@
 use crate::indexer::{self, AppItem};
 use crate::settings::{self, Settings};
-use std::sync::Mutex;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
 
+/// Publish names and their search keys together on every index refresh.
+/// File opening can share the immutable allowlist without cloning every string.
+#[derive(Default)]
+pub struct AppIndex {
+    items: Arc<[AppItem]>,
+    names: Vec<String>,
+}
+
+impl AppIndex {
+    fn new(apps: &[AppItem]) -> Self {
+        Self {
+            items: Arc::from(apps),
+            names: apps.iter().map(|app| app.name.to_lowercase()).collect(),
+        }
+    }
+
+    fn search(&self, query: &str, limit: Option<usize>) -> Vec<AppItem> {
+        let limit = limit.unwrap_or(self.items.len()).min(self.items.len());
+        let query = query.trim().to_lowercase();
+        if query.is_empty() || limit == 0 {
+            return self.items[..limit].to_vec();
+        }
+
+        // Keep only the best visible rows. The original position breaks ties
+        // between shortcuts with identical display names, as in a stable sort.
+        let mut best = BinaryHeap::new();
+        for (i, (app, name)) in self.items.iter().zip(&self.names).enumerate() {
+            let score = score_app(&query, name, &app.pinyin_initials, &app.pinyin_full);
+            if score == 0 {
+                continue;
+            }
+            let key = (Reverse(score), name.as_str(), i);
+            if best.len() < limit {
+                best.push(key);
+            } else if let Some(mut worst) = best.peek_mut() {
+                if key < *worst {
+                    *worst = key;
+                }
+            }
+        }
+        best.into_sorted_vec()
+            .into_iter()
+            .map(|(_, _, i)| self.items[i].clone())
+            .collect()
+    }
+}
+
 pub struct AppState {
-    pub apps: Mutex<Vec<AppItem>>,
+    pub apps: Mutex<AppIndex>,
+    pub refresh_lock: Mutex<()>,
+    pub search_epoch: Arc<AtomicU64>,
     pub settings_lock: Mutex<()>,
     pub tray: Mutex<Option<tauri::tray::TrayIcon>>,
 }
@@ -112,26 +164,8 @@ pub fn update_settings(
 
     settings::save_settings(&app_handle, &settings)?;
 
-    // Rescan the app index in the background when custom directories changed
-    // (settings already persisted above, so scan_all reads the fresh list).
     if old_settings.custom_app_dirs != settings.custom_app_dirs {
-        eprintln!("[FromZero] Custom app dirs changed, rescanning in background...");
-        let app_handle_bg = app_handle.clone();
-        tokio::spawn(async move {
-            let scan_handle = app_handle_bg.clone();
-            if let Ok(apps) =
-                tokio::task::spawn_blocking(move || indexer::scan_all(&scan_handle)).await
-            {
-                let _ = indexer::save_apps_cache(&app_handle_bg, &apps);
-                if let Some(bg_state) = app_handle_bg.try_state::<AppState>() {
-                    if let Ok(mut cache) = bg_state.apps.lock() {
-                        *cache = apps.clone();
-                    }
-                }
-                let _ = app_handle_bg.emit("apps-updated", &apps);
-                indexer::trigger_icon_extraction(app_handle_bg, apps);
-            }
-        });
+        refresh_apps(app_handle, None);
     }
 
     Ok(())
@@ -158,97 +192,83 @@ pub fn bump_recent_app(
     Ok(settings)
 }
 
-#[tauri::command]
-pub async fn scan_apps(
-    app_handle: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<Vec<AppItem>, String> {
-    eprintln!("[FromZero] scan_apps command invoked");
+/// Publish the allowlist and the search keys before exposing any rows to the UI.
+/// Only the pointer swap holds the search lock, never scanning or disk I/O.
+fn publish_apps(state: &AppState, apps: &[AppItem]) -> Arc<[AppItem]> {
+    let index = AppIndex::new(apps);
+    let items = Arc::clone(&index.items);
+    *state.apps.lock().unwrap_or_else(|e| e.into_inner()) = index;
+    items
+}
 
-    // Check local JSON cache first to eliminate startup lag
-    if let Some(apps) = indexer::load_apps_cache(&app_handle) {
-        eprintln!(
-            "[FromZero] scan_apps returning {} apps from local JSON cache",
-            apps.len()
-        );
-
-        // Update memory cache
-        if let Ok(mut cache) = state.apps.lock() {
-            *cache = apps.clone();
-        }
-
-        // Extract icons in background for current apps
-        indexer::trigger_icon_extraction(app_handle.clone(), apps.clone());
-
-        // Spawn asynchronous background scan to refresh the list if anything changed
-        let app_handle_bg = app_handle.clone();
-        tokio::spawn(async move {
-            let app_handle_bg_clone = app_handle_bg.clone();
-            let apps_now =
-                tokio::task::spawn_blocking(move || indexer::scan_all(&app_handle_bg_clone)).await;
-
-            if let Ok(new_apps) = apps_now {
-                // Compare against the in-memory cache to avoid holding a deep copy
-                // of the old list for the lifetime of this task.
-                let changed = match app_handle_bg.try_state::<AppState>() {
-                    Some(bg_state) => match bg_state.apps.lock() {
-                        Ok(cache) => {
-                            new_apps.len() != cache.len()
-                                || new_apps.iter().zip(cache.iter()).any(|(a, b)| {
-                                    a.path != b.path || a.name != b.name || a.target != b.target
-                                })
-                        }
-                        Err(_) => true,
-                    },
-                    None => true,
-                };
-
-                if changed {
-                    eprintln!(
-                        "[FromZero] Start menu changed in background. Updating cache with {} apps",
-                        new_apps.len()
-                    );
-                    let _ = indexer::save_apps_cache(&app_handle_bg, &new_apps);
-                    if let Some(bg_state) = app_handle_bg.try_state::<AppState>() {
-                        if let Ok(mut cache) = bg_state.apps.lock() {
-                            *cache = new_apps.clone();
-                        }
-                    }
-                    // Emit event to notify frontend to refresh
-                    let _ = app_handle_bg.emit("apps-updated", &new_apps);
-                    // Extract icons for new apps
-                    indexer::trigger_icon_extraction(app_handle_bg, new_apps);
+/// On first run reuse the Start Menu already returned to the UI. A warm cache
+/// or a settings change needs a fresh Start Menu scan as well.
+fn refresh_apps(app: AppHandle, menu: Option<Arc<[AppItem]>>) {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let _guard = state.refresh_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut apps = match &menu {
+            Some(items) => {
+                // A settings rescan may already have replaced the initial menu.
+                let index = state.apps.lock().unwrap_or_else(|e| e.into_inner());
+                if !Arc::ptr_eq(items, &index.items) {
+                    return;
                 }
+                drop(index);
+                items.to_vec()
             }
-        });
+            None => match indexer::scan_start_menu(&app) {
+                Ok(items) => items,
+                Err(error) => {
+                    eprintln!("[FromZero] {error}. Keeping previous index.");
+                    return;
+                }
+            },
+        };
+        indexer::scan_libraries(&app, &mut apps);
+        let changed = state
+            .apps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .items
+            .as_ref()
+            != apps;
+        if changed || menu.is_some() {
+            if let Err(error) = indexer::save_apps_cache(&app, &apps) {
+                eprintln!("[FromZero] Failed to save app cache: {error}");
+            }
+        }
+        if changed {
+            let items = publish_apps(&state, &apps);
+            let _ = app.emit("apps-updated", &apps);
+            indexer::trigger_icon_extraction(app.clone(), items, menu.map_or(0, |m| m.len()));
+        }
+    });
+}
 
-        return Ok(apps);
-    }
-
-    // Fallback: perform synchronous scan on first run
-    eprintln!("[FromZero] No apps cache found, performing synchronous scan on first run");
-    let app_handle_clone = app_handle.clone();
-    let apps = tokio::task::spawn_blocking(move || indexer::scan_all(&app_handle_clone))
-        .await
-        .map_err(|e| format!("App scan thread failed: {}", e))?;
-
-    eprintln!(
-        "[FromZero] scan_apps synchronous scan returned {} apps",
-        apps.len()
-    );
-
-    // Save to memory cache
-    if let Ok(mut cache) = state.apps.lock() {
-        *cache = apps.clone();
-    }
-
-    // Save to JSON cache
-    let _ = indexer::save_apps_cache(&app_handle, &apps);
-
-    // Extract icons asynchronously
-    indexer::trigger_icon_extraction(app_handle.clone(), apps.clone());
-
-    Ok(apps)
+#[tauri::command]
+pub async fn scan_apps(app_handle: AppHandle) -> Result<Vec<AppItem>, String> {
+    tokio::task::spawn_blocking(move || {
+        let state = app_handle.state::<AppState>();
+        let _guard = state.refresh_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (apps, cold) = match indexer::load_apps_cache(&app_handle) {
+            Some(cache) => (cache, false),
+            None => {
+                // Portable apps remain discoverable if PowerShell is unavailable.
+                let menu = indexer::scan_start_menu(&app_handle).unwrap_or_else(|error| {
+                    eprintln!("[FromZero] {error}");
+                    Vec::new()
+                });
+                (menu, true)
+            }
+        };
+        let items = publish_apps(&state, &apps);
+        indexer::trigger_icon_extraction(app_handle.clone(), Arc::clone(&items), 0);
+        refresh_apps(app_handle.clone(), cold.then_some(items));
+        apps
+    })
+    .await
+    .map_err(|e| format!("App scan thread failed: {e}"))
 }
 
 /// Score an app name against a query string. Returns 0 for no match.
@@ -275,42 +295,18 @@ fn score_app(query_lower: &str, name_lower: &str, initials_lower: &str, full_low
 }
 
 #[tauri::command]
-pub fn search_apps(query: String, state: State<'_, AppState>) -> Vec<AppItem> {
-    let query_lower = query.to_lowercase().trim().to_string();
-
-    // Lock and inspect cache directly to eliminate deep cloning on every keystroke
-    let apps_cache = match state.apps.lock() {
-        Ok(cache) => cache,
+pub fn search_apps(
+    query: String,
+    limit: Option<usize>,
+    state: State<'_, AppState>,
+) -> Vec<AppItem> {
+    match state.apps.lock() {
+        Ok(index) => index.search(&query, limit),
         Err(e) => {
             eprintln!("[FromZero] Apps lock poisoned: {}", e);
-            return Vec::new();
-        }
-    };
-
-    if query_lower.is_empty() {
-        return apps_cache.clone();
-    }
-
-    let mut scored_apps = Vec::new();
-    for app in apps_cache.iter() {
-        // Pinyin fields are already lowercase ASCII (see indexer::get_pinyin).
-        // Only the display name needs lowercasing for case-insensitive match.
-        let name_lower = app.name.to_lowercase();
-        let score = score_app(
-            &query_lower,
-            &name_lower,
-            &app.pinyin_initials,
-            &app.pinyin_full,
-        );
-
-        if score > 0 {
-            scored_apps.push((score, name_lower, app.clone())); // Clone only matched items
+            Vec::new()
         }
     }
-
-    // Sort by score (descending), then by precomputed lowercase name (no re-alloc)
-    scored_apps.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    scored_apps.into_iter().map(|(_, _, app)| app).collect()
 }
 
 #[tauri::command]
@@ -323,7 +319,7 @@ pub fn launch_app(path: String, state: State<'_, AppState>) -> Result<(), String
 
     // Security verification: Whitelist execution to only allow files in scanned apps cache
     let is_whitelisted = if let Ok(apps) = state.apps.lock() {
-        apps.iter().any(|app| app.path == path)
+        apps.items.iter().any(|app| app.path == path)
     } else {
         false
     };
@@ -653,36 +649,38 @@ fn clean_path_str(path: String) -> String {
     }
 }
 
-fn is_hidden_or_system(entry: &std::fs::DirEntry) -> bool {
-    let name_os = entry.file_name();
-    // Compare via bytes when the name is valid ASCII-ish UTF-8 to avoid
-    // allocating a String per directory entry on hot scan paths.
-    let name = name_os.to_string_lossy();
-    if IGNORED_DIRS.iter().any(|d| d.eq_ignore_ascii_case(&name)) {
-        return true;
+/// Read each entry once, before building paths or formatting result metadata.
+fn visible_entry(entry: &std::fs::DirEntry) -> Option<(String, std::fs::Metadata)> {
+    let name = entry.file_name().to_string_lossy().into_owned();
+    if name.starts_with('$') || IGNORED_DIRS.iter().any(|d| d.eq_ignore_ascii_case(&name)) {
+        return None;
     }
-    if name.starts_with('$') {
-        return true;
-    }
+    let metadata = entry.metadata().ok()?;
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::fs::MetadataExt;
-        if let Ok(metadata) = entry.metadata() {
-            let attrs = metadata.file_attributes();
-            // FILE_ATTRIBUTE_HIDDEN = 0x2
-            // FILE_ATTRIBUTE_SYSTEM = 0x4
-            if (attrs & 0x2) != 0 || (attrs & 0x4) != 0 {
-                return true;
-            }
+        // Hidden and system.
+        if metadata.file_attributes() & (0x2 | 0x4) != 0 {
+            return None;
         }
     }
     #[cfg(not(target_os = "windows"))]
-    {
-        if name.starts_with('.') {
-            return true;
-        }
+    if name.starts_with('.') {
+        return None;
     }
-    false
+    Some((name, metadata))
+}
+
+/// Links and other reparse points (junctions included). Directory listings and
+/// previews show them; recursion never follows them, so it cannot loop.
+fn is_link(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_type().is_symlink() || metadata.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(target_os = "windows"))]
+    metadata.file_type().is_symlink()
 }
 
 fn file_item_from_meta(
@@ -715,29 +713,6 @@ fn file_item_from_meta(
     }
 }
 
-fn metadata_to_file_item(entry: &std::fs::DirEntry) -> Option<FileItem> {
-    let metadata = entry.metadata().ok()?;
-    // Skip symbolic links and junctions to prevent infinite recursion
-    if metadata.file_type().is_symlink() {
-        return None;
-    }
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return None;
-        }
-    }
-    let name = entry.file_name().to_string_lossy().to_string();
-    Some(file_item_from_meta(name, entry.path(), &metadata))
-}
-
-/// Case-insensitive name key for sorting (allocates once per item).
-fn name_sort_key(name: &str) -> String {
-    name.to_lowercase()
-}
-
 /// Directories to skip during recursive file search
 const IGNORED_DIRS: &[&str] = &[
     "node_modules",
@@ -757,76 +732,124 @@ const IGNORED_DIRS: &[&str] = &[
     ".next",
 ];
 
-#[tauri::command]
-pub async fn list_directory(path: String, search_term: String) -> Result<Vec<FileItem>, String> {
-    tokio::task::spawn_blocking(move || {
-        let dir_path = std::path::PathBuf::from(&path);
-        if !is_safe_path(&dir_path) {
-            return Err("安全限制: 不允许访问网络或共享(UNC)路径。".to_string());
-        }
-        // Canonicalize to resolve .. and symlinks for security
-        let dir_path = dir_path
-            .canonicalize()
-            .map_err(|e| format!("路径解析失败: {}", e))?;
-        if !is_safe_path(&dir_path) {
-            return Err("安全限制: 路径解析后指向网络、共享或设备路径。".to_string());
-        }
-        if !dir_path.exists() {
-            return Err(format!("路径不存在: {}", path));
-        }
-        if !dir_path.is_dir() {
-            return Err(format!("不是目录: {}", path));
-        }
+// The launcher has one search box. A new query invalidates both directory
+// listings and recursive searches, including work queued on the blocking pool.
+#[derive(Clone)]
+struct SearchToken {
+    epoch: Arc<AtomicU64>,
+    started: u64,
+}
 
-        let mut items: Vec<FileItem> = Vec::new();
-
-        // Add ".." parent directory entry if it exists
-        if let Some(parent) = dir_path.parent() {
-            let parent_clean = clean_path_str(parent.to_string_lossy().to_string());
-            let current_clean = clean_path_str(dir_path.to_string_lossy().to_string());
-            if !parent_clean.is_empty() && parent_clean != current_clean {
-                items.push(FileItem {
-                    name: "..".to_string(),
-                    path: parent_clean,
-                    is_dir: true,
-                    size: 0,
-                    extension: String::new(),
-                    modified: 0,
-                });
-            }
+impl SearchToken {
+    fn new(epoch: &Arc<AtomicU64>) -> Self {
+        Self {
+            epoch: Arc::clone(epoch),
+            started: epoch.load(Ordering::Relaxed),
         }
-        let entries =
-            std::fs::read_dir(&dir_path).map_err(|e| format!("无法读取目录 {}: {}", path, e))?;
+    }
 
-        let search_lower = search_term.to_lowercase();
-        for entry in entries.flatten() {
-            if is_hidden_or_system(&entry) {
-                continue;
-            }
-            if let Some(item) = metadata_to_file_item(&entry) {
-                if search_lower.is_empty() || item.name.to_lowercase().contains(&search_lower) {
-                    items.push(item);
-                }
-            }
-        }
-
-        // Sort: directories first, then alphabetically (lowercase keys precomputed once)
-        items.sort_by_cached_key(|item| (!item.is_dir, name_sort_key(&item.name)));
-
-        // Limit to 50 results to prevent UI flooding
-        items.truncate(50);
-        Ok(items)
-    })
-    .await
-    .map_err(|e| format!("Directory listing thread failed: {}", e))?
+    fn cancelled(&self) -> bool {
+        self.started != self.epoch.load(Ordering::Relaxed)
+    }
 }
 
 #[tauri::command]
-pub async fn search_files(query: String, is_inline: Option<bool>) -> Result<Vec<FileItem>, String> {
+pub fn cancel_file_search(state: State<'_, AppState>) {
+    state.search_epoch.fetch_add(1, Ordering::Relaxed);
+}
+
+#[tauri::command]
+pub async fn list_directory(
+    path: String,
+    search_term: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<FileItem>, String> {
+    let token = SearchToken::new(&state.search_epoch);
+    tokio::task::spawn_blocking(move || list_directory_sync(&path, &search_term, &token))
+        .await
+        .map_err(|e| format!("Directory listing thread failed: {}", e))?
+}
+
+fn list_directory_sync(
+    path: &str,
+    search_term: &str,
+    token: &SearchToken,
+) -> Result<Vec<FileItem>, String> {
+    if token.cancelled() {
+        return Ok(Vec::new());
+    }
+    let dir_path = std::path::PathBuf::from(path);
+    if !is_safe_path(&dir_path) {
+        return Err("安全限制: 不允许访问网络或共享(UNC)路径。".to_string());
+    }
+    // Canonicalize to resolve .. and symlinks for security
+    let dir_path = dir_path
+        .canonicalize()
+        .map_err(|e| format!("路径解析失败: {}", e))?;
+    if !is_safe_path(&dir_path) {
+        return Err("安全限制: 路径解析后指向网络、共享或设备路径。".to_string());
+    }
+    if !dir_path.is_dir() {
+        return Err(format!("不是目录: {}", path));
+    }
+
+    let mut items: Vec<FileItem> = Vec::new();
+
+    // A typed filter should select a matching child, never "..".
+    if search_term.is_empty() {
+        if let Some(parent) = dir_path.parent() {
+            items.push(FileItem {
+                name: "..".to_string(),
+                path: clean_path_str(parent.to_string_lossy().into_owned()),
+                is_dir: true,
+                size: 0,
+                extension: String::new(),
+                modified: 0,
+            });
+        }
+    }
+    let entries =
+        std::fs::read_dir(&dir_path).map_err(|e| format!("无法读取目录 {}: {}", path, e))?;
+    let search_lower = search_term.to_lowercase();
+    // Keep only the first page, even in directories with thousands of entries.
+    // Position is the stable tie-breaker for names differing only in case.
+    let limit = 50 - items.len();
+    let mut page = BTreeMap::new();
+    for (position, entry) in entries.flatten().enumerate() {
+        if token.cancelled() {
+            return Ok(Vec::new());
+        }
+        let Some((name, metadata)) = visible_entry(&entry) else {
+            continue;
+        };
+        let lower = name.to_lowercase();
+        if !lower.contains(&search_lower) {
+            continue;
+        }
+        let key = (!metadata.is_dir(), lower, position);
+        if page.len() == limit {
+            if page.last_key_value().is_some_and(|(last, _)| key >= *last) {
+                continue;
+            }
+            page.pop_last();
+        }
+        page.insert(key, file_item_from_meta(name, entry.path(), &metadata));
+    }
+    items.extend(page.into_values());
+    Ok(items)
+}
+
+#[tauri::command]
+pub async fn search_files(
+    query: String,
+    is_inline: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<Vec<FileItem>, String> {
     let is_inline = is_inline.unwrap_or(false);
+    let token = SearchToken::new(&state.search_epoch);
     tokio::task::spawn_blocking(move || {
-        let query_lower = query.to_lowercase().trim().to_string();
-        if query_lower.is_empty() {
+        let query_lower = query.trim().to_lowercase();
+        if query_lower.is_empty() || token.cancelled() {
             return Ok(Vec::new());
         }
 
@@ -840,124 +863,67 @@ pub async fn search_files(query: String, is_inline: Option<bool>) -> Result<Vec<
             format!("{}\\Pictures", user_profile),
         ];
 
-        // Detect other local drives on Windows to support search on E:\, D:\, etc.
-        // Skip scanning other drives if this is an inline search (performance optimization)
-        #[cfg(target_os = "windows")]
         if !is_inline {
-            let system_drive = std::env::var("SystemDrive")
-                .unwrap_or_else(|_| "C:".to_string())
-                .to_uppercase();
-            let mask = unsafe { winapi::um::fileapi::GetLogicalDrives() };
-            for i in 0..26 {
-                if (mask & (1 << i)) != 0 {
-                    let letter = (b'A' + i) as char;
-                    let drive_prefix = format!("{}:", letter);
-                    // Skip A: and B: (floppy drives), and skip the system drive C: (as we scan specific user folders on C:)
-                    if letter != 'A' && letter != 'B' && drive_prefix != system_drive {
-                        search_roots.push(format!("{}:\\", letter));
-                    }
-                }
-            }
+            search_roots.extend(indexer::secondary_drives(true));
         }
 
-        let mut results: Vec<FileItem> = Vec::new();
-        let max_results = 30;
-        let max_depth = 3;
-
+        let mut results = Vec::new();
         for root in &search_roots {
-            let root_path = std::path::PathBuf::from(root);
-            if root_path.exists() && root_path.is_dir() {
-                search_recursive(
-                    &root_path,
-                    &query_lower,
-                    &mut results,
-                    max_results,
-                    max_depth,
-                    0,
-                );
+            if token.cancelled() {
+                return Ok(Vec::new());
             }
-            if results.len() >= max_results {
+            search_recursive(
+                std::path::Path::new(root),
+                &query_lower,
+                &mut results,
+                3,
+                &token,
+            );
+            if results.len() >= MAX_FILE_RESULTS {
                 break;
             }
         }
-
-        // Sort: directories first, then by name (lowercase keys precomputed once)
-        results.sort_by_cached_key(|item| (!item.is_dir, name_sort_key(&item.name)));
-
+        results.sort_by_cached_key(|item| (!item.is_dir, item.name.to_lowercase()));
         Ok(results)
     })
     .await
     .map_err(|e| format!("Search thread failed: {}", e))?
 }
 
+const MAX_FILE_RESULTS: usize = 30;
+
 fn search_recursive(
     dir: &std::path::Path,
     query: &str,
     results: &mut Vec<FileItem>,
-    max_results: usize,
-    max_depth: usize,
-    current_depth: usize,
+    depth_left: usize,
+    token: &SearchToken,
 ) {
-    if current_depth > max_depth || results.len() >= max_results {
+    if token.cancelled() || results.len() >= MAX_FILE_RESULTS {
         return;
     }
-
-    let entries = match std::fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(_) => return,
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
     };
-
     for entry in entries.flatten() {
-        if results.len() >= max_results {
+        if token.cancelled() || results.len() >= MAX_FILE_RESULTS {
             return;
         }
-
-        if is_hidden_or_system(&entry) {
+        let Some((name, metadata)) = visible_entry(&entry) else {
             continue;
-        }
-
-        let metadata = match entry.metadata() {
-            Ok(m) => m,
-            Err(_) => continue,
         };
-
-        // Skip symbolic links and junctions
-        if metadata.file_type().is_symlink() {
+        if is_link(&metadata) {
             continue;
         }
-        // On Windows, check for reparse points (junctions)
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::fs::MetadataExt;
-            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-            if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                continue;
-            }
-        }
-
-        let name = entry.file_name().to_string_lossy().to_string();
-        let name_lower = name.to_lowercase();
-        let path = entry.path();
-
-        if metadata.is_dir() {
-            // Skip ignored directories
-            if IGNORED_DIRS.iter().any(|d| d.eq_ignore_ascii_case(&name)) {
-                continue;
-            }
-            // Reuse already-fetched metadata (avoid second stat via metadata_to_file_item)
-            if name_lower.contains(query) {
+        let matched = name.to_lowercase().contains(query);
+        if metadata.is_dir() && depth_left > 0 {
+            let path = entry.path();
+            if matched {
                 results.push(file_item_from_meta(name, path.clone(), &metadata));
             }
-            search_recursive(
-                &path,
-                query,
-                results,
-                max_results,
-                max_depth,
-                current_depth + 1,
-            );
-        } else if name_lower.contains(query) {
-            results.push(file_item_from_meta(name, path, &metadata));
+            search_recursive(&path, query, results, depth_left - 1, token);
+        } else if matched {
+            results.push(file_item_from_meta(name, entry.path(), &metadata));
         }
     }
 }
@@ -966,7 +932,7 @@ fn search_recursive(
 pub async fn get_file_preview(path: String) -> Result<FilePreview, String> {
     tokio::task::spawn_blocking(move || {
         let file_path = crate::preview::resolve_preview_path(&path, &is_safe_path)?;
-        crate::preview::build_preview(&file_path, &is_hidden_or_system)
+        crate::preview::build_preview(&file_path, &|entry| visible_entry(entry).is_none())
     })
     .await
     .map_err(|e| format!("Preview thread failed: {}", e))?
@@ -988,9 +954,9 @@ pub async fn read_preview_bytes(path: String) -> Result<Vec<u8>, String> {
 #[tauri::command]
 pub async fn open_file(path: String, state: State<'_, AppState>) -> Result<(), String> {
     let apps = if let Ok(apps) = state.apps.lock() {
-        apps.clone()
+        Arc::clone(&apps.items)
     } else {
-        Vec::new()
+        Arc::default()
     };
     tokio::task::spawn_blocking(move || {
         let file_path = std::path::PathBuf::from(&path);
@@ -1196,6 +1162,181 @@ mod tests {
             r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy1"
         )));
         assert!(!is_safe_path(Path::new(r"\\?\Volume{abc}\file.txt")));
+    }
+
+    #[test]
+    fn limited_search_matches_full_stable_ranking() {
+        let apps: Vec<_> = [
+            "wxz",
+            "MyWX",
+            "微信",
+            "wx",
+            "Wx",
+            "WXa",
+            "微信助手",
+            "Chrome",
+            "微信",
+            "wxB",
+            "微笑",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, &name)| {
+            let (pinyin_initials, pinyin_full) = indexer::get_pinyin(name);
+            AppItem {
+                name: name.into(),
+                path: i.to_string(),
+                target: String::new(),
+                icon_path: String::new(),
+                pinyin_initials,
+                pinyin_full,
+            }
+        })
+        .collect();
+        let index = AppIndex::new(&apps);
+        for query in [" WX ", "微", "weix", "ixin", "chr", "not-found", ""] {
+            let q = query.trim().to_lowercase();
+            let mut expected: Vec<_> = apps
+                .iter()
+                .filter_map(|app| {
+                    let name = app.name.to_lowercase();
+                    let score = score_app(&q, &name, &app.pinyin_initials, &app.pinyin_full);
+                    (score > 0).then_some((Reverse(score), name, &app.path))
+                })
+                .collect();
+            if !q.is_empty() {
+                expected.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+            }
+            for limit in [Some(0), Some(1), Some(7), Some(100), None] {
+                let actual = index.search(query, limit);
+                assert_eq!(
+                    actual.iter().map(|app| &app.path).collect::<Vec<_>>(),
+                    expected
+                        .iter()
+                        .take(limit.unwrap_or(usize::MAX))
+                        .map(|item| item.2)
+                        .collect::<Vec<_>>(),
+                    "query={query:?}, limit={limit:?}"
+                );
+            }
+        }
+    }
+
+    struct TestDir(std::path::PathBuf);
+
+    impl TestDir {
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "fromzero-{label}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn directory_page_keeps_best_fifty_and_filters_parent() {
+        let dir = TestDir::new("page");
+        let path = dir.0.to_str().unwrap();
+        for i in (0..80).rev() {
+            std::fs::write(dir.0.join(format!("Doc{i:02}.TXT")), b"x").unwrap();
+        }
+        std::fs::create_dir(dir.0.join("zDoc")).unwrap();
+        std::fs::create_dir(dir.0.join("node_modules")).unwrap();
+        let token = SearchToken::new(&Arc::default());
+        let page = list_directory_sync(path, "", &token).unwrap();
+        assert_eq!(page.len(), 50);
+        assert_eq!(page[0].name, "..");
+        assert_eq!(page[1].name, "zDoc");
+        assert_eq!(page[49].name, "Doc47.TXT");
+        let filtered = list_directory_sync(path, "DOC", &token).unwrap();
+        assert_eq!(filtered.len(), 50);
+        assert_eq!(filtered[0].name, "zDoc");
+        assert_eq!(filtered[49].name, "Doc48.TXT");
+        assert_eq!(filtered[49].extension, "txt");
+        assert!(list_directory_sync(path, "missing", &token)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn cancelled_search_stops_without_invalidating_next_request() {
+        let dir = TestDir::new("cancel");
+        let epoch = Arc::default();
+        let old = SearchToken::new(&epoch);
+        epoch.fetch_add(1, Ordering::Relaxed);
+        let current = SearchToken::new(&epoch);
+        std::fs::write(dir.0.join("当前.TXT"), b"a").unwrap();
+        let mut results = Vec::new();
+        search_recursive(&dir.0, "当前", &mut results, 3, &old);
+        assert!(results.is_empty());
+        assert!(list_directory_sync(dir.0.to_str().unwrap(), "", &old)
+            .unwrap()
+            .is_empty());
+        search_recursive(&dir.0, "当前", &mut results, 3, &current);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].name, "当前.TXT");
+    }
+
+    #[test]
+    fn recursive_search_respects_depth_exclusions_and_result_cap() {
+        let dir = TestDir::new("recursive");
+        for folder in ["a/b/c", "a/b/c/d", "node_modules", ".git", "$private"] {
+            let nested = dir.0.join(folder);
+            std::fs::create_dir_all(&nested).unwrap();
+            std::fs::write(nested.join("Match.txt"), b"x").unwrap();
+        }
+        let token = SearchToken::new(&Arc::default());
+        let mut results = Vec::new();
+        search_recursive(&dir.0, "match", &mut results, 3, &token);
+        assert_eq!(results.len(), 1);
+        assert!(Path::new(&results[0].path).ends_with("a/b/c/Match.txt"));
+        for i in 0..45 {
+            std::fs::write(dir.0.join(format!("Entry{i}.txt")), b"").unwrap();
+        }
+        results.clear();
+        search_recursive(&dir.0, "entry", &mut results, 3, &token);
+        assert_eq!(results.len(), MAX_FILE_RESULTS);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn listings_show_junctions_but_recursion_skips_them() {
+        let dir = TestDir::new("junction");
+        // Not "target": that name is skipped like node_modules.
+        let target = dir.0.join("real");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("Match.txt"), b"x").unwrap();
+        // Junctions need no privileges, unlike symbolic links.
+        let created = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(dir.0.join("link"))
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(created.status.success(), "{created:?}");
+        let token = SearchToken::new(&Arc::default());
+        let listed = list_directory_sync(dir.0.to_str().unwrap(), "link", &token).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "link");
+        let preview =
+            crate::preview::build_preview(&dir.0, &|entry| visible_entry(entry).is_none()).unwrap();
+        assert!(preview.content.lines().any(|line| line.ends_with(" link")));
+        let mut results = Vec::new();
+        search_recursive(&dir.0, "match", &mut results, 3, &token);
+        assert_eq!(results.len(), 1);
+        assert!(Path::new(&results[0].path).ends_with("real/Match.txt"));
     }
 
     #[test]

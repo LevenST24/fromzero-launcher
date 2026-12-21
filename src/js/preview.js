@@ -12,6 +12,12 @@ const PREVIEW_CACHE_MAX = 48;
 /** Skip re-fetch if same path is already showing */
 let activePreviewPath = null;
 let previewDebounceTimeout = null;
+let pdfFetch = null;
+
+function cancelPdfFetch() {
+  pdfFetch?.abort();
+  pdfFetch = null;
+}
 
 function formatFileSize(bytes) {
   if (bytes === 0) return "—";
@@ -151,6 +157,7 @@ const PREVIEW_RENDERERS = {
     img.loading = "lazy";
     img.decoding = "async";
     img.onerror = () => {
+      if (!el.contains(img)) return;
       clearChildren(el);
       appendPreviewEmpty(el, "图片加载失败");
     };
@@ -168,12 +175,20 @@ const PREVIEW_RENDERERS = {
     loading.textContent = "正在加载 PDF…";
     el.appendChild(loading);
 
+    // The panel itself is reused. Only this request's placeholder proves
+    // that the response still belongs to the selected file.
+    const controller = new AbortController();
+    pdfFetch = controller;
+    const isCurrent = () => !controller.signal.aborted && el.contains(loading);
     const toBlobUrl = async () => {
       // 1) Prefer fetch via asset protocol (binary, no JSON IPC bloat)
       const assetUrl = assetSrcForPath(item.data.path);
       if (assetUrl) {
         try {
-          const res = await fetch(assetUrl, { cache: "no-store" });
+          const res = await fetch(assetUrl, {
+            cache: "no-store",
+            signal: controller.signal,
+          });
           if (res.ok) {
             const buf = await res.arrayBuffer();
             return URL.createObjectURL(
@@ -181,20 +196,24 @@ const PREVIEW_RENDERERS = {
             );
           }
         } catch (e) {
+          if (!isCurrent()) return;
           console.warn("[FromZero] PDF asset fetch failed, trying IPC:", e);
         }
       }
       // 2) Fallback: Rust reads bytes (works even if fetch/CSP fails)
+      if (!isCurrent()) return;
       const bytes = await invoke("read_preview_bytes", {
         path: item.data.path,
       });
+      if (!isCurrent()) return;
       const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
       return URL.createObjectURL(new Blob([u8], { type: "application/pdf" }));
     };
 
     try {
       const blobUrl = await toBlobUrl();
-      if (!el.isConnected) {
+      if (!blobUrl) return;
+      if (!isCurrent()) {
         try {
           URL.revokeObjectURL(blobUrl);
         } catch (_) {}
@@ -210,10 +229,12 @@ const PREVIEW_RENDERERS = {
       // Do NOT set sandbox — Edge PDF viewer needs full frame privileges
       el.appendChild(iframe);
     } catch (err) {
+      if (!isCurrent()) return;
       console.error("[FromZero] PDF preview error:", err);
-      if (!el.isConnected) return;
       clearChildren(el);
       appendPreviewEmpty(el, "PDF 加载失败，可双击用系统默认应用打开");
+    } finally {
+      if (pdfFetch === controller) pdfFetch = null;
     }
   },
   audio(el, item, preview) {
@@ -325,6 +346,8 @@ async function showPreview(item) {
     return;
   }
 
+  cancelPdfFetch();
+  activePreviewPath = null;
   const requestId = ++previewRequestId;
   previewPanel.classList.add("active");
   previewHeader.textContent = item.data.name || "";
@@ -347,7 +370,10 @@ async function showPreview(item) {
   };
 
   const cached = previewCache.get(requestedPath);
-  if (cached) {
+  if (
+    cached && item.data.modified &&
+    cached.modified === item.data.modified && cached.size === item.data.size
+  ) {
     // Move to end (recent)
     cachePreview(requestedPath, cached);
     applyPreview(cached);
@@ -373,6 +399,7 @@ async function showPreview(item) {
 
 export function hidePreview() {
   clearTimeout(previewDebounceTimeout);
+  cancelPdfFetch();
   previewRequestId++; // cancel in-flight showPreview
   activePreviewPath = null;
   const previewPanel = document.getElementById("preview-panel");
