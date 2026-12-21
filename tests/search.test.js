@@ -1,0 +1,407 @@
+import { after, before, test } from "node:test";
+import assert from "node:assert/strict";
+import { fileURLToPath } from "node:url";
+import { chromium } from "playwright-core";
+
+let browser;
+before(async () => {
+  browser = await chromium.launch({
+    channel: process.env.BROWSER_CHANNEL || "msedge",
+    headless: true,
+    timeout: 15000,
+  });
+});
+after(async () => browser?.close());
+
+// Serve the actual UI without a network server. All OS actions and disk reads
+// are intercepted so these tests never launch an app or inspect user files.
+async function launcher(t, { delayScan = false } = {}) {
+  const page = await browser.newPage({ viewport: { width: 640, height: 450 } });
+  page.setDefaultTimeout(5000);
+  const errors = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  t.after(async () => {
+    await page.close();
+    assert.deepEqual(errors, []);
+  });
+  await page.route("**/*", (route) => {
+    const { pathname } = new URL(route.request().url());
+    if (!/^\/(?:index\.html|styles\.css|(?:js\/)?[\w-]+\.js)$/.test(pathname)) {
+      return route.abort();
+    }
+    return route.fulfill({ path: fileURLToPath(new URL("../src" + pathname, import.meta.url)) });
+  });
+  await page.clock.install({ time: new Date("2025-01-01T00:00:00Z") });
+  await page.clock.pauseAt(new Date("2025-01-01T00:01:00Z"));
+  await page.addInitScript((delayScan) => {
+    window.calls = [];
+    window.pending = [];
+    window.listeners = {};
+    const invoke = async (cmd, args) => {
+      calls.push({ cmd, ...args });
+      if (cmd === "get_settings") return { web_engines: { g: "https://example.org/?q={}" } };
+      if (cmd === "glass_backend") return "native";
+      if (cmd === "scan_apps") {
+        return delayScan ? new Promise((resolve) => { window.finishScan = resolve; }) : [];
+      }
+      if (cmd === "search_apps") {
+        if (args.query === "slow") {
+          return new Promise((resolve) => pending.push(resolve));
+        }
+        const names = { w: ["微信", "微信助手", "WPS"], wx: ["微信", "微信助手"] }[args.query];
+        if (names) return names.map((name) => ({ name, path: name + ".lnk", target: name }));
+        return [];
+      }
+      if (["search_files", "list_directory", "read_preview_bytes"].includes(cmd)) {
+        return new Promise((resolve) => pending.push(resolve));
+      }
+      if (cmd === "get_file_preview") {
+        return args.path.endsWith(".pdf")
+          ? { file_type: "pdf", content: "blob" }
+          : { file_type: "text", content: "Text of " + args.path };
+      }
+      return {};
+    };
+    window.__TAURI__ = {
+      core: { invoke, convertFileSrc: () => null },
+      window: { getCurrentWindow: () => ({ hide: () => invoke("hide") }) },
+      event: { listen: async (name, cb) => { listeners[name] = cb; } },
+    };
+  }, delayScan);
+  await page.goto("https://launcher.test/index.html");
+  if (delayScan) {
+    await page.waitForFunction(() => typeof window.finishScan === "function");
+  } else {
+    await page.locator("#footer-status").filter({ hasText: "已成功加载" }).waitFor({ state: "attached" });
+  }
+  return {
+    page,
+    input: page.locator("#search-input"),
+    titles: () => page.locator(".result-title").allTextContents(),
+    calls: (name) => page.evaluate((cmd) => calls.filter((c) => c.cmd === cmd), name),
+    resolve: (value, index = 0) => page.evaluate(([data, i]) => pending.splice(i, 1)[0](data), [value, index]),
+  };
+}
+
+const file = (name) => ({ name, path: "C:\\" + name, extension: name.split(".").pop() });
+
+test("apps are selectable before disk I/O; late files preserve selection and DOM", async (t) => {
+  const { page, input, titles, calls, resolve } = await launcher(t);
+  await input.fill("wx");
+  assert.deepEqual(await titles(), ["微信", "微信助手"]);
+  assert.deepEqual(await calls("search_apps"), [{ cmd: "search_apps", query: "wx", limit: 7 }]);
+  await input.press("ArrowDown");
+  await page.evaluate(() => { window.selected = document.querySelector(".selected"); });
+  await page.clock.runFor(179);
+  assert.equal((await calls("search_files")).length, 0);
+  await page.clock.runFor(1);
+  await resolve([file("wx.txt")]);
+  assert.equal(await page.evaluate(() => selected === document.querySelector(".selected")), true);
+  assert.equal(await input.getAttribute("aria-activedescendant"), "result-option-1");
+  assert.equal((await titles())[2], "wx.txt");
+  await input.press("Enter");
+  assert.equal((await calls("launch_app"))[0].path, "微信助手.lnk");
+});
+
+test("Enter on a matching app bypasses the inline scan", async (t) => {
+  const { page, input, calls } = await launcher(t);
+  await input.fill("wx");
+  await input.press("Enter");
+  await page.clock.runFor(500);
+  assert.equal((await calls("search_files")).length, 0);
+  assert.equal((await calls("launch_app"))[0].path, "微信.lnk");
+});
+
+test("a new query cancels a pending Enter even during debounce", async (t) => {
+  const { input, calls, resolve, titles, page } = await launcher(t);
+  await input.fill("f old");
+  await input.press("Enter");
+  await input.fill("find new");
+  assert.equal((await calls("cancel_file_search")).length, 1);
+  await resolve([file("old.txt")]);
+  assert.deepEqual(await titles(), []);
+  assert.deepEqual(await calls("open_file"), []);
+  await page.clock.runFor(180);
+  await input.press("Enter");
+  assert.equal((await calls("search_files")).length, 2);
+  await resolve([file("new.txt")]);
+  assert.equal((await calls("open_file"))[0].path, "C:\\new.txt");
+});
+
+test("inline file result wins over web fallback; Escape cancels late actions", async (t) => {
+  const { input, calls, resolve } = await launcher(t);
+  await input.fill("report");
+  await input.press("Enter");
+  await resolve([file("report.txt")]);
+  assert.equal((await calls("open_file"))[0].path, "C:\\report.txt");
+  await input.fill("absent");
+  await input.press("Enter");
+  await input.press("Escape");
+  await resolve([]);
+  assert.deepEqual(await calls("open_search"), []);
+});
+
+test("IME composition, short queries and web prefixes avoid file scans", async (t) => {
+  const { page, input, calls } = await launcher(t);
+  await input.dispatchEvent("compositionstart");
+  await input.fill("wei");
+  await input.press("Enter");
+  await page.clock.runFor(500);
+  assert.deepEqual(await calls("search_apps"), []);
+  await input.fill("微");
+  await input.dispatchEvent("compositionend");
+  await input.dispatchEvent("input");
+  await page.clock.runFor(500);
+  assert.equal((await calls("search_apps")).length, 1);
+  await input.fill("g a & b");
+  await input.press("Enter");
+  assert.equal((await calls("open_search"))[0].url, "https://example.org/?q=a%20%26%20b");
+  assert.deepEqual(await calls("search_files"), []);
+});
+
+test("directory filtering keeps the drive root and ignores unrelated app refreshes", async (t) => {
+  const { page, input, calls, resolve } = await launcher(t);
+  await input.fill("C:/doc");
+  await input.press("Shift+Enter");
+  await page.evaluate(() => listeners["apps-updated"]({ payload: [] }));
+  await resolve([file("document.txt")]);
+  assert.deepEqual(await calls("list_directory"), [{ cmd: "list_directory", path: "C:\\", searchTerm: "doc" }]);
+  assert.equal((await calls("open_folder"))[0].path, "C:\\");
+});
+
+test("a delayed PDF cannot replace the next file's preview", async (t) => {
+  const { page, input, resolve, calls } = await launcher(t);
+  await input.fill("f doc");
+  await page.clock.runFor(180);
+  await resolve([file("doc.pdf"), file("doc.txt")]);
+  await page.clock.runFor(80);
+  assert.equal((await calls("read_preview_bytes")).length, 1);
+  await input.press("ArrowDown");
+  await page.clock.runFor(80);
+  await resolve([1, 2, 3]);
+  assert.equal(await page.locator("#preview-content").textContent(), "Text of C:\\doc.txt");
+  assert.equal(await page.locator("iframe").count(), 0);
+});
+
+test("late app results do not replace a newer query or schedule another crawl", async (t) => {
+  const { input, page, titles, calls, resolve } = await launcher(t);
+  await input.fill("slow");
+  await input.press("Enter");
+  await input.fill("wx");
+  await resolve([{ name: "stale", path: "stale.lnk" }]);
+  await page.clock.runFor(200);
+  assert.deepEqual(await titles(), ["微信", "微信助手"]);
+  assert.deepEqual(await calls("launch_app"), []);
+  assert.deepEqual(await calls("search_files"), [{ cmd: "search_files", query: "wx", isInline: true }]);
+});
+
+test("refresh and stationary hover preserve a manual selection", async (t) => {
+  const { input, page, calls } = await launcher(t);
+  await input.fill("wx");
+  await input.press("ArrowDown");
+  await page.locator(".result-item").first().dispatchEvent("pointerover");
+  await page.evaluate(() => listeners["apps-updated"]({ payload: [] }));
+  assert.equal((await calls("search_apps")).length, 1);
+  assert.equal(await input.getAttribute("aria-activedescendant"), "result-option-1");
+  await page.locator(".result-item").first().dispatchEvent("pointermove", { movementX: 3 });
+  assert.equal(await input.getAttribute("aria-activedescendant"), "result-option-0");
+});
+
+test("empty file prefixes and clearing the input leave no actionable results", async (t) => {
+  const { input, page, calls, titles } = await launcher(t);
+  await input.fill("wx");
+  await input.fill("find   ");
+  await input.press("Enter");
+  await page.clock.runFor(500);
+  assert.deepEqual(await calls("search_files"), []);
+  assert.deepEqual(await calls("launch_app"), []);
+  assert.deepEqual(await titles(), []);
+  await input.fill("");
+  assert.equal(await input.getAttribute("aria-expanded"), "false");
+  assert.equal(await input.getAttribute("aria-activedescendant"), null);
+});
+
+test("holding Enter does not confirm a system action", async (t) => {
+  const { input, page, calls } = await launcher(t);
+  await input.fill("> restart");
+  await page.keyboard.down("Enter");
+  await page.keyboard.down("Enter");
+  await page.keyboard.up("Enter");
+  assert.deepEqual(await calls("execute_sys_command"), []);
+  await input.press("Escape");
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await input.press("Enter");
+  assert.deepEqual(await calls("execute_sys_command"), []);
+});
+
+test("a second query can finish before a cancelled disk request", async (t) => {
+  const { input, page, titles, resolve } = await launcher(t);
+  await input.fill("f old");
+  await page.clock.runFor(180);
+  await input.fill("f new");
+  await page.clock.runFor(180);
+  await resolve([file("new.txt")], 1);
+  await resolve([file("old.txt")]);
+  assert.deepEqual(await titles(), ["new.txt"]);
+  assert.equal(await page.locator("#results-list").getAttribute("aria-busy"), null);
+});
+
+test("Enter respects an earlier arrow key waiting for a file row", async (t) => {
+  const { input, calls, resolve } = await launcher(t);
+  await input.fill("wx");
+  await input.press("ArrowDown");
+  await input.press("ArrowDown");
+  await input.press("Enter");
+  assert.deepEqual(await calls("launch_app"), []);
+  await resolve([file("wx.txt")]);
+  assert.equal((await calls("open_file"))[0].path, "C:\\wx.txt");
+});
+
+test("a delayed startup cache cannot overwrite the refreshed app list", async (t) => {
+  const { page, calls } = await launcher(t, { delayScan: true });
+  await page.evaluate(() => {
+    const menu = { name: "Editor", path: "Editor.lnk", target: "Editor.exe" };
+    const portable = { name: "绘图", path: "Draw.exe", target: "Draw.exe" };
+    listeners["apps-updated"]({ payload: [menu, portable] });
+    finishScan([menu]);
+  });
+  assert.deepEqual(await page.locator(".recent-name").allTextContents(), ["Editor", "绘图"]);
+  await page.locator(".recent-card").last().dispatchEvent("click");
+  assert.equal((await calls("launch_app"))[0].path, "Draw.exe");
+});
+
+test("clear the search while files are loading without restoring results", async (t) => {
+  const { input, page, calls, resolve, titles } = await launcher(t);
+  await input.fill("wx");
+  await page.clock.runFor(180);
+  await input.fill("");
+  await resolve([file("late.txt")]);
+  await page.clock.runFor(100);
+  assert.equal((await calls("cancel_file_search")).length, 1);
+  assert.deepEqual(await titles(), []);
+  assert.deepEqual(await calls("get_file_preview"), []);
+  assert.equal(await page.locator("#welcome-screen").isVisible(), true);
+});
+
+test("web fallback runs only after a completed inline search with no hits", async (t) => {
+  const { input, calls, resolve } = await launcher(t);
+  await input.fill("未找到 & more");
+  await input.press("Enter");
+  assert.deepEqual(await calls("open_search"), []);
+  await resolve([]);
+  assert.deepEqual(await calls("open_search"), [{
+    cmd: "open_search",
+    url: "https://baidu.com/s?wd=" + encodeURIComponent("未找到 & more"),
+  }]);
+});
+
+test("typing patches the rows in place instead of rebuilding the list", async (t) => {
+  const { page, input, titles, resolve } = await launcher(t);
+  await input.fill("w");
+  assert.deepEqual(await titles(), ["微信", "微信助手", "WPS", '在 百度 搜索: "w"']);
+  await page.evaluate(() => {
+    window.rows = [...document.querySelectorAll(".result-item")];
+    window.icon = document.querySelector(".result-icon");
+    window.added = 0;
+    new MutationObserver((records) => {
+      for (const record of records) {
+        for (const node of record.addedNodes) if (node.classList?.contains("result-item")) added++;
+      }
+    }).observe(document.getElementById("results-list"), { childList: true });
+  });
+  await input.fill("wx");
+  assert.deepEqual(await titles(), ["微信", "微信助手"]);
+  assert.deepEqual(await page.evaluate(() => [
+    rows[0] === document.querySelector(".result-item"),
+    rows[1].isConnected,
+    rows[2].isConnected,
+    icon === document.querySelector(".result-icon"),
+    added,
+  ]), [true, true, false, true, 0]);
+  await page.clock.runFor(180);
+  await resolve([file("wx.txt")]);
+  assert.deepEqual(await titles(), ["微信", "微信助手", "wx.txt", '在 百度 搜索: "wx"']);
+  // Only the file row and the web fallback are new, and they do not slide in
+  // under rows that are already on screen.
+  assert.equal(await page.evaluate(() => added), 2);
+  assert.deepEqual(await page.locator(".result-item").evaluateAll((rows) =>
+    rows.map((row) => getComputedStyle(row).animationName)), ["itemSlide", "itemSlide", "none", "none"]);
+});
+
+test("refining a path keeps the rows until the new listing patches them", async (t) => {
+  const { page, input, titles, resolve } = await launcher(t);
+  const dir = (name) => ({ name, path: "C:\\" + name, is_dir: true });
+  await input.fill("C:\\");
+  await page.clock.runFor(180);
+  await resolve([dir("Users"), dir("Windows")]);
+  await page.evaluate(() => { window.rows = [...document.querySelectorAll(".result-item")]; });
+  await input.fill("C:\\W");
+  assert.deepEqual(await titles(), ["Users", "Windows"]);
+  // The old rows are inert until then.
+  await page.locator(".result-item").first().dispatchEvent("dblclick");
+  assert.equal(await input.inputValue(), "C:\\W");
+  await page.clock.runFor(180);
+  await resolve([dir("Windows")]);
+  assert.deepEqual(await titles(), ["Windows"]);
+  assert.equal(await page.evaluate(() => rows[0] === document.querySelector(".result-item")), true);
+});
+
+test("hiding keeps a finished list, so summoning again repaints and asks for nothing", async (t) => {
+  const { page, input, calls, resolve } = await launcher(t);
+  await input.fill("wx");
+  await page.clock.runFor(180);
+  await resolve([file("wx.txt")]);
+  await page.evaluate(() => {
+    window.mutations = 0;
+    new MutationObserver((records) => { mutations += records.length; }).observe(
+      document.getElementById("results-list"),
+      { childList: true, subtree: true, attributes: true, characterData: true },
+    );
+  });
+  await input.press("Escape");
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await page.evaluate(() => {
+    document.hasFocus = () => false;
+    window.dispatchEvent(new Event("blur"));
+    delete document.hasFocus;
+    window.dispatchEvent(new Event("focus"));
+  });
+  assert.equal(await page.evaluate(() => mutations), 0);
+  assert.equal((await calls("search_apps")).length, 1);
+  assert.equal((await calls("search_files")).length, 1);
+  await input.press("ArrowDown");
+  await input.press("Enter");
+  assert.equal((await calls("launch_app"))[0].path, "微信助手.lnk");
+});
+
+test("hiding before the files arrive stops the scan and focus reruns the query", async (t) => {
+  const { page, input, calls, titles, resolve } = await launcher(t);
+  await input.fill("wx");
+  await input.press("Escape");
+  await page.clock.runFor(500);
+  assert.deepEqual(await calls("search_files"), []);
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  assert.equal((await calls("search_apps")).length, 2);
+  await page.clock.runFor(180);
+  await resolve([file("wx.txt")]);
+  assert.deepEqual(await titles(), ["微信", "微信助手", "wx.txt", '在 百度 搜索: "wx"']);
+});
+
+test("an app list refresh while hidden waits for the next summon", async (t) => {
+  const { page, input, calls, resolve } = await launcher(t);
+  await input.fill("wx");
+  await page.clock.runFor(180);
+  await resolve([]);
+  await page.evaluate(() => {
+    document.hasFocus = () => false;
+    listeners["apps-updated"]({ payload: [] });
+  });
+  await page.clock.runFor(500);
+  assert.equal((await calls("search_apps")).length, 1);
+  assert.equal((await calls("search_files")).length, 1);
+  await page.evaluate(() => {
+    delete document.hasFocus;
+    window.dispatchEvent(new Event("focus"));
+  });
+  assert.equal((await calls("search_apps")).length, 2);
+});

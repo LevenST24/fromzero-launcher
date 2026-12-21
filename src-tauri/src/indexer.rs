@@ -3,11 +3,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 use std::thread;
 use tauri::Manager;
 use tauri::{AppHandle, Emitter};
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct AppItem {
     pub name: String,
     pub path: String,
@@ -27,8 +28,8 @@ struct RawAppItem {
 }
 
 pub fn get_pinyin(text: &str) -> (String, String) {
-    let mut initials = String::new();
-    let mut full = String::new();
+    let mut initials = String::with_capacity(text.len());
+    let mut full = String::with_capacity(text.len());
     for c in text.chars() {
         if let Some(py) = c.to_pinyin() {
             let plain = py.plain();
@@ -47,14 +48,7 @@ pub fn get_pinyin(text: &str) -> (String, String) {
 pub fn load_apps_cache(app_handle: &AppHandle) -> Option<Vec<AppItem>> {
     let cache_dir = app_handle.path().app_cache_dir().ok()?;
     let cache_path = cache_dir.join("apps_cache.json");
-    if cache_path.exists() {
-        if let Ok(content) = fs::read_to_string(&cache_path) {
-            if let Ok(apps) = serde_json::from_str::<Vec<AppItem>>(&content) {
-                return Some(apps);
-            }
-        }
-    }
-    None
+    serde_json::from_slice(&fs::read(cache_path).ok()?).ok()
 }
 
 pub fn save_apps_cache(app_handle: &AppHandle, apps: &[AppItem]) -> Result<(), String> {
@@ -64,22 +58,55 @@ pub fn save_apps_cache(app_handle: &AppHandle, apps: &[AppItem]) -> Result<(), S
         .map_err(|e| e.to_string())?;
     fs::create_dir_all(&cache_dir).map_err(|e| e.to_string())?;
     let cache_path = cache_dir.join("apps_cache.json");
-    let content = serde_json::to_string(apps).map_err(|e| e.to_string())?;
-    fs::write(&cache_path, content).map_err(|e| e.to_string())?;
+    // Refreshes are serialized. Replace the last good cache only once complete.
+    let tmp = cache_dir.join("apps_cache.json.tmp");
+    let content = serde_json::to_vec(apps).map_err(|e| e.to_string())?;
+    if let Err(e) = fs::write(&tmp, content).and_then(|_| fs::rename(&tmp, &cache_path)) {
+        let _ = fs::remove_file(tmp);
+        return Err(e.to_string());
+    }
     Ok(())
 }
 
-pub fn scan_start_menu(app_handle: &AppHandle) -> Vec<AppItem> {
-    let mut apps = Vec::new();
-    // Dedup by (target, arguments) so that PWA shortcuts pointing to the same
-    // browser executable but with different --app-id arguments are kept separately.
-    let mut seen_target_args = HashSet::new();
+fn parse_shortcuts(output: &[u8], icons_dir: &Path) -> Result<Vec<AppItem>, String> {
+    let json = std::str::from_utf8(output)
+        .map_err(|e| e.to_string())?
+        .trim_start_matches('\u{feff}')
+        .trim();
+    // ConvertTo-Json emits a single object for a pipeline containing one shortcut.
+    let raw: Vec<RawAppItem> = if json.starts_with('[') {
+        serde_json::from_str(json)
+    } else {
+        serde_json::from_str(json).map(|item| vec![item])
+    }
+    .map_err(|e| format!("Invalid shortcut data: {e}"))?;
 
+    let mut apps = Vec::with_capacity(raw.len());
+    let mut seen = HashSet::new();
+    for item in raw {
+        let name = item.name.to_lowercase();
+        if name.trim().is_empty()
+            || ["uninstall", "卸载", "help", "帮助"]
+                .iter()
+                .any(|word| name.contains(word))
+        {
+            continue;
+        }
+        // Different PWA arguments may point to the very same browser executable.
+        let key = (item.target.to_lowercase(), item.arguments.to_lowercase());
+        if seen.insert(key) {
+            apps.push(make_app_item(item.name, item.path, item.target, icons_dir));
+        }
+    }
+    Ok(apps)
+}
+
+pub fn scan_start_menu(app_handle: &AppHandle) -> Result<Vec<AppItem>, String> {
     // PowerShell script to recursively query start menu and resolve all shortcut links safely using WScript.Shell COM
     let ps_command = r#"
         [Console]::OutputEncoding = [System.Text.Encoding]::UTF8;
         $OutputEncoding = [System.Text.Encoding]::UTF8;
-        $sh = New-Object -ComObject WScript.Shell;
+        $sh = New-Object -ComObject WScript.Shell -ErrorAction Stop;
         $paths = @();
         if ($env:ProgramData) {
             $paths += Join-Path $env:ProgramData "Microsoft\Windows\Start Menu\Programs";
@@ -100,7 +127,7 @@ pub fn scan_start_menu(app_handle: &AppHandle) -> Vec<AppItem> {
                     target = if ([string]::IsNullOrEmpty($target)) { $_.FullName } else { $target }
                     arguments = if ($lnk.Arguments) { $lnk.Arguments } else { '' }
                 }
-            } catch { Write-Warning "Failed to resolve shortcut: $($_.Exception.Message)" }
+            } catch { [Console]::Error.WriteLine("Failed to resolve shortcut: $($_.Exception.Message)") }
         };
         if ($results) {
             $results | ConvertTo-Json -Compress
@@ -129,110 +156,18 @@ pub fn scan_start_menu(app_handle: &AppHandle) -> Vec<AppItem> {
     #[cfg(target_os = "windows")]
     cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
 
-    let output = run_command_with_timeout(cmd, std::time::Duration::from_secs(10));
-
-    match &output {
-        Ok(out) => {
-            eprintln!(
-                "[FromZero] PowerShell finished. Status: success={}. Stdout len: {}. Stderr len: {}.",
-                out.status.success(),
-                out.stdout.len(),
-                out.stderr.len()
-            );
-            if !out.status.success() || !out.stderr.is_empty() {
-                eprintln!(
-                    "[FromZero] Stderr content: {}",
-                    String::from_utf8_lossy(&out.stderr)
-                );
-            }
-        }
-        Err(e) => {
-            eprintln!("[FromZero] Failed to run PowerShell start menu scan: {}", e);
-        }
+    let output = run_command_with_timeout(cmd, std::time::Duration::from_secs(10))
+        .map_err(|e| format!("Start Menu scan failed: {e}"))?;
+    if !output.status.success() {
+        return Err(format!("Start Menu scan exited with {}", output.status));
     }
-
-    if let Ok(out) = output {
-        let json_str = String::from_utf8_lossy(&out.stdout);
-        let trimmed = json_str.trim();
-
-        eprintln!(
-            "[FromZero] PowerShell output trimmed length: {}",
-            trimmed.len()
-        );
-        if trimmed.is_empty() || trimmed == "[]" {
-            eprintln!("[FromZero] PowerShell output is empty or '[]'");
-        }
-
-        if !trimmed.is_empty() && trimmed != "[]" {
-            // PowerShell might output a single object or an array. We handle both by attempting to parse as array first
-            let raw_items: Vec<RawAppItem> = if trimmed.starts_with('[') {
-                match serde_json::from_str(trimmed) {
-                    Ok(items) => items,
-                    Err(e) => {
-                        eprintln!("[FromZero] Failed to parse start menu JSON array: {}. Raw JSON length: {}", e, trimmed.len());
-                        Vec::new()
-                    }
-                }
-            } else {
-                match serde_json::from_str::<RawAppItem>(trimmed) {
-                    Ok(item) => vec![item],
-                    Err(e) => {
-                        eprintln!("[FromZero] Failed to parse start menu JSON object: {}. Raw JSON length: {}", e, trimmed.len());
-                        Vec::new()
-                    }
-                }
-            };
-
-            eprintln!(
-                "[FromZero] Parsed {} raw items from start menu JSON",
-                raw_items.len()
-            );
-
-            let cache_dir = match app_handle.path().app_cache_dir() {
-                Ok(dir) => dir,
-                Err(e) => {
-                    eprintln!("[FromZero] Error: Failed to resolve cache directory: {e}");
-                    return apps;
-                }
-            };
-            eprintln!("[FromZero] Cache directory: {}", cache_dir.display());
-            let _ = fs::create_dir_all(&cache_dir);
-
-            for item in raw_items {
-                let name_lower = item.name.to_lowercase();
-
-                // Skip uninstallers, help files, or empty entries
-                if name_lower.contains("uninstall")
-                    || name_lower.contains("卸载")
-                    || name_lower.contains("help")
-                    || name_lower.contains("帮助")
-                    || item.name.trim().is_empty()
-                {
-                    continue;
-                }
-
-                // Dedup by (target, arguments) so PWA shortcuts with different
-                // --app-id arguments are kept even when they share the same browser executable
-                let dedup_key = format!(
-                    "{}|{}",
-                    item.target.to_lowercase(),
-                    item.arguments.to_lowercase()
-                );
-                if seen_target_args.contains(&dedup_key) {
-                    continue;
-                }
-                seen_target_args.insert(dedup_key);
-
-                // Cached icon lives under <cache>/icons; ensure it exists once.
-                let icons_dir = cache_dir.join("icons");
-                let _ = fs::create_dir_all(&icons_dir);
-                apps.push(make_app_item(item.name, item.path, item.target, &icons_dir));
-            }
-        }
-    }
-
-    eprintln!("[FromZero] scan_start_menu returning {} apps", apps.len());
-    apps
+    let icons_dir = app_handle
+        .path()
+        .app_cache_dir()
+        .map_err(|e| e.to_string())?
+        .join("icons");
+    let _ = fs::create_dir_all(&icons_dir);
+    parse_shortcuts(&output.stdout, &icons_dir)
 }
 
 fn get_path_hash(input: &str) -> u64 {
@@ -272,10 +207,36 @@ fn make_app_item(name: String, path: String, target: String, icons_dir: &Path) -
 /// these letters — "Terror", "Dispatch", "SettingSun" — are never dropped.
 fn is_noise_exe(stem_lower: &str) -> bool {
     const EXACT: &[&str] = &[
-        "setup", "install", "installer", "uninstall", "uninstaller", "update", "updater",
-        "upgrade", "patch", "patcher", "repair", "cleanup", "config", "settings", "prefs",
-        "redist", "vcredist", "prereq", "prereqs", "helper", "activate", "register", "report",
-        "readme", "manual", "crashreporter", "crashhandler", "crashpad", "service", "daemon",
+        "setup",
+        "install",
+        "installer",
+        "uninstall",
+        "uninstaller",
+        "update",
+        "updater",
+        "upgrade",
+        "patch",
+        "patcher",
+        "repair",
+        "cleanup",
+        "config",
+        "settings",
+        "prefs",
+        "redist",
+        "vcredist",
+        "prereq",
+        "prereqs",
+        "helper",
+        "activate",
+        "register",
+        "report",
+        "readme",
+        "manual",
+        "crashreporter",
+        "crashhandler",
+        "crashpad",
+        "service",
+        "daemon",
     ];
     const PREFIX: &[&str] = &["unins", "vcredist", "vc_redist", "dxsetup", "dxwebsetup"];
     stem_lower.split(|c: char| !c.is_alphanumeric()).any(|seg| {
@@ -287,9 +248,22 @@ fn is_noise_exe(stem_lower: &str) -> bool {
 /// OS-level knowledge, not a third-party denylist — no product names here.
 fn is_system_dir(name_lower: &str) -> bool {
     const SYS: &[&str] = &[
-        "windows", "program files", "program files (x86)", "programdata", "$recycle.bin",
-        "system volume information", "recovery", "perflogs", "msocache", "appdata",
-        "$windows.~bt", "$windows.~ws", "node_modules", ".git", ".svn", "__pycache__",
+        "windows",
+        "program files",
+        "program files (x86)",
+        "programdata",
+        "$recycle.bin",
+        "system volume information",
+        "recovery",
+        "perflogs",
+        "msocache",
+        "appdata",
+        "$windows.~bt",
+        "$windows.~ws",
+        "node_modules",
+        ".git",
+        ".svn",
+        "__pycache__",
     ];
     SYS.contains(&name_lower)
 }
@@ -360,7 +334,16 @@ fn pick_main_exe(group: &[&ExeCandidate], app_name: &str) -> usize {
     // Cross-language launcher naming conventions (EN / zh / ja) — generic, not
     // tied to any specific program.
     const LAUNCH_HINTS: &[&str] = &[
-        "launch", "start", "play", "run", "game", "启动", "开始", "游戏", "起動", "ゲーム",
+        "launch",
+        "start",
+        "play",
+        "run",
+        "game",
+        "启动",
+        "开始",
+        "游戏",
+        "起動",
+        "ゲーム",
     ];
     let app_lower = app_name.to_lowercase();
     let mut best = 0usize;
@@ -386,11 +369,11 @@ fn pick_main_exe(group: &[&ExeCandidate], app_name: &str) -> usize {
     best
 }
 
-/// Enumerate fixed (non-removable, non-network) drive roots, excluding the
-/// system drive. Games / portable apps almost always live on secondary drives,
-/// and skipping C: avoids trawling Windows / Program Files / Users.
+/// Local secondary drives only. Explicit file search also visits removable
+/// storage and RAM disks, while automatic application discovery only visits
+/// fixed disks. Network and optical drives are never scanned.
 #[cfg(target_os = "windows")]
-fn auto_scan_roots() -> Vec<String> {
+pub fn secondary_drives(include_removable: bool) -> Vec<String> {
     let system_drive = std::env::var("SystemDrive")
         .unwrap_or_else(|_| "C:".to_string())
         .to_uppercase();
@@ -402,14 +385,14 @@ fn auto_scan_roots() -> Vec<String> {
         }
         let letter = (b'A' + i as u8) as char;
         let prefix = format!("{}:", letter);
-        if prefix.eq_ignore_ascii_case(&system_drive) {
+        if prefix.eq_ignore_ascii_case(&system_drive) || (include_removable && i < 2) {
             continue;
         }
         let root = format!("{}:\\", letter);
         if let Ok(c) = std::ffi::CString::new(root.clone()) {
-            // DRIVE_FIXED == 3
+            // DRIVE_REMOVABLE == 2, DRIVE_FIXED == 3, DRIVE_RAMDISK == 6
             let dtype = unsafe { winapi::um::fileapi::GetDriveTypeA(c.as_ptr()) };
-            if dtype == 3 {
+            if dtype == 3 || (include_removable && matches!(dtype, 2 | 6)) {
                 roots.push(root);
             }
         }
@@ -418,7 +401,7 @@ fn auto_scan_roots() -> Vec<String> {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn auto_scan_roots() -> Vec<String> {
+pub fn secondary_drives(_include_removable: bool) -> Vec<String> {
     Vec::new()
 }
 
@@ -450,9 +433,7 @@ impl<'a> ScanState<'a> {
     }
 
     fn out_of_budget(&self) -> bool {
-        self.apps.len() >= 2000
-            || self.budget == 0
-            || std::time::Instant::now() >= self.deadline
+        self.apps.len() >= 2000 || self.budget == 0 || std::time::Instant::now() >= self.deadline
     }
 
     /// Add one app entry, deduped by chosen exe path (case-insensitive).
@@ -461,8 +442,12 @@ impl<'a> ScanState<'a> {
         if !self.seen.insert(path_str.to_lowercase()) {
             return;
         }
-        self.apps
-            .push(make_app_item(name, path_str.clone(), path_str, self.icons_dir));
+        self.apps.push(make_app_item(
+            name,
+            path_str.clone(),
+            path_str,
+            self.icons_dir,
+        ));
     }
 
     /// Classify a directory: a folder that *directly* contains a launchable exe
@@ -482,30 +467,32 @@ impl<'a> ScanState<'a> {
         let mut subdirs: Vec<std::path::PathBuf> = Vec::new();
 
         for entry in entries.flatten() {
-            if self.budget == 0 {
+            if self.budget == 0 || (self.budget % 256 == 0 && self.out_of_budget()) {
                 return;
             }
             self.budget -= 1;
-            if entry_is_hidden(&entry) {
-                continue;
-            }
             let Ok(file_type) = entry.file_type() else {
                 continue;
             };
+            // Most entries are neither directories nor executables. Discard them
+            // before checking attributes or constructing the complete path.
+            let is_exe = file_type.is_file()
+                && Path::new(&entry.file_name())
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+            if !file_type.is_dir() && !is_exe {
+                continue;
+            }
+            if entry_is_hidden(&entry) {
+                continue;
+            }
             if file_type.is_dir() {
                 let dname = entry.file_name().to_string_lossy().to_lowercase();
                 if !is_system_dir(&dname) {
                     subdirs.push(entry.path());
                 }
-            } else if file_type.is_file() {
+            } else {
                 let path = entry.path();
-                if !path
-                    .extension()
-                    .map(|e| e.eq_ignore_ascii_case("exe"))
-                    .unwrap_or(false)
-                {
-                    continue;
-                }
                 let stem = path
                     .file_stem()
                     .map(|s| s.to_string_lossy().to_string())
@@ -528,6 +515,9 @@ impl<'a> ScanState<'a> {
 
         if depth < MAX_DEPTH {
             for sub in subdirs {
+                if self.out_of_budget() {
+                    break;
+                }
                 self.detect(&sub, depth + 1, root);
             }
         }
@@ -536,7 +526,7 @@ impl<'a> ScanState<'a> {
     /// Auto-discover apps on secondary drives: every non-system top-level folder
     /// on each fixed drive is walked as its own library root.
     fn auto_scan(&mut self) {
-        for root in auto_scan_roots() {
+        for root in secondary_drives(false) {
             if self.out_of_budget() {
                 break;
             }
@@ -544,6 +534,9 @@ impl<'a> ScanState<'a> {
                 continue;
             };
             for entry in entries.flatten() {
+                if self.out_of_budget() {
+                    break;
+                }
                 if entry_is_hidden(&entry) {
                     continue;
                 }
@@ -564,6 +557,9 @@ impl<'a> ScanState<'a> {
     /// (e.g. a folder on the system drive, or a non-standard location).
     fn scan_dirs(&mut self, dirs: &[String]) {
         for root in dirs {
+            if self.out_of_budget() {
+                break;
+            }
             let root = root.trim();
             if root.is_empty() {
                 continue;
@@ -578,12 +574,10 @@ impl<'a> ScanState<'a> {
     }
 }
 
-/// Full app index: Start Menu shortcuts + auto-discovered apps on secondary
-/// drives + user-configured supplemental directories. Deduped by exe path.
-pub fn scan_all(app_handle: &AppHandle) -> Vec<AppItem> {
-    let mut apps = scan_start_menu(app_handle);
+/// Append portable applications to an already resolved Start Menu.
+pub fn scan_libraries(app_handle: &AppHandle, apps: &mut Vec<AppItem>) {
     let Ok(cache_dir) = app_handle.path().app_cache_dir() else {
-        return apps;
+        return;
     };
     let icons_dir = cache_dir.join("icons");
     let _ = fs::create_dir_all(&icons_dir);
@@ -601,8 +595,6 @@ pub fn scan_all(app_handle: &AppHandle) -> Vec<AppItem> {
     }
 
     apps.extend(state.apps);
-    eprintln!("[FromZero] scan_all total {} apps", apps.len());
-    apps
 }
 
 #[derive(Serialize, Deserialize)]
@@ -612,10 +604,10 @@ struct IconExtractionItem {
     path: String,
 }
 
-pub fn trigger_icon_extraction(app_handle: AppHandle, apps: Vec<AppItem>) {
+pub fn trigger_icon_extraction(app_handle: AppHandle, apps: Arc<[AppItem]>, start: usize) {
     thread::spawn(move || {
         let mut items_to_extract = Vec::new();
-        for app in apps {
+        for app in apps.iter().skip(start) {
             let icon_path = Path::new(&app.icon_path);
             if icon_path.exists() {
                 continue; // Already cached
@@ -762,6 +754,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shortcut_parser_distinguishes_empty_and_invalid_output() {
+        let dir = Path::new("icons");
+        assert!(parse_shortcuts(b"[]", dir).unwrap().is_empty());
+        for output in ["", "unexpected warning", "[{"] {
+            assert!(parse_shortcuts(output.as_bytes(), dir).is_err());
+        }
+        let one = "\u{feff} {\"name\":\"微信\",\"path\":\"wx.lnk\",\"target\":\"wx.exe\"}";
+        let apps = parse_shortcuts(one.as_bytes(), dir).unwrap();
+        assert_eq!(apps[0].pinyin_initials, "wx");
+    }
+
+    #[test]
+    fn shortcut_parser_keeps_distinct_arguments_and_filters_noise() {
+        let json = br#"[
+            {"name":"App1","path":"a","target":"browser","arguments":"--app=1"},
+            {"name":"Duplicate","path":"b","target":"BROWSER","arguments":"--app=1"},
+            {"name":"App2","path":"c","target":"browser","arguments":"--app=2"},
+            {"name":"Uninstall","path":"d","target":"remove"},
+            {"name":" ","path":"e","target":"blank"}
+        ]"#;
+        let apps = parse_shortcuts(json, Path::new("icons")).unwrap();
+        assert_eq!(
+            apps.iter().map(|a| a.path.as_str()).collect::<Vec<_>>(),
+            ["a", "c"]
+        );
+    }
+
+    #[test]
     fn test_get_pinyin_chinese() {
         let (initials, full) = get_pinyin("微信");
         assert_eq!(initials, "wx");
@@ -875,17 +895,20 @@ mod tests {
             path: std::path::PathBuf::from(format!(r"E:\lib\g\{}.exe", stem)),
         };
         // Launcher-style name wins even against a larger engine binary.
-        let a = vec![mk("nine_kokoiro", 50 * 1024 * 1024), mk("启动游戏", 1024)];
+        let a = [mk("nine_kokoiro", 50 * 1024 * 1024), mk("启动游戏", 1024)];
         let ar: Vec<&ExeCandidate> = a.iter().collect();
         assert_eq!(pick_main_exe(&ar, "9-nine"), 1);
 
         // No hint and no name match -> largest binary wins.
-        let b = vec![mk("tool", 1024), mk("bigapp", 90 * 1024 * 1024)];
+        let b = [mk("tool", 1024), mk("bigapp", 90 * 1024 * 1024)];
         let br: Vec<&ExeCandidate> = b.iter().collect();
         assert_eq!(pick_main_exe(&br, "SomeApp"), 1);
 
         // Name matching the app folder wins over a bigger unrelated binary.
-        let c = vec![mk("helper2", 80 * 1024 * 1024), mk("PhotoShop", 5 * 1024 * 1024)];
+        let c = [
+            mk("helper2", 80 * 1024 * 1024),
+            mk("PhotoShop", 5 * 1024 * 1024),
+        ];
         let cr: Vec<&ExeCandidate> = c.iter().collect();
         assert_eq!(pick_main_exe(&cr, "PhotoShop"), 1);
     }

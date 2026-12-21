@@ -7,13 +7,10 @@ export const APP_VERSION = "v0.3.1";
 
 export const state = {
   appItems: [],
+  appsByPath: new Map(),
   filteredItems: [],
   selectedIndex: 0,
   settings: {},
-
-  // Search debounce and query race condition tracking
-  lastSearchId: 0,
-  searchDebounceTimeout: null,
 
   // IME Composition state tracking
   isComposing: false,

@@ -146,7 +146,9 @@ pub fn run() {
             });
         })
         .manage(AppState {
-            apps: Mutex::new(Vec::new()),
+            apps: Mutex::default(),
+            refresh_lock: Mutex::new(()),
+            search_epoch: Default::default(),
             settings_lock: Mutex::new(()),
             tray: Mutex::new(None),
         })
@@ -163,6 +165,7 @@ pub fn run() {
             commands::debug_log,
             commands::list_directory,
             commands::search_files,
+            commands::cancel_file_search,
             commands::get_file_preview,
             commands::read_preview_bytes,
             commands::open_file,

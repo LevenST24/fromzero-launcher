@@ -18,6 +18,11 @@ import {
 } from "./js/glass.js";
 import {
   handleSearch,
+  cancelSearch,
+  prepareSelection,
+  refreshAppSearch,
+  resumeSearch,
+  suspendSearch,
   renderRecentApps,
   createIconElement,
   updateSelectionVisual,
@@ -44,16 +49,10 @@ window.addEventListener("unhandledrejection", function (event) {
   invoke("debug_log", { msg: msg }).catch(() => {});
 });
 
-function scheduleSearch() {
-  clearTimeout(state.searchDebounceTimeout);
-  state.searchDebounceTimeout = setTimeout(() => {
-    state.searchDebounceTimeout = null;
-    void handleSearch();
-  }, 180);
-}
-
 function resultIndexFromEvent(event) {
-  if (!(event.target instanceof Element) || !resultsList) return null;
+  if (state.isComposing || !(event.target instanceof Element) || !resultsList) {
+    return null;
+  }
   const result = event.target.closest(".result-item");
   if (!result || !resultsList.contains(result)) return null;
 
@@ -67,17 +66,24 @@ function bindCoreUiEvents() {
   if (searchInput) {
     searchInput.addEventListener("compositionstart", () => {
       state.isComposing = true;
+      cancelSearch();
     });
     searchInput.addEventListener("compositionend", () => {
       state.isComposing = false;
-      scheduleSearch();
+      void handleSearch({ deferFiles: true });
     });
     searchInput.addEventListener("input", () => {
-      if (!state.isComposing) scheduleSearch();
+      if (!state.isComposing) void handleSearch({ deferFiles: true });
     });
   }
 
   window.addEventListener("keydown", handleGlobalKeys);
+  window.addEventListener("blur", () => {
+    // Focusing the embedded PDF can blur the top-level window too.
+    if (!document.hasFocus()) suspendSearch();
+  });
+  window.addEventListener("pagehide", cancelSearch);
+  window.addEventListener("focus", resumeSearch);
 
   if (!resultsList) return;
   resultsList.addEventListener("click", (event) => {
@@ -93,14 +99,22 @@ function bindCoreUiEvents() {
     updateSelectionVisual();
     void executeItemAction(state.filteredItems[index]);
   });
-  // `pointerover` bubbles, so a single listener covers every dynamically
-  // rendered result without the surprising capture behavior of mouseenter.
-  resultsList.addEventListener("pointerover", (event) => {
+  // Scrolling or appending results beneath a stationary cursor can fire
+  // pointerover. Only physical movement should change the keyboard selection.
+  resultsList.addEventListener("pointermove", (event) => {
+    if (!event.movementX && !event.movementY) return;
     const index = resultIndexFromEvent(event);
     if (index === null || index === state.selectedIndex) return;
     state.selectedIndex = index;
     updateSelectionVisual();
   });
+}
+
+function setApps(apps) {
+  state.appItems = apps;
+  state.appsByPath = new Map(apps.map((app) => [app.path, app]));
+  renderRecentApps();
+  refreshAppSearch();
 }
 
 async function registerTauriListeners() {
@@ -112,15 +126,13 @@ async function registerTauriListeners() {
       console.log(
         `[FromZero] Received background apps update: ${newApps.length} apps`,
       );
-      state.appItems = newApps;
+      setApps(newApps);
       if (footerStatus)
         footerStatus.textContent = `${APP_VERSION} · 已更新 ${state.appItems.length} 个应用`;
-      renderRecentApps();
-      void handleSearch();
     }),
     listen("icon-ready", (event) => {
       const appPath = event.payload;
-      const app = state.appItems.find((candidate) => candidate.path === appPath);
+      const app = state.appsByPath.get(appPath);
       if (!app) return;
 
       const recentCard = Array.from(
@@ -157,7 +169,11 @@ async function loadApps() {
   if (footerStatus)
     footerStatus.textContent = `${APP_VERSION} · 正在扫描开始菜单...`;
   try {
-    state.appItems = await invoke("scan_apps");
+    const previous = state.appItems;
+    const apps = await invoke("scan_apps");
+    // A newer apps-updated event can beat the cached scan response.
+    if (state.appItems !== previous) return;
+    setApps(apps);
     if (footerStatus)
       footerStatus.textContent = `${APP_VERSION} · 已成功加载 ${state.appItems.length} 个应用`;
     console.log(`[FromZero] Loaded ${state.appItems.length} apps`);
@@ -165,9 +181,6 @@ async function loadApps() {
     console.error("[FromZero] Scan error:", error);
     if (footerStatus)
       footerStatus.textContent = `${APP_VERSION} · 应用扫描失败，请检查日志`;
-  } finally {
-    renderRecentApps();
-    if (searchInput?.value.trim()) void handleSearch();
   }
 }
 
@@ -180,37 +193,27 @@ async function handleGlobalKeys(e) {
     if (e.key === "Escape") closeSettings();
     return;
   }
-  if (e.key === "ArrowDown") {
+  if (["ArrowDown", "ArrowUp", "Enter"].includes(e.key)) {
     e.preventDefault();
-    if (state.searchDebounceTimeout) {
-      clearTimeout(state.searchDebounceTimeout);
-      state.searchDebounceTimeout = null;
-      await handleSearch();
-    }
-    if (state.filteredItems.length > 0) {
-      if (state.selectedIndex < state.filteredItems.length - 1) {
-        state.selectedIndex++;
-        updateSelectionVisual();
-      }
-    }
-  } else if (e.key === "ArrowUp") {
-    e.preventDefault();
-    if (state.searchDebounceTimeout) {
-      clearTimeout(state.searchDebounceTimeout);
-      state.searchDebounceTimeout = null;
-      await handleSearch();
-    }
-    if (state.filteredItems.length > 0) {
-      if (state.selectedIndex > 0) {
-        state.selectedIndex--;
-        updateSelectionVisual();
-      }
+    if (e.key === "Enter" && e.repeat) return;
+    if (
+      !(await prepareSelection(e.key)) ||
+      settingsOverlay?.classList.contains("active")
+    ) return;
+  }
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    const next = state.selectedIndex + (e.key === "ArrowDown" ? 1 : -1);
+    if (next >= 0 && next < state.filteredItems.length) {
+      state.selectedIndex = next;
+      updateSelectionVisual();
     }
   } else if (
     e.key === "Backspace" &&
     state.currentDirPath &&
     searchInput &&
-    searchInput.value === state.currentDirPath
+    searchInput.value === state.currentDirPath &&
+    searchInput.selectionStart === searchInput.value.length &&
+    searchInput.selectionEnd === searchInput.value.length
   ) {
     // Go up one directory level — but only intercept the keystroke when there
     // actually IS a parent to go to. At a drive root (e.g. "E:\") the regex
@@ -223,12 +226,6 @@ async function handleGlobalKeys(e) {
       handleSearch();
     }
   } else if (e.key === "Enter") {
-    e.preventDefault();
-    if (state.searchDebounceTimeout) {
-      clearTimeout(state.searchDebounceTimeout);
-      state.searchDebounceTimeout = null;
-      await handleSearch();
-    }
     const selected = state.filteredItems[state.selectedIndex];
     if (
       e.shiftKey &&
@@ -237,7 +234,7 @@ async function handleGlobalKeys(e) {
     ) {
       // Open parent directory in Explorer
       const filePath = selected.data.path;
-      const parentDir = filePath.substring(0, filePath.lastIndexOf("\\"));
+      const parentDir = filePath.slice(0, filePath.lastIndexOf("\\") + 1);
       if (parentDir) {
         try {
           await invoke("open_folder", { path: parentDir });
@@ -252,6 +249,7 @@ async function handleGlobalKeys(e) {
     }
   } else if (e.key === "Escape") {
     e.preventDefault();
+    suspendSearch();
     try {
       await appWindow.hide();
     } catch (e) {

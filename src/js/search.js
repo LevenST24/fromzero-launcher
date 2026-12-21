@@ -65,7 +65,7 @@ export function renderRecentApps() {
   }
 
   const recentApps = (state.settings.recent_apps || [])
-    .map((path) => state.appItems.find((app) => app.path === path))
+    .map((path) => state.appsByPath.get(path))
     .filter(Boolean)
     .slice(0, maxApps);
   const displayApps =
@@ -143,26 +143,195 @@ export function createIconElement(iconPath, cssClass) {
   return img;
 }
 
-export async function handleSearch() {
+const APP_LIMIT = 7;
+const FILE_DELAY_MS = 180;
+let activeSearch = null;
+let pendingCancellation = null;
+
+// Invalidate immediately on input, including the debounce window. The object
+// identity guards pending keyboard actions as well as late IPC responses.
+export function cancelSearch() {
+  const previous = activeSearch;
+  activeSearch = null;
+  if (!previous) return;
+  clearTimeout(previous.timer);
+  state.filteredItems = [];
+  state.currentDirPath = null;
+  searchInput?.removeAttribute("aria-activedescendant");
+  if (previous.scanning) {
+    pendingCancellation = invoke("cancel_file_search")
+      .catch((err) => console.warn("[FromZero] Could not stop file search:", err))
+      .finally(() => { pendingCancellation = null; });
+  }
+  resultsList?.removeAttribute("aria-busy");
+  hidePreview();
+}
+
+// Hiding keeps a finished list exactly as it is, so summoning the launcher
+// again repaints nothing and asks the backend for nothing. Unfinished work
+// stops (no disk scan while hidden) and focus reruns it. System commands are
+// never marked done: a half-confirmed shutdown must not survive hiding.
+export function suspendSearch() {
+  if (!activeSearch?.done) cancelSearch();
+}
+
+export function resumeSearch() {
+  if (!activeSearch && !state.isComposing && searchInput?.value.trim()) {
+    handleSearch();
+  }
+}
+
+export function refreshAppSearch() {
+  if (!activeSearch?.includeApps || activeSearch.userSelected || state.isComposing) {
+    return;
+  }
+  // While hidden, drop the outdated list instead; focus reruns the query.
+  if (document.hasFocus()) handleSearch();
+  else cancelSearch();
+}
+
+function fileResult(file) {
+  const parent = file.name === "..";
+  return {
+    type: file.is_dir ? "dir" : "file",
+    title: parent ? ".. (返回上级目录)" : file.name,
+    subtitle: file.path,
+    icon: getFileIcon(file),
+    badge: file.is_dir
+      ? parent ? "返回" : "文件夹"
+      : file.extension?.toUpperCase() || "文件",
+    data: file,
+  };
+}
+
+function appendFallback(query) {
+  if (state.filteredItems.length >= APP_LIMIT) return;
+  const url = "https://baidu.com/s?wd=" + encodeURIComponent(query);
+  state.filteredItems.push({
+    type: "web",
+    title: `在 百度 搜索: "${query}"`,
+    subtitle: url,
+    icon: "🌐",
+    badge: "搜索",
+    data: url,
+  });
+}
+
+async function loadFiles(search) {
+  const { command, args, includeApps, query } = search;
+  // A late cancellation must not invalidate the next scan on the Rust side.
+  if (pendingCancellation) await pendingCancellation;
+  if (activeSearch !== search) return;
+  search.scanning = true;
+  let files = [];
+  try {
+    files = await invoke(command, args);
+    if (activeSearch !== search) return;
+    if (command === "list_directory") state.currentDirPath = args.path;
+  } catch (error) {
+    if (activeSearch !== search) return;
+    console.warn("[FromZero] File search failed:", error);
+    if (command === "list_directory") {
+      state.filteredItems = [{
+        type: "folder",
+        title: `打开文件夹: "${query}"`,
+        subtitle: String(error),
+        icon: "📂",
+        badge: "错误",
+        data: query,
+      }];
+      search.done = true;
+      renderResults({ reveal: true });
+      return;
+    }
+  } finally {
+    search.scanning = false;
+    if (activeSearch === search) resultsList?.removeAttribute("aria-busy");
+  }
+
+  // The app rows (and the user's selection) stay as they are; only the file
+  // rows are new. Without app rows this is the query's first render.
+  const appCount = state.filteredItems.length;
+  const limit = includeApps ? 15 : command === "search_files" ? 20 : 50;
+  state.filteredItems.push(...files.slice(0, limit).map(fileResult));
+  if (includeApps) appendFallback(query);
+  search.done = true;
+  renderResults({ reveal: !appCount });
+  if (!appCount && files.length) triggerPreview(state.filteredItems[0]);
+}
+
+function scheduleFiles(search, command, args, defer) {
+  search.command = command;
+  search.args = args;
+  search.runFiles = () => {
+    if (activeSearch !== search) return;
+    clearTimeout(search.timer);
+    return (search.files ??= loadFiles(search));
+  };
+  resultsList?.setAttribute("aria-busy", "true");
+  // Rows on screen stay until the results replace them (inert meanwhile), so
+  // refining a query does not blank the list. An explicit `f` search can take
+  // seconds, so it says so instead of showing another query's files.
+  const slowScan = command === "search_files" && !args.isInline;
+  if (!state.filteredItems.length && (slowScan || !hasRows())) {
+    renderResults({ empty: "正在搜索…" });
+  }
+  if (defer) {
+    search.timer = setTimeout(search.runFiles, FILE_DELAY_MS);
+  } else {
+    void search.runFiles();
+  }
+}
+
+// Enter on an app never waits for disk. With no visible target, flush the
+// debounce or join the existing request. Never act on a replacement query.
+export async function prepareSelection(key) {
+  const search = activeSearch;
+  if (!search) return false;
+  await search.ready;
+  if (search !== activeSearch) return false;
+  const beyondApps = key === "ArrowDown" &&
+    state.selectedIndex === state.filteredItems.length - 1;
+  if (search.runFiles && (!state.filteredItems.length || beyondApps)) {
+    // A following Enter must respect the preceding arrow key, even if the
+    // destination row is still loading.
+    search.navigation = search.runFiles();
+  }
+  if (search.navigation) await search.navigation;
+  return search === activeSearch && search.query === searchInput.value;
+}
+
+export function handleSearch({ deferFiles = false } = {}) {
   if (!searchInput) return;
   const query = searchInput.value;
+  // Some IMEs emit both compositionend and a final input for the same text.
+  if (deferFiles && activeSearch?.query === query) return activeSearch.ready;
+  cancelSearch();
   state.selectedIndex = 0;
   state.filteredItems = [];
   state.currentDirPath = null;
-  hidePreview();
-  const currentSearchId = ++state.lastSearchId;
-  if (query.trim() === "") {
-    if (welcomeScreen) welcomeScreen.style.display = "block";
-    if (resultsList) resultsList.style.display = "none";
-    state.filteredItems = [];
-    if (searchIndicator) searchIndicator.textContent = "🔍";
-    searchInput.setAttribute("aria-expanded", "false");
-    searchInput.removeAttribute("aria-activedescendant");
+  searchInput.removeAttribute("aria-activedescendant");
+  const empty = !query.trim();
+  if (welcomeScreen) welcomeScreen.style.display = empty ? "block" : "none";
+  if (resultsList) resultsList.style.display = empty ? "none" : "flex";
+  searchInput.setAttribute("aria-expanded", String(!empty));
+  if (searchIndicator) searchIndicator.textContent = "🔍";
+  if (empty) {
+    if (resultsList) clearChildren(resultsList);
+    lastRenderedSelectedIndex = -1;
     return;
   }
-  searchInput.setAttribute("aria-expanded", "true");
-  if (welcomeScreen) welcomeScreen.style.display = "none";
-  if (resultsList) resultsList.style.display = "flex";
+  // The old rows stay until the new results patch them in place, so typing
+  // neither blanks the list nor replays its entrance animation. They are
+  // inert meanwhile: filteredItems is empty.
+  const search = { query };
+  activeSearch = search;
+  search.ready = startSearch(search, deferFiles);
+  return search.ready;
+}
+
+async function startSearch(search, deferFiles) {
+  const { query } = search;
   if (query.startsWith(">")) {
     if (searchIndicator) searchIndicator.textContent = "⚡";
     const subQuery = query.slice(1).trim().toLowerCase();
@@ -177,289 +346,211 @@ export async function handleSearch() {
       badge: cmd.badge,
       data: cmd.key,
     }));
-    renderResults();
-    // File search mode: "f keyword" or "find keyword"
-  } else if (/^(?:f|find)\s+/i.test(query)) {
-    const fileSearchMatch = query.match(/^(?:f|find)\s+(.+)$/i);
-    if (fileSearchMatch) {
-      const fileQuery = fileSearchMatch[1].trim();
-      if (searchIndicator) searchIndicator.textContent = "🔍";
-      try {
-        const files = await invoke("search_files", {
-          query: fileQuery,
-          isInline: false,
-        });
-        if (currentSearchId !== state.lastSearchId) return;
-        state.filteredItems = files.slice(0, 20).map((f) => ({
-          type: f.is_dir ? "dir" : "file",
-          title: f.name,
-          subtitle: f.path,
-          icon: getFileIcon(f),
-          badge: f.is_dir ? "文件夹" : f.extension.toUpperCase() || "文件",
-          data: f,
-        }));
-      } catch (e) {
-        console.error("[FromZero] File search error:", e);
-        if (currentSearchId !== state.lastSearchId) return;
-        state.filteredItems = [];
-      }
-      renderResults();
-      if (state.filteredItems.length > 0) triggerPreview(state.filteredItems[0]);
-      else hidePreview();
-      return;
-    } else {
-      // Prefix present but no keyword yet (e.g. "f "): clear stale results
-      // instead of leaving the previous query's list on screen.
-      if (searchIndicator) searchIndicator.textContent = "🔍";
-      state.filteredItems = [];
-      renderResults();
-      hidePreview();
-      return;
-    }
-  } else if (
-    query.startsWith("\\\\") ||
-    query.startsWith("//") ||
-    /^[a-zA-Z]:[\\\/]/.test(query) ||
-    /^[a-zA-Z]:$/.test(query)
-  ) {
-    if (searchIndicator) searchIndicator.textContent = "📂";
-    // Directory navigation mode
-    let dirPath = query.replace(/\//g, "\\");
-    // Add trailing backslash if just a drive letter like C:
-    if (/^[a-zA-Z]:$/.test(dirPath)) dirPath += "\\";
-    let parentDir = dirPath;
-    let searchInDir = "";
-    // If the path doesn't end with \ and last segment doesn't exist as a directory,
-    // treat the last segment as a search filter within the parent directory
-    if (!dirPath.endsWith("\\")) {
-      const lastSep = dirPath.lastIndexOf("\\");
-      if (lastSep > 0) {
-        const possibleParent = dirPath.substring(0, lastSep + 1);
-        const possibleFilter = dirPath.substring(lastSep + 1);
-        parentDir = possibleParent;
-        searchInDir = possibleFilter;
-      }
-    }
-    try {
-      const files = await invoke("list_directory", {
-        path: parentDir,
-        searchTerm: searchInDir,
-      });
-      if (currentSearchId !== state.lastSearchId) return;
-      state.currentDirPath = parentDir;
-      state.filteredItems = files.map((f) => ({
-        type: f.is_dir ? "dir" : "file",
-        title: f.name === ".." ? ".. (返回上级目录)" : f.name,
-        subtitle: f.path,
-        icon: getFileIcon(f),
-        badge: f.is_dir
-          ? f.name === ".."
-            ? "返回"
-            : "文件夹"
-          : f.extension
-            ? f.extension.toUpperCase()
-            : "文件",
-        data: f,
-      }));
-    } catch (e) {
-      console.error("[FromZero] Directory listing error:", e);
-      if (currentSearchId !== state.lastSearchId) return;
-      state.filteredItems = [
-        {
-          type: "folder",
-          title: `打开文件夹: "${dirPath}"`,
-          subtitle: e.toString(),
-          icon: "📂",
-          badge: "错误",
-          data: dirPath,
-        },
-      ];
-    }
-    renderResults();
-    if (
-      state.filteredItems.length > 0 &&
-      (state.filteredItems[0].type === "file" ||
-        state.filteredItems[0].type === "dir")
-    ) {
-      triggerPreview(state.filteredItems[0]);
-    } else {
-      hidePreview();
-    }
-    return;
-  } else {
-    const match = query.match(/^([a-zA-Z]+)\s+(.+)$/);
-    if (match && state.settings.web_engines[match[1].toLowerCase()]) {
-      const prefix = match[1].toLowerCase();
-      const searchWord = match[2];
-      const engineUrl = state.settings.web_engines[prefix];
-      const targetUrl = engineUrl.replace("{}", encodeURIComponent(searchWord));
-      const engineName = getEngineName(prefix);
-      if (searchIndicator) searchIndicator.textContent = "🌐";
-      state.filteredItems = [
-        {
-          type: "web",
-          title: `在 ${engineName} 搜索: "${searchWord}"`,
-          subtitle: targetUrl,
-          icon: "🌐",
-          badge: "网页",
-          data: targetUrl,
-        },
-      ];
-      renderResults();
-    } else {
-      if (searchIndicator) searchIndicator.textContent = "🔍";
-      try {
-        // A one-character file crawl is both noisy and disproportionately
-        // expensive. Explicit `f ...` search still supports any query length.
-        const inlineFileSearch =
-          Array.from(query.trim()).length >= 2
-            ? invoke("search_files", { query, isInline: true }).catch((err) => {
-                console.warn("[FromZero] Inline file search error:", err);
-                return [];
-              })
-            : Promise.resolve([]);
-        const [appResults, fileResults] = await Promise.all([
-          invoke("search_apps", { query }),
-          inlineFileSearch,
-        ]);
-        if (currentSearchId !== state.lastSearchId) return;
-
-        // Map apps
-        const appItemsList = appResults.slice(0, 7).map((app) => ({
-          type: "app",
-          title: app.name,
-          subtitle: app.target,
-          icon: app.icon_path,
-          badge: "应用",
-          data: app,
-        }));
-
-        // Map files
-        const fileItemsList = fileResults.slice(0, 15).map((f) => ({
-          type: f.is_dir ? "dir" : "file",
-          title: f.name,
-          subtitle: f.path,
-          icon: getFileIcon(f),
-          badge: f.is_dir
-            ? f.name === ".."
-              ? "返回"
-              : "文件夹"
-            : f.extension
-              ? f.extension.toUpperCase()
-              : "文件",
-          data: f,
-        }));
-
-        state.filteredItems = [...appItemsList, ...fileItemsList];
-
-        if (state.filteredItems.length < 7) {
-          const defaultBaidu = `https://baidu.com/s?wd=${encodeURIComponent(query)}`;
-          state.filteredItems.push({
-            type: "web",
-            title: `在 百度 搜索: "${query}"`,
-            subtitle: defaultBaidu,
-            icon: "🌐",
-            badge: "搜索",
-            data: defaultBaidu,
-          });
-        }
-      } catch (e) {
-        console.error("[FromZero] Search error:", e);
-        if (currentSearchId !== state.lastSearchId) return;
-        state.filteredItems = [];
-      }
-      renderResults();
-
-      if (
-        state.filteredItems.length > 0 &&
-        (state.filteredItems[0].type === "file" ||
-          state.filteredItems[0].type === "dir")
-      ) {
-        triggerPreview(state.filteredItems[0]);
-      } else {
-        hidePreview();
-      }
-    }
+    renderResults({ reveal: true });
+    return; // never done: see suspendSearch
   }
+
+  const fileMatch = query.match(/^(?:f|find)\s+(.*)$/i);
+  if (fileMatch) {
+    const term = fileMatch[1].trim();
+    if (!term) {
+      search.done = true;
+      renderResults({ empty: "请输入文件名" });
+      return;
+    }
+    scheduleFiles(search, "search_files", { query: term, isInline: false }, deferFiles);
+    return;
+  }
+
+  if (/^(?:[\\/]{2}|[a-z]:([\\/]|$))/i.test(query)) {
+    if (searchIndicator) searchIndicator.textContent = "📂";
+    let path = query.replace(/\//g, "\\");
+    if (/^[a-z]:$/i.test(path)) path += "\\";
+    const split = path.lastIndexOf("\\") + 1;
+    scheduleFiles(search, "list_directory", {
+      path: path.slice(0, split),
+      searchTerm: path.slice(split),
+    }, deferFiles);
+    return;
+  }
+
+  const match = query.match(/^([a-zA-Z]+)\s+(.+)$/);
+  const prefix = match?.[1].toLowerCase();
+  const engine = prefix && state.settings.web_engines?.[prefix];
+  if (typeof engine === "string" && engine) {
+    if (searchIndicator) searchIndicator.textContent = "🌐";
+    const url = engine.replace("{}", encodeURIComponent(match[2]));
+    state.filteredItems = [{
+      type: "web",
+      title: `在 ${getEngineName(prefix)} 搜索: "${match[2]}"`,
+      subtitle: url,
+      icon: "🌐",
+      badge: "网页",
+      data: url,
+    }];
+    search.done = true;
+    renderResults({ reveal: true });
+    return;
+  }
+
+  search.includeApps = true;
+  try {
+    const apps = await invoke("search_apps", { query, limit: APP_LIMIT });
+    if (activeSearch !== search) return;
+    state.filteredItems = apps.map((app) => ({
+      type: "app",
+      title: app.name,
+      subtitle: app.target,
+      icon: app.icon_path,
+      badge: "应用",
+      data: app,
+    }));
+  } catch (error) {
+    if (activeSearch !== search) return;
+    console.error("[FromZero] App search failed:", error);
+  }
+  if (Array.from(query.trim()).length < 2) {
+    appendFallback(query);
+    search.done = true;
+    renderResults({ reveal: true });
+    return;
+  }
+  if (state.filteredItems.length) renderResults({ reveal: true });
+  // The web fallback comes last. Never briefly select it while a matching
+  // file could still arrive and become the first result.
+  scheduleFiles(search, "search_files", { query, isInline: true }, true);
 }
 
 /** Tracks last selected DOM index to avoid O(n) classList thrash on hover */
 let lastRenderedSelectedIndex = -1;
 
-function renderResults() {
+const PLAIN_EMOJI_ICONS = new Set(["⚡", "📂", "🌐"]);
+
+function hasRows() {
+  return !!resultsList?.firstElementChild?.classList.contains("result-item");
+}
+
+// An app icon also carries the app path that the icon-ready listener matches.
+function iconKey(item) {
+  return item.type === "app" && item.data
+    ? `${item.data.path}|${item.icon ?? ""}`
+    : String(item.icon ?? "");
+}
+
+function createRowIcon(item) {
+  if (PLAIN_EMOJI_ICONS.has(item.icon)) {
+    const span = document.createElement("span");
+    span.className = "result-icon emoji";
+    span.textContent = item.icon;
+    return span;
+  }
+  const icon = createIconElement(item.icon, "result-icon");
+  if (item.type === "app" && item.data) {
+    icon.setAttribute("data-app-path", item.data.path);
+    icon.setAttribute("data-icon-path", item.data.icon_path);
+  }
+  return icon;
+}
+
+// Only a list that appears from nothing slides in. Rows added to a list that
+// is already on screen appear at once, so a late file result or a longer
+// match list costs one paint instead of an animation.
+function createRow(index, slideIn) {
+  const row = document.createElement("div");
+  row.className = "result-item";
+  row.id = `result-option-${index}`;
+  row.setAttribute("role", "option");
+  row.setAttribute("data-index", index);
+  if (slideIn) row.style.animationDelay = `${Math.min(index * 15, 150)}ms`;
+  else row.style.animation = "none";
+  const iconWrapper = document.createElement("div");
+  iconWrapper.className = "result-icon-wrapper";
+  const info = document.createElement("div");
+  info.className = "result-info";
+  const title = document.createElement("div");
+  title.className = "result-title";
+  const subtitle = document.createElement("div");
+  subtitle.className = "result-subtitle";
+  info.append(title, subtitle);
+  const badge = document.createElement("span");
+  badge.className = "result-badge";
+  const action = document.createElement("span");
+  action.className = "result-action";
+  action.textContent = "↵ 打开";
+  row.append(iconWrapper, info, badge, action);
+  return row;
+}
+
+function setText(element, text) {
+  const value = String(text ?? "");
+  if (element.textContent !== value) element.textContent = value;
+}
+
+function fillRow(row, item, index) {
+  const selected = index === state.selectedIndex;
+  row.classList.toggle("selected", selected);
+  if (row.getAttribute("aria-selected") !== String(selected)) {
+    row.setAttribute("aria-selected", String(selected));
+  }
+  const [iconWrapper, info, badge] = row.children;
+  const key = iconKey(item);
+  if (iconWrapper.dataset.icon !== key) {
+    iconWrapper.dataset.icon = key;
+    iconWrapper.replaceChildren(createRowIcon(item));
+  }
+  setText(info.children[0], item.title);
+  setText(info.children[1], item.subtitle);
+  setText(badge, item.badge);
+}
+
+// Rows are reused by position. A kept row only has its changed text or icon
+// patched, so it neither replays the entrance animation nor reloads its
+// icon; only rows past the old end are created. `reveal` scrolls the
+// selection into view for the first render of a query.
+function renderResults({ reveal = false, empty = "无搜索匹配项" } = {}) {
   if (!resultsList) return;
-  clearChildren(resultsList);
-  lastRenderedSelectedIndex = -1;
-  if (state.filteredItems.length === 0) {
-    const emptyDiv = document.createElement("div");
-    emptyDiv.className = "results-empty";
-    emptyDiv.textContent = "无搜索匹配项";
-    resultsList.appendChild(emptyDiv);
-    if (searchInput) searchInput.removeAttribute("aria-activedescendant");
+  const items = state.filteredItems;
+  const first = resultsList.firstElementChild;
+  if (!items.length) {
+    lastRenderedSelectedIndex = -1;
+    searchInput?.removeAttribute("aria-activedescendant");
+    if (first?.classList.contains("results-empty") && !first.nextElementSibling) {
+      setText(first, empty);
+      return;
+    }
+    clearChildren(resultsList);
+    const placeholder = document.createElement("div");
+    placeholder.className = "results-empty";
+    placeholder.textContent = empty;
+    resultsList.appendChild(placeholder);
     return;
   }
+  const hadRows = hasRows();
+  if (first && !hadRows) clearChildren(resultsList);
+  const rows = resultsList.children;
+  while (rows.length > items.length) resultsList.lastElementChild.remove();
+  const kept = rows.length;
   // Batch DOM inserts to avoid repeated reflows while building the list
   const fragment = document.createDocumentFragment();
-  state.filteredItems.forEach((item, index) => {
-    const el = document.createElement("div");
-    el.className = `result-item ${index === state.selectedIndex ? "selected" : ""}`;
-    el.id = `result-option-${index}`;
-    el.setAttribute("role", "option");
-    el.setAttribute(
-      "aria-selected",
-      index === state.selectedIndex ? "true" : "false",
-    );
-    el.style.animationDelay = `${Math.min(index * 15, 150)}ms`;
-    const iconWrapper = document.createElement("div");
-    iconWrapper.className = "result-icon-wrapper";
-    if (item.icon === "⚡" || item.icon === "📂" || item.icon === "🌐") {
-      const emojiSpan = document.createElement("span");
-      emojiSpan.className = "result-icon emoji";
-      emojiSpan.textContent = item.icon;
-      iconWrapper.appendChild(emojiSpan);
-    } else {
-      const iconEl = createIconElement(item.icon, "result-icon");
-      if (item.type === "app" && item.data) {
-        iconEl.setAttribute("data-app-path", item.data.path);
-        iconEl.setAttribute("data-icon-path", item.data.icon_path);
-      }
-      iconWrapper.appendChild(iconEl);
+  items.forEach((item, index) => {
+    let row = rows[index];
+    if (index >= kept) {
+      row = createRow(index, !hadRows);
+      fragment.appendChild(row);
     }
-    const info = document.createElement("div");
-    info.className = "result-info";
-    const title = document.createElement("div");
-    title.className = "result-title";
-    title.textContent = item.title;
-    const subtitle = document.createElement("div");
-    subtitle.className = "result-subtitle";
-    subtitle.textContent = item.subtitle;
-    info.appendChild(title);
-    info.appendChild(subtitle);
-    const badge = document.createElement("span");
-    badge.className = "result-badge";
-    badge.textContent = item.badge;
-    const action = document.createElement("span");
-    action.className = "result-action";
-    action.textContent = "↵ 打开";
-    el.appendChild(iconWrapper);
-    el.appendChild(info);
-    el.appendChild(badge);
-    el.appendChild(action);
-    el.setAttribute("data-index", index);
-    fragment.appendChild(el);
+    fillRow(row, item, index);
   });
   resultsList.appendChild(fragment);
   lastRenderedSelectedIndex = state.selectedIndex;
-  const selectedEl = resultsList.children[state.selectedIndex];
-  if (selectedEl) {
-    selectedEl.scrollIntoView({ block: "nearest" });
-    if (searchInput)
-      searchInput.setAttribute("aria-activedescendant", selectedEl.id);
-  }
+  const selectedEl = rows[state.selectedIndex];
+  if (!selectedEl) return;
+  if (reveal) selectedEl.scrollIntoView({ block: "nearest" });
+  searchInput?.setAttribute("aria-activedescendant", selectedEl.id);
 }
 
 export function updateSelectionVisual() {
   if (!resultsList) return;
+  if (activeSearch) activeSearch.userSelected = true;
   const items = resultsList.children;
   const prev = lastRenderedSelectedIndex;
   const next = state.selectedIndex;
@@ -497,7 +588,12 @@ export function updateSelectionVisual() {
   }
 }
 
+let executing = false;
+
 export async function executeItemAction(item) {
+  if (executing || state.isComposing) return;
+  executing = true;
+  const search = activeSearch;
   try {
     if (item.type === "app") {
       const app = item.data;
@@ -541,16 +637,20 @@ export async function executeItemAction(item) {
     } else if (item.type === "web") {
       await invoke("open_search", { url: item.data });
     }
+    if (activeSearch && search !== activeSearch) return;
     try {
       await appWindow.hide();
     } catch (e) {
       console.warn("[FromZero] Hide after action failed:", e);
     }
+    if (activeSearch && search !== activeSearch) return;
     if (searchInput) searchInput.value = "";
     handleSearch();
   } catch (error) {
     console.error("[FromZero] Action error:", error);
     if (footerStatus)
       footerStatus.textContent = `${APP_VERSION} · 执行失败: ${error}`;
+  } finally {
+    executing = false;
   }
 }
