@@ -1,6 +1,8 @@
 mod capture;
 mod commands;
 mod dwm;
+#[cfg(target_os = "windows")]
+mod idle;
 mod indexer;
 #[cfg(target_os = "windows")]
 mod native_glass;
@@ -185,10 +187,18 @@ pub fn run() {
                 return Err(Box::from("Main window not found during setup"));
             };
 
+            #[cfg(target_os = "windows")]
+            let main_window = window.clone();
             window.on_window_event(move |event| match event {
                 tauri::WindowEvent::Focused(focused) => {
                     if !*focused {
                         crate::capture::stop();
+                    }
+                    #[cfg(target_os = "windows")]
+                    if *focused {
+                        idle::wake(&main_window);
+                    } else {
+                        idle::rest(&main_window);
                     }
                 }
                 tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed => {
@@ -286,6 +296,8 @@ pub fn run() {
                 eprintln!(
                     "[FromZero] Booted silently via autostart. Window remains hidden in tray."
                 );
+                #[cfg(target_os = "windows")]
+                idle::rest(&window);
             }
 
             eprintln!("[FromZero] ✓ Setup complete");
