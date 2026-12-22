@@ -464,6 +464,8 @@ pub fn execute_sys_command(app: AppHandle, command: String) -> Result<(), String
 /// often ignored by Windows' foreground-lock policy when the request comes
 /// from a background process (tray click, single-instance signal, hotkey).
 pub fn show_and_focus_window(window: &tauri::WebviewWindow) {
+    #[cfg(target_os = "windows")]
+    crate::idle::wake(window);
     let _ = window.show();
     let _ = window.set_focus();
     #[cfg(target_os = "windows")]

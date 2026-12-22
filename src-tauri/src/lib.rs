@@ -195,10 +195,12 @@ pub fn run() {
                         crate::capture::stop();
                     }
                     #[cfg(target_os = "windows")]
-                    if *focused {
-                        idle::wake(&main_window);
-                    } else {
+                    if !*focused {
                         idle::rest(&main_window);
+                    } else if main_window.is_visible().unwrap_or(true) {
+                        // WebView2 also takes focus once while it loads hidden
+                        // at autostart; that is not a use.
+                        idle::wake(&main_window);
                     }
                 }
                 tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed => {

@@ -627,7 +627,7 @@ struct IconExtractionItem {
 fn missing_icons(apps: &[AppItem], recent: &[String]) -> Vec<IconExtractionItem> {
     let mut items: Vec<_> = apps
         .iter()
-        // Only files have an icon to extract .
+        // Only files have an icon to extract.
         .filter(|app| !Path::new(&app.icon_path).exists() && Path::new(&app.target).is_file())
         .map(|app| IconExtractionItem {
             target: app.target.clone(),
