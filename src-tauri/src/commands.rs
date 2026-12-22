@@ -165,7 +165,7 @@ pub fn update_settings(
     settings::save_settings(&app_handle, &settings)?;
 
     if old_settings.custom_app_dirs != settings.custom_app_dirs {
-        refresh_apps(app_handle, None);
+        refresh_apps(app_handle, None, false);
     }
 
     Ok(())
@@ -202,11 +202,16 @@ fn publish_apps(state: &AppState, apps: &[AppItem]) -> Arc<[AppItem]> {
 }
 
 /// On first run reuse the Start Menu already returned to the UI. A warm cache
-/// or a settings change needs a fresh Start Menu scan as well.
-fn refresh_apps(app: AppHandle, menu: Option<Arc<[AppItem]>>) {
+/// or a settings change needs a fresh Start Menu scan as well. `quiet` is for
+/// a refresh nobody waits for: it yields to everything else on the computer.
+fn refresh_apps(app: AppHandle, menu: Option<Arc<[AppItem]>>, quiet: bool) {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let _guard = state.refresh_lock.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(target_os = "windows")]
+        let priority = quiet.then(crate::shell::BackgroundPriority::begin);
+        #[cfg(not(target_os = "windows"))]
+        let _ = quiet;
         let mut apps = match &menu {
             Some(items) => {
                 // A settings rescan may already have replaced the initial menu.
@@ -226,6 +231,9 @@ fn refresh_apps(app: AppHandle, menu: Option<Arc<[AppItem]>>) {
             },
         };
         indexer::scan_libraries(&app, &mut apps);
+        // Publishing takes the lock that searches wait for.
+        #[cfg(target_os = "windows")]
+        drop(priority);
         let changed = state
             .apps
             .lock()
@@ -264,7 +272,7 @@ pub async fn scan_apps(app_handle: AppHandle) -> Result<Vec<AppItem>, String> {
         };
         let items = publish_apps(&state, &apps);
         indexer::trigger_icon_extraction(app_handle.clone(), Arc::clone(&items), 0);
-        refresh_apps(app_handle.clone(), cold.then_some(items));
+        refresh_apps(app_handle.clone(), cold.then_some(items), !cold);
         apps
     })
     .await

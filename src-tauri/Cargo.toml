@@ -32,6 +32,8 @@ zip = { version = "8.6.0", default-features = false, features = ["deflate"] }
 sevenz-rust2 = { version = "0.21.3", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
+# App icons are cached as PNG (same version tauri already links).
+png = "0.18"
 # Zero-copy capture -> webview frame transport (ICoreWebView2SharedBuffer) and
 # a reusable D3D11 staging texture, plus the native glass layer
 # (native_glass.rs: Windows.Graphics.Capture, D3D11, DirectComposition).
@@ -53,12 +55,15 @@ windows = { version = "0.61", features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Security",
+    "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Threading",
     "Win32_System_WinRT",
     "Win32_System_WinRT_Direct3D11",
     "Win32_System_WinRT_Graphics_Capture",
     "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

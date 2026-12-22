@@ -2,10 +2,9 @@ use pinyin::ToPinyin;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
-use std::path::Path;
-use std::sync::{mpsc, Arc};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
 use tauri::Manager;
 use tauri::{AppHandle, Emitter};
 
@@ -19,12 +18,11 @@ pub struct AppItem {
     pub icon_path: String,
 }
 
-#[derive(Deserialize, Debug)]
-struct RawAppItem {
+/// A Start Menu shortcut as found on disk.
+struct Shortcut {
     name: String,
     path: String,
     target: String,
-    #[serde(default)]
     arguments: String,
 }
 
@@ -69,22 +67,10 @@ pub fn save_apps_cache(app_handle: &AppHandle, apps: &[AppItem]) -> Result<(), S
     Ok(())
 }
 
-fn parse_shortcuts(output: &[u8], icons_dir: &Path) -> Result<Vec<AppItem>, String> {
-    let json = std::str::from_utf8(output)
-        .map_err(|e| e.to_string())?
-        .trim_start_matches('\u{feff}')
-        .trim();
-    // ConvertTo-Json emits a single object for a pipeline containing one shortcut.
-    let raw: Vec<RawAppItem> = if json.starts_with('[') {
-        serde_json::from_str(json)
-    } else {
-        serde_json::from_str(json).map(|item| vec![item])
-    }
-    .map_err(|e| format!("Invalid shortcut data: {e}"))?;
-
-    let mut apps = Vec::with_capacity(raw.len());
+fn shortcut_apps(shortcuts: Vec<Shortcut>, icons_dir: &Path) -> Vec<AppItem> {
+    let mut apps = Vec::with_capacity(shortcuts.len());
     let mut seen = HashSet::new();
-    for item in raw {
+    for item in shortcuts {
         let name = item.name.to_lowercase();
         if name.trim().is_empty()
             || ["uninstall", "卸载", "help", "帮助"]
@@ -99,76 +85,108 @@ fn parse_shortcuts(output: &[u8], icons_dir: &Path) -> Result<Vec<AppItem>, Stri
             apps.push(make_app_item(item.name, item.path, item.target, icons_dir));
         }
     }
-    Ok(apps)
+    apps
+}
+
+/// Every visible .lnk below `dir`: a folder's own shortcuts first, then its
+/// sub-folders. The depth limit only stops links that lead back up.
+fn find_shortcuts(dir: &Path, depth_left: usize, found: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    let mut subdirs = Vec::new();
+    for entry in fs::read_dir(dir)?.flatten() {
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if entry
+                .metadata()
+                .is_ok_and(|m| m.file_attributes() & 0x2 != 0)
+            {
+                continue;
+            }
+        }
+        let path = entry.path();
+        // Follows links, unlike the entry's own type.
+        let is_dir = match entry.file_type() {
+            Ok(t) if t.is_symlink() => path.is_dir(),
+            Ok(t) => t.is_dir(),
+            Err(_) => continue,
+        };
+        if is_dir {
+            subdirs.push(path);
+        } else if path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+        {
+            found.push(path);
+        }
+    }
+    if depth_left > 0 {
+        for sub in subdirs {
+            // An unreadable sub-folder does not hide the others.
+            let _ = find_shortcuts(&sub, depth_left - 1, found);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn read_shortcuts(files: &[PathBuf]) -> Result<Vec<Shortcut>, String> {
+    let mut reader = crate::shell::ShortcutReader::new().map_err(|e| e.to_string())?;
+    Ok(files
+        .iter()
+        .map(|file| {
+            // Shortcuts to shell items (or unreadable ones) have no target
+            // file; the shell opens the .lnk itself.
+            let (target, arguments) = reader.read(file).unwrap_or_default();
+            let path = file.to_string_lossy().into_owned();
+            Shortcut {
+                name: file
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                target: if target.is_empty() {
+                    path.clone()
+                } else {
+                    target
+                },
+                path,
+                arguments,
+            }
+        })
+        .collect())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn read_shortcuts(_files: &[PathBuf]) -> Result<Vec<Shortcut>, String> {
+    Ok(Vec::new())
 }
 
 pub fn scan_start_menu(app_handle: &AppHandle) -> Result<Vec<AppItem>, String> {
-    // PowerShell script to recursively query start menu and resolve all shortcut links safely using WScript.Shell COM
-    let ps_command = r#"
-        [Console]::OutputEncoding = [System.Text.Encoding]::UTF8;
-        $OutputEncoding = [System.Text.Encoding]::UTF8;
-        $sh = New-Object -ComObject WScript.Shell -ErrorAction Stop;
-        $paths = @();
-        if ($env:ProgramData) {
-            $paths += Join-Path $env:ProgramData "Microsoft\Windows\Start Menu\Programs";
-        } else {
-            $paths += "C:\ProgramData\Microsoft\Windows\Start Menu\Programs";
-        }
-        if ($env:APPDATA) {
-            $paths += Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs";
-        }
-
-        $results = Get-ChildItem -Path $paths -Filter *.lnk -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
-            try {
-                $lnk = $sh.CreateShortcut($_.FullName);
-                $target = $lnk.TargetPath;
-                [PSCustomObject]@{
-                    name = $_.BaseName;
-                    path = $_.FullName;
-                    target = if ([string]::IsNullOrEmpty($target)) { $_.FullName } else { $target }
-                    arguments = if ($lnk.Arguments) { $lnk.Arguments } else { '' }
-                }
-            } catch { [Console]::Error.WriteLine("Failed to resolve shortcut: $($_.Exception.Message)") }
-        };
-        if ($results) {
-            $results | ConvertTo-Json -Compress
-        } else {
-            "[]"
-        }
-    "#;
-
-    // Run powershell completely hidden without console flashing
-    #[cfg(target_os = "windows")]
-    use std::os::windows::process::CommandExt;
-
-    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
-    let powershell_path = format!(
-        "{}\\{}",
-        sys_root, "System32\\WindowsPowerShell\\v1.0\\powershell.exe"
-    );
-    let mut cmd = std::process::Command::new(powershell_path);
-    cmd.args([
-        "-NoProfile",
-        "-WindowStyle",
-        "Hidden",
-        "-Command",
-        ps_command,
-    ]);
-    #[cfg(target_os = "windows")]
-    cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-
-    let output = run_command_with_timeout(cmd, std::time::Duration::from_secs(10))
-        .map_err(|e| format!("Start Menu scan failed: {e}"))?;
-    if !output.status.success() {
-        return Err(format!("Start Menu scan exited with {}", output.status));
+    const PROGRAMS: &str = "Microsoft\\Windows\\Start Menu\\Programs";
+    let common = std::env::var_os("ProgramData").unwrap_or_else(|| "C:\\ProgramData".into());
+    let mut roots = vec![PathBuf::from(common).join(PROGRAMS)];
+    if let Some(user) = std::env::var_os("APPDATA") {
+        roots.push(PathBuf::from(user).join(PROGRAMS));
     }
+
+    let mut files = Vec::new();
+    let mut readable = false;
+    for root in &roots {
+        match find_shortcuts(root, 12, &mut files) {
+            Ok(()) => readable = true,
+            Err(e) => eprintln!("[FromZero] Start Menu folder skipped: {e}"),
+        }
+    }
+    if !readable {
+        return Err("Start Menu scan failed: no readable folder".to_string());
+    }
+    let shortcuts = read_shortcuts(&files).map_err(|e| format!("Start Menu scan failed: {e}"))?;
     let icons_dir = app_handle
         .path()
         .app_cache_dir()
         .map_err(|e| e.to_string())?
         .join("icons");
     let _ = fs::create_dir_all(&icons_dir);
-    parse_shortcuts(&output.stdout, &icons_dir)
+    Ok(shortcut_apps(shortcuts, &icons_dir))
 }
 
 fn get_path_hash(input: &str) -> u64 {
@@ -272,7 +290,7 @@ fn is_system_dir(name_lower: &str) -> bool {
 struct ExeCandidate {
     stem: String,
     size: u64,
-    path: std::path::PathBuf,
+    path: PathBuf,
 }
 
 fn entry_is_hidden(entry: &std::fs::DirEntry) -> bool {
@@ -465,7 +483,7 @@ impl<'a> ScanState<'a> {
         };
 
         let mut direct_exes: Vec<ExeCandidate> = Vec::new();
-        let mut subdirs: Vec<std::path::PathBuf> = Vec::new();
+        let mut subdirs: Vec<PathBuf> = Vec::new();
 
         for entry in entries.flatten() {
             if self.budget == 0 || (self.budget % 256 == 0 && self.out_of_budget()) {
@@ -598,23 +616,18 @@ pub fn scan_libraries(app_handle: &AppHandle, apps: &mut Vec<AppItem>) {
     apps.extend(state.apps);
 }
 
-#[derive(Serialize, Deserialize)]
 struct IconExtractionItem {
     target: String,
     icon_path: String,
     path: String,
 }
 
-/// One file may sit on a sleeping disk or wait for a virus scan. Only this much
-/// silence means the icon helper is stuck.
-const ICON_STALL: Duration = Duration::from_secs(60);
-
 /// Icons that are not cached yet. Recently used apps come first, because the
 /// home page is already showing them.
 fn missing_icons(apps: &[AppItem], recent: &[String]) -> Vec<IconExtractionItem> {
     let mut items: Vec<_> = apps
         .iter()
-        // Only files have an icon to extract (folders make PowerShell throw).
+        // Only files have an icon to extract .
         .filter(|app| !Path::new(&app.icon_path).exists() && Path::new(&app.target).is_file())
         .map(|app| IconExtractionItem {
             target: app.target.clone(),
@@ -626,161 +639,23 @@ fn missing_icons(apps: &[AppItem], recent: &[String]) -> Vec<IconExtractionItem>
     items
 }
 
+/// Extracts the missing icons of `apps[start..]` on a thread of its own; the
+/// page swaps in each one as soon as its file is written.
 pub fn trigger_icon_extraction(app_handle: AppHandle, apps: Arc<[AppItem]>, start: usize) {
     thread::spawn(move || {
         let recent = crate::settings::load_settings(&app_handle).recent_apps;
-        let items_to_extract = missing_icons(apps.get(start..).unwrap_or_default(), &recent);
-        if items_to_extract.is_empty() {
-            return;
-        }
-
-        let cache_dir = match app_handle.path().app_cache_dir() {
-            Ok(dir) => dir,
-            Err(e) => {
-                eprintln!(
-                    "[FromZero] Failed to resolve cache directory for icon extraction: {}",
-                    e
-                );
-                return;
-            }
-        };
-
-        // Create temporary JSON file in cache folder to handle unlimited item counts safely without CLI args limits.
-        // We use system time and thread ID to generate a unique filename, preventing race conditions from concurrent scans.
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let thread_id = format!("{:?}", thread::current().id());
-        let sanitized_thread_id: String =
-            thread_id.chars().filter(|c| c.is_alphanumeric()).collect();
-        let temp_json_path =
-            cache_dir.join(format!("icon_targets_{}_{}.json", now, sanitized_thread_id));
-
-        if let Ok(json_content) = serde_json::to_string(&items_to_extract) {
-            if fs::write(&temp_json_path, json_content).is_ok() {
-                #[cfg(target_os = "windows")]
-                use std::os::windows::process::CommandExt;
-
-                let sys_root =
-                    std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
-                let powershell_path = format!(
-                    "{}\\{}",
-                    sys_root, "System32\\WindowsPowerShell\\v1.0\\powershell.exe"
-                );
-                let mut cmd = std::process::Command::new(powershell_path);
-                cmd.args([
-                    "-NoProfile",
-                    "-WindowStyle", "Hidden",
-                    "-Command",
-                    r#"Add-Type -AssemblyName System.Drawing; Add-Type -TypeDefinition @"
-using System;
-using System.Runtime.InteropServices;
-public class IconExtractor {
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    public static extern uint PrivateExtractIcons(string lpszFile, int nIconIndex, int cxIcon, int cyIcon, IntPtr[] phicon, uint[] piconid, uint nIcons, uint flags);
-    [DllImport("user32.dll")]
-    public static extern bool DestroyIcon(IntPtr hIcon);
-}
-"@; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; $items = Get-Content $env:TEMP_JSON_PATH -Raw -Encoding UTF8 | ConvertFrom-Json; foreach ($item in $items) { try { if ([System.IO.File]::Exists($item.target)) { $phicon = New-Object IntPtr[] 1; $piconid = New-Object uint32[] 1; $extracted = [IconExtractor]::PrivateExtractIcons($item.target, 0, 256, 256, $phicon, $piconid, 1, 0); if ($extracted -gt 0 -and $phicon[0] -ne [IntPtr]::Zero) { $icon = [System.Drawing.Icon]::FromHandle($phicon[0]); $bmp = $icon.ToBitmap(); $bmp.Save($item.icon_path, [System.Drawing.Imaging.ImageFormat]::Png); $bmp.Dispose(); $icon.Dispose(); [void][IconExtractor]::DestroyIcon($phicon[0]); Write-Output $item.path; } else { $icon = [System.Drawing.Icon]::ExtractAssociatedIcon($item.target); $bmp = $icon.ToBitmap(); $bmp.Save($item.icon_path, [System.Drawing.Imaging.ImageFormat]::Png); $bmp.Dispose(); $icon.Dispose(); Write-Output $item.path; } } } catch { Write-Warning "Icon extraction failed for $($item.target): $($_.Exception.Message)" } }"#
-                ]);
-                cmd.env("TEMP_JSON_PATH", &temp_json_path);
-
-                #[cfg(target_os = "windows")]
-                cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-
-                // The page swaps in each icon as soon as its file is written.
-                let paths: HashSet<&str> =
-                    items_to_extract.iter().map(|i| i.path.as_str()).collect();
-                let result = stream_lines(cmd, ICON_STALL, |line| {
-                    if paths.contains(line) {
-                        let _ = app_handle.emit("icon-ready", line);
-                    } else if !line.is_empty() {
-                        eprintln!("[FromZero] Icon extraction: {line}");
-                    }
-                });
-                if let Err(e) = result {
-                    eprintln!("[FromZero] Icon extraction stopped early: {e}");
-                }
-            }
-            // Clean up temporary JSON file
-            let _ = fs::remove_file(&temp_json_path);
-        }
-    });
-}
-
-/// Run `cmd` and hand over each line as soon as it is printed. The command may
-/// take as long as it needs; it is stopped after `stall` without a new line.
-fn stream_lines(
-    mut cmd: std::process::Command,
-    stall: Duration,
-    mut on_line: impl FnMut(&str),
-) -> std::io::Result<()> {
-    use std::io::{BufRead, BufReader, Error, ErrorKind};
-    use std::process::Stdio;
-
-    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
-    let stdout = child.stdout.take().expect("stdout is piped");
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        for line in BufReader::new(stdout).split(b'\n').map_while(Result::ok) {
-            if tx.send(line).is_err() {
-                return;
-            }
-        }
-    });
-
-    loop {
-        match rx.recv_timeout(stall) {
-            Ok(line) => on_line(String::from_utf8_lossy(&line).trim()),
-            Err(mpsc::RecvTimeoutError::Disconnected) => return child.wait().map(drop),
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                child.kill()?;
-                return Err(Error::new(ErrorKind::TimedOut, "no progress"));
-            }
-        }
-    }
-}
-
-fn run_command_with_timeout(
-    mut cmd: std::process::Command,
-    timeout: std::time::Duration,
-) -> std::io::Result<std::process::Output> {
-    cmd.stdout(std::process::Stdio::piped());
-    cmd.stderr(std::process::Stdio::piped());
-
-    let child = cmd.spawn()?;
-    let child_id = child.id();
-    let (tx, rx) = mpsc::channel();
-
-    // Spawn waiter thread to wait for process exit and read its output
-    thread::spawn(move || {
-        let res = child.wait_with_output();
-        let _ = tx.send(res);
-    });
-
-    // Wait for the channel with the specified timeout
-    match rx.recv_timeout(timeout) {
-        Ok(res) => res,
-        Err(_) => {
-            // Kill the process if it timed out or if the channel disconnected
+        for item in missing_icons(apps.get(start..).unwrap_or_default(), &recent) {
             #[cfg(target_os = "windows")]
-            {
-                use std::os::windows::process::CommandExt;
-                let sys_root =
-                    std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
-                let taskkill_path = format!("{}\\{}", sys_root, "System32\\taskkill.exe");
-                let mut kill_cmd = std::process::Command::new(taskkill_path);
-                kill_cmd.args(["/F", "/PID", &child_id.to_string()]);
-                kill_cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-                let _ = kill_cmd.status();
+            match crate::shell::save_icon(Path::new(&item.target), Path::new(&item.icon_path)) {
+                Ok(()) => {
+                    let _ = app_handle.emit("icon-ready", &item.path);
+                }
+                Err(e) => eprintln!("[FromZero] No icon for {}: {e}", item.target),
             }
-            Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "Command timed out or channel disconnected",
-            ))
+            #[cfg(not(target_os = "windows"))]
+            let _ = &item;
         }
-    }
+    });
 }
 
 #[cfg(test)]
@@ -814,74 +689,47 @@ mod tests {
         assert_eq!(paths, ["c", "a", "b"]);
     }
 
-    /// `ping -n 2` waits one second, without a console or a slow shell start.
-    #[cfg(target_os = "windows")]
-    fn printed_by(script: &str, stall: Duration) -> (Vec<(String, Duration)>, std::io::Result<()>) {
-        let mut cmd = std::process::Command::new("cmd");
-        cmd.args(["/d", "/c", script]);
-        let start = std::time::Instant::now();
-        let mut lines = Vec::new();
-        let result = stream_lines(cmd, stall, |line| {
-            lines.push((line.to_string(), start.elapsed()));
-        });
-        (lines, result)
-    }
-
     #[test]
-    #[cfg(target_os = "windows")]
-    fn a_long_batch_reports_each_line_at_once_and_may_outlast_the_stall_limit() {
-        let step = "ping -n 2 127.0.0.1 >nul";
-        let script = format!("echo a& {step}& echo b& {step}& echo c& {step}& echo d");
-        let (lines, result) = printed_by(&script, Duration::from_millis(2500));
-        assert!(result.is_ok());
-        let texts: Vec<_> = lines.iter().map(|(text, _)| text.as_str()).collect();
-        assert_eq!(texts, ["a", "b", "c", "d"]);
-        // The whole run took longer than the limit, yet "a" did not wait for it.
-        assert!(lines[3].1 > Duration::from_millis(2500), "{lines:?}");
-        assert!(
-            lines[3].1 - lines[0].1 > Duration::from_millis(2000),
-            "{lines:?}"
+    fn shortcuts_keep_distinct_arguments_and_filter_noise() {
+        let shortcut = |name: &str, path: &str, target: &str, arguments: &str| Shortcut {
+            name: name.into(),
+            path: path.into(),
+            target: target.into(),
+            arguments: arguments.into(),
+        };
+        let apps = shortcut_apps(
+            vec![
+                shortcut("微信", "a", "browser", "--app=1"),
+                shortcut("Duplicate", "b", "BROWSER", "--app=1"),
+                shortcut("App2", "c", "browser", "--app=2"),
+                shortcut("Uninstall", "d", "remove", ""),
+                shortcut(" ", "e", "blank", ""),
+            ],
+            Path::new("icons"),
         );
-    }
-
-    #[test]
-    #[cfg(target_os = "windows")]
-    fn a_stuck_command_is_stopped_and_keeps_what_it_printed() {
-        let start = std::time::Instant::now();
-        let script = "echo a& ping -n 9 127.0.0.1 >nul& echo b";
-        let (lines, result) = printed_by(script, Duration::from_millis(1500));
-        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
-        assert_eq!(lines.len(), 1);
-        assert_eq!(lines[0].0, "a");
-        assert!(start.elapsed() < Duration::from_secs(6));
-    }
-
-    #[test]
-    fn shortcut_parser_distinguishes_empty_and_invalid_output() {
-        let dir = Path::new("icons");
-        assert!(parse_shortcuts(b"[]", dir).unwrap().is_empty());
-        for output in ["", "unexpected warning", "[{"] {
-            assert!(parse_shortcuts(output.as_bytes(), dir).is_err());
-        }
-        let one = "\u{feff} {\"name\":\"微信\",\"path\":\"wx.lnk\",\"target\":\"wx.exe\"}";
-        let apps = parse_shortcuts(one.as_bytes(), dir).unwrap();
-        assert_eq!(apps[0].pinyin_initials, "wx");
-    }
-
-    #[test]
-    fn shortcut_parser_keeps_distinct_arguments_and_filters_noise() {
-        let json = br#"[
-            {"name":"App1","path":"a","target":"browser","arguments":"--app=1"},
-            {"name":"Duplicate","path":"b","target":"BROWSER","arguments":"--app=1"},
-            {"name":"App2","path":"c","target":"browser","arguments":"--app=2"},
-            {"name":"Uninstall","path":"d","target":"remove"},
-            {"name":" ","path":"e","target":"blank"}
-        ]"#;
-        let apps = parse_shortcuts(json, Path::new("icons")).unwrap();
         assert_eq!(
             apps.iter().map(|a| a.path.as_str()).collect::<Vec<_>>(),
             ["a", "c"]
         );
+        assert_eq!(apps[0].pinyin_initials, "wx");
+    }
+
+    #[test]
+    fn shortcuts_are_found_in_nested_folders_after_the_parent() {
+        let dir = std::env::temp_dir().join(format!("fz-menu-{}", std::process::id()));
+        fs::create_dir_all(dir.join("a/b")).unwrap();
+        for file in ["a/b/deep.lnk", "a/one.LNK", "z.lnk", "a/readme.txt"] {
+            fs::write(dir.join(file), b"").unwrap();
+        }
+        let mut found = Vec::new();
+        find_shortcuts(&dir, 12, &mut found).unwrap();
+        assert!(find_shortcuts(&dir.join("missing"), 12, &mut found).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+        let names: Vec<_> = found
+            .iter()
+            .map(|p| p.file_name().unwrap().to_str().unwrap())
+            .collect();
+        assert_eq!(names, ["z.lnk", "one.LNK", "deep.lnk"]);
     }
 
     #[test]
@@ -995,7 +843,7 @@ mod tests {
         let mk = |stem: &str, size: u64| ExeCandidate {
             stem: stem.to_string(),
             size,
-            path: std::path::PathBuf::from(format!(r"E:\lib\g\{}.exe", stem)),
+            path: PathBuf::from(format!(r"E:\lib\g\{}.exe", stem)),
         };
         // Launcher-style name wins even against a larger engine binary.
         let a = [mk("nine_kokoiro", 50 * 1024 * 1024), mk("启动游戏", 1024)];

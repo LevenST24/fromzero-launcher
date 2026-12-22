@@ -1,0 +1,328 @@
+//! Windows shell objects read in-process: shortcut targets and file icons.
+//!
+//! Both used to go through a hidden PowerShell, which costs far more to start
+//! than the work itself, on every launch.
+
+use std::path::Path;
+use windows::core::{Interface, Result, PCWSTR};
+use windows::Win32::Graphics::Gdi::{
+    DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER,
+    BI_RGB, DIB_RGB_COLORS, HBITMAP,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
+    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, STGM_READ,
+};
+use windows::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END,
+};
+use windows::Win32::UI::Shell::{ExtractAssociatedIconW, IShellLinkW, ShellLink};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DestroyIcon, GetIconInfo, PrivateExtractIconsW, HICON, ICONINFO,
+};
+
+const MAX_PATH: usize = 260;
+
+fn wide(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    path.as_os_str().encode_wide().chain(Some(0)).collect()
+}
+
+fn until_nul(buf: &[u16]) -> String {
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..len])
+}
+
+/// Yields CPU, disk and memory to everything else until dropped.
+pub struct BackgroundPriority(bool);
+
+impl BackgroundPriority {
+    pub fn begin() -> Self {
+        // SAFETY: only changes the calling thread's own scheduling.
+        Self(unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN).is_ok() })
+    }
+}
+
+impl Drop for BackgroundPriority {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: as above; ends the mode `begin` entered on this thread.
+            let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END) };
+        }
+    }
+}
+
+/// Reads .lnk files. One link object and one buffer serve all of them.
+pub struct ShortcutReader {
+    link: IShellLinkW,
+    file: IPersistFile,
+    buf: Vec<u16>,
+    _com: ComApartment,
+}
+
+/// Dropped after the interfaces above (fields drop in declaration order).
+struct ComApartment(bool);
+
+impl Drop for ComApartment {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: balances the successful CoInitializeEx on this thread
+            // (`ShortcutReader` holds COM pointers, so it is not Send).
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+impl ShortcutReader {
+    pub fn new() -> Result<Self> {
+        // SAFETY: plain COM calls. If the thread already lives in another
+        // apartment the initialization is refused and that one is used.
+        unsafe {
+            let com = ComApartment(
+                CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok(),
+            );
+            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+            let file = link.cast()?;
+            Ok(Self {
+                link,
+                file,
+                // The longest command line a shortcut can hold.
+                buf: vec![0; 32768],
+                _com: com,
+            })
+        }
+    }
+
+    /// Target path and arguments. The target is empty for shortcuts to shell
+    /// items that are not files.
+    pub fn read(&mut self, path: &Path) -> Result<(String, String)> {
+        let name = wide(path);
+        // SAFETY: `name` is NUL-terminated and outlives the call; the
+        // interface is told the buffer's real length.
+        unsafe {
+            self.file.Load(PCWSTR(name.as_ptr()), STGM_READ)?;
+            self.buf[0] = 0;
+            let target = match self
+                .link
+                .GetPath(&mut self.buf[..MAX_PATH], std::ptr::null_mut(), 0)
+            {
+                Ok(()) => until_nul(&self.buf[..MAX_PATH]),
+                Err(_) => String::new(),
+            };
+            self.buf[0] = 0;
+            let arguments = match self.link.GetArguments(&mut self.buf) {
+                Ok(()) => until_nul(&self.buf),
+                Err(_) => String::new(),
+            };
+            Ok((target, arguments))
+        }
+    }
+}
+
+struct Icon(HICON);
+
+impl Drop for Icon {
+    fn drop(&mut self) {
+        // SAFETY: this type owns the handle.
+        let _ = unsafe { DestroyIcon(self.0) };
+    }
+}
+
+struct Bitmap(HBITMAP);
+
+impl Drop for Bitmap {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: GetIconInfo hands its bitmaps over to the caller.
+            let _ = unsafe { DeleteObject(self.0.into()) };
+        }
+    }
+}
+
+/// The file's own icon at 256 px, or else the one Windows associates with it.
+fn load_icon(path: &Path) -> Option<Icon> {
+    let name = wide(path);
+    if name.len() > MAX_PATH {
+        return None;
+    }
+    let mut buf = [0u16; MAX_PATH];
+    buf[..name.len()].copy_from_slice(&name);
+    let mut icons = [HICON::default()];
+    // SAFETY: both calls get a NUL-terminated MAX_PATH buffer. The binding
+    // types ExtractAssociatedIconW's as 128 long, but it is an in/out path
+    // that Windows treats as MAX_PATH long.
+    unsafe {
+        let n = PrivateExtractIconsW(&buf, 0, 256, 256, Some(&mut icons), None, 0);
+        if n > 0 && n != u32::MAX && !icons[0].is_invalid() {
+            return Some(Icon(icons[0]));
+        }
+        let mut index = 0u16;
+        let icon = ExtractAssociatedIconW(
+            None,
+            &mut *buf.as_mut_ptr().cast::<[u16; 128]>(),
+            &mut index,
+        );
+        (!icon.is_invalid()).then_some(Icon(icon))
+    }
+}
+
+/// A bitmap's pixels as top-down BGRA.
+fn pixels(bitmap: &Bitmap) -> Option<(usize, usize, Vec<u8>)> {
+    if bitmap.0.is_invalid() {
+        return None;
+    }
+    // SAFETY: `bm` and `out` match the sizes passed along with them.
+    unsafe {
+        let mut bm = BITMAP::default();
+        let size = std::mem::size_of::<BITMAP>() as i32;
+        if GetObjectW(bitmap.0.into(), size, Some((&mut bm as *mut BITMAP).cast())) == 0 {
+            return None;
+        }
+        let (w, h) = (bm.bmWidth, bm.bmHeight.abs());
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        let mut info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut out = vec![0u8; w as usize * h as usize * 4];
+        let dc = GetDC(None);
+        let lines = GetDIBits(
+            dc,
+            bitmap.0,
+            0,
+            h as u32,
+            Some(out.as_mut_ptr().cast()),
+            &mut info,
+            DIB_RGB_COLORS,
+        );
+        ReleaseDC(None, dc);
+        (lines == h).then_some((w as usize, h as usize, out))
+    }
+}
+
+/// Straight-alpha RGBA from an icon's colour and mask bitmaps (top-down BGRA).
+/// Icons without an alpha channel are cut out by the mask, where white means
+/// transparent.
+fn to_rgba(mut color: Vec<u8>, mask: Option<&[u8]>) -> Vec<u8> {
+    let has_alpha = color.chunks_exact(4).any(|p| p[3] != 0);
+    for (i, p) in color.chunks_exact_mut(4).enumerate() {
+        p.swap(0, 2);
+        if !has_alpha {
+            let hidden = mask.and_then(|m| m.get(i * 4)).is_some_and(|&v| v != 0);
+            p[3] = if hidden { 0 } else { 255 };
+        }
+    }
+    color
+}
+
+/// Saves the icon of `file` as a PNG at `png`, which appears only once
+/// complete.
+pub fn save_icon(file: &Path, png: &Path) -> std::result::Result<(), String> {
+    let icon = load_icon(file).ok_or("no icon")?;
+    let mut info = ICONINFO::default();
+    // SAFETY: the icon is alive; the bitmaps are freed by `Bitmap`.
+    unsafe { GetIconInfo(icon.0, &mut info) }.map_err(|e| e.to_string())?;
+    let (color, mask) = (Bitmap(info.hbmColor), Bitmap(info.hbmMask));
+    let mask = pixels(&mask);
+    let (w, h, rgba) = match pixels(&color) {
+        Some((w, h, color)) => {
+            let mask = mask.filter(|m| (m.0, m.1) == (w, h));
+            (w, h, to_rgba(color, mask.as_ref().map(|m| m.2.as_slice())))
+        }
+        // Black and white icons keep the mask and the image in one bitmap,
+        // one above the other.
+        None => {
+            let (w, h, both) = mask.ok_or("icon has no pixels")?;
+            let (mask, image) = both.split_at(w * (h / 2) * 4);
+            let image = image[..mask.len()].to_vec();
+            (w, h / 2, to_rgba(image, Some(mask)))
+        }
+    };
+
+    let mut bytes = Vec::new();
+    let mut encoder = png::Encoder::new(&mut bytes, w as u32, h as u32);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder
+        .write_header()
+        .and_then(|mut writer| writer.write_image_data(&rgba))
+        .map_err(|e| e.to_string())?;
+    let tmp = png.with_extension("tmp");
+    std::fs::write(&tmp, bytes)
+        .and_then(|()| std::fs::rename(&tmp, png))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            e.to_string()
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alpha_comes_from_the_icon_or_else_from_its_mask() {
+        // BGRA in, RGBA out; an existing alpha channel wins over the mask.
+        let mask = [255, 255, 255, 0, 0, 0, 0, 0];
+        assert_eq!(
+            to_rgba(vec![1, 2, 3, 9, 4, 5, 6, 0], Some(&mask)),
+            [3, 2, 1, 9, 6, 5, 4, 0]
+        );
+        assert_eq!(
+            to_rgba(vec![1, 2, 3, 0, 4, 5, 6, 0], Some(&mask)),
+            [3, 2, 1, 0, 6, 5, 4, 255]
+        );
+    }
+
+    #[test]
+    fn shortcut_round_trip_and_icon() {
+        use windows::core::HSTRING;
+        let dir = std::env::temp_dir().join(format!("fz-shell-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = std::env::var("SystemRoot").unwrap() + "\\System32\\notepad.exe";
+        let lnk = dir.join("记事本.lnk");
+        let mut reader = ShortcutReader::new().unwrap();
+        // SAFETY: strings outlive the calls.
+        unsafe {
+            reader.link.SetPath(&HSTRING::from(&target)).unwrap();
+            reader
+                .link
+                .SetArguments(&HSTRING::from("--a \"b c\""))
+                .unwrap();
+            reader
+                .file
+                .Save(&HSTRING::from(lnk.as_path()), true)
+                .unwrap();
+        }
+        let (path, arguments) = ShortcutReader::new().unwrap().read(&lnk).unwrap();
+        assert_eq!(path.to_lowercase(), target.to_lowercase());
+        assert_eq!(arguments, "--a \"b c\"");
+
+        std::fs::write(dir.join("broken.lnk"), b"x").unwrap();
+        assert!(reader.read(&dir.join("broken.lnk")).is_err());
+
+        let png = dir.join("icon.png");
+        save_icon(Path::new(&target), &png).unwrap();
+        let bytes = std::fs::read(&png).unwrap();
+        assert_eq!(&bytes[1..4], b"PNG");
+        assert_eq!(&bytes[16..24], &[0, 0, 1, 0, 0, 0, 1, 0]);
+        // Files without an icon of their own get the associated one.
+        let text = dir.join("a.txt");
+        std::fs::write(&text, b"x").unwrap();
+        save_icon(&text, &dir.join("text.png")).unwrap();
+        assert!(save_icon(&dir.join("missing.exe"), &dir.join("no.png")).is_err());
+        assert!(!dir.join("no.png").exists());
+        drop(reader);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

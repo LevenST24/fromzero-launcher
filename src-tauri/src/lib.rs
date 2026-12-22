@@ -7,6 +7,8 @@ mod native_glass;
 mod preview;
 mod settings;
 mod shared_frame;
+#[cfg(target_os = "windows")]
+mod shell;
 
 use crate::commands::AppState;
 use std::sync::Mutex;
