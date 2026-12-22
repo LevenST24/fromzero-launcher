@@ -57,17 +57,29 @@ pub struct ShortcutReader {
     link: IShellLinkW,
     file: IPersistFile,
     buf: Vec<u16>,
+    /// Last: fields drop in order, and the interfaces must go first.
     _com: ComApartment,
 }
 
-/// Dropped after the interfaces above (fields drop in declaration order).
-struct ComApartment(bool);
+/// COM on the current thread until dropped. The raw pointer keeps it there.
+pub struct ComApartment(bool, std::marker::PhantomData<*const ()>);
+
+impl ComApartment {
+    /// If the thread already lives in another kind of apartment, the
+    /// initialization is refused and that one is used.
+    pub fn enter() -> Self {
+        // SAFETY: balanced by `drop` on the same thread (not Send).
+        let ok = unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok()
+        };
+        Self(ok, std::marker::PhantomData)
+    }
+}
 
 impl Drop for ComApartment {
     fn drop(&mut self) {
         if self.0 {
-            // SAFETY: balances the successful CoInitializeEx on this thread
-            // (`ShortcutReader` holds COM pointers, so it is not Send).
+            // SAFETY: balances the successful CoInitializeEx in `enter`.
             unsafe { CoUninitialize() };
         }
     }
@@ -75,12 +87,9 @@ impl Drop for ComApartment {
 
 impl ShortcutReader {
     pub fn new() -> Result<Self> {
-        // SAFETY: plain COM calls. If the thread already lives in another
-        // apartment the initialization is refused and that one is used.
+        let com = ComApartment::enter();
+        // SAFETY: plain COM calls inside the apartment.
         unsafe {
-            let com = ComApartment(
-                CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok(),
-            );
             let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
             let file = link.cast()?;
             Ok(Self {
@@ -226,8 +235,13 @@ fn to_rgba(mut color: Vec<u8>, mask: Option<&[u8]>) -> Vec<u8> {
 }
 
 /// Saves the icon of `file` as a PNG at `png`, which appears only once
-/// complete.
-pub fn save_icon(file: &Path, png: &Path) -> std::result::Result<(), String> {
+/// complete. Icons of files like .msc and .url come from shell handlers, which
+/// need COM; without it Windows returns a blank page.
+pub fn save_icon(_com: &ComApartment, file: &Path, png: &Path) -> std::result::Result<(), String> {
+    // Windows has a generic icon even for files that do not exist.
+    if !file.is_file() {
+        return Err("no such file".into());
+    }
     let icon = load_icon(file).ok_or("no icon")?;
     let mut info = ICONINFO::default();
     // SAFETY: the icon is alive; the bitmaps are freed by `Bitmap`.
@@ -311,16 +325,17 @@ mod tests {
         std::fs::write(dir.join("broken.lnk"), b"x").unwrap();
         assert!(reader.read(&dir.join("broken.lnk")).is_err());
 
+        let com = ComApartment::enter();
         let png = dir.join("icon.png");
-        save_icon(Path::new(&target), &png).unwrap();
+        save_icon(&com, Path::new(&target), &png).unwrap();
         let bytes = std::fs::read(&png).unwrap();
         assert_eq!(&bytes[1..4], b"PNG");
         assert_eq!(&bytes[16..24], &[0, 0, 1, 0, 0, 0, 1, 0]);
         // Files without an icon of their own get the associated one.
         let text = dir.join("a.txt");
         std::fs::write(&text, b"x").unwrap();
-        save_icon(&text, &dir.join("text.png")).unwrap();
-        assert!(save_icon(&dir.join("missing.exe"), &dir.join("no.png")).is_err());
+        save_icon(&com, &text, &dir.join("text.png")).unwrap();
+        assert!(save_icon(&com, &dir.join("missing.exe"), &dir.join("no.png")).is_err());
         assert!(!dir.join("no.png").exists());
         drop(reader);
         std::fs::remove_dir_all(&dir).unwrap();

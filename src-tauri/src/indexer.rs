@@ -644,9 +644,12 @@ fn missing_icons(apps: &[AppItem], recent: &[String]) -> Vec<IconExtractionItem>
 pub fn trigger_icon_extraction(app_handle: AppHandle, apps: Arc<[AppItem]>, start: usize) {
     thread::spawn(move || {
         let recent = crate::settings::load_settings(&app_handle).recent_apps;
+        #[cfg(target_os = "windows")]
+        let com = crate::shell::ComApartment::enter();
         for item in missing_icons(apps.get(start..).unwrap_or_default(), &recent) {
             #[cfg(target_os = "windows")]
-            match crate::shell::save_icon(Path::new(&item.target), Path::new(&item.icon_path)) {
+            match crate::shell::save_icon(&com, Path::new(&item.target), Path::new(&item.icon_path))
+            {
                 Ok(()) => {
                     let _ = app_handle.emit("icon-ready", &item.path);
                 }
