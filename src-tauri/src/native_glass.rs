@@ -3672,35 +3672,76 @@ mod tests {
     #[derive(Debug)]
     struct Run {
         /// Refreshes (after the first quarter) whose rim showed what is behind
-        /// a frame later than the live face, or earlier.
+        /// half a refresh or more later than the live face, or earlier.
         ahead: usize,
         behind: usize,
         refreshes: usize,
         /// Updates drawn per frame.
         draws: f64,
+        /// Mean time between the content the rim shows and the live face's
+        /// (ms), as the probe measures it.
+        error_ms: f64,
     }
 
-    /// `Timing` against `screen`, for content that moves at every `steps`
-    /// refreshes (in turn), its frames coming in `arrive` after their time
+    /// How the content behind moves and is captured.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Content {
+        /// It moves at every step and every move is captured (the steps in
+        /// turn).
+        Steps,
+        /// The same, the steps drawn at random from the ones given.
+        Random,
+        /// It moves at every refresh, but only the frames at random steps are
+        /// captured (a 240 fps page while the capture gets every 2nd or 3rd
+        /// composition); the glass draws it ahead by the time.
+        Timed,
+    }
+
+    /// `Timing` against `screen`, for content that moves as `content` says,
+    /// at `steps` refreshes, its frames coming in `arrive` after their time
     /// stamps, the settle thread waking up `slack` after it is due. Every
     /// update shows the content it plans for (the motion search is right).
-    fn run(screen: &Screen, steps: &[i64], arrive: (i64, i64), slack: i64, frames: usize) -> Run {
+    /// `off` frames in 1000 are stamped a refresh early or late.
+    fn run(
+        screen: &Screen,
+        steps: &[i64],
+        arrive: (i64, i64),
+        slack: i64,
+        frames: usize,
+        content: Content,
+        off: i64,
+    ) -> Run {
         let mut rand = Rand(2);
+        let mut pick = Rand(4);
         let mut timing = Timing::new(Some(Landing::new()));
         timing.refresh = R;
         let mut k = 10;
         let stamps: Vec<i64> = (0..frames)
             .map(|j| {
-                k += steps[j % steps.len()];
+                k += match content {
+                    Content::Steps => steps[j % steps.len()],
+                    _ => steps[pick.below(steps.len() as i64) as usize],
+                };
                 k * R
             })
             .collect();
+        // The time stamps as the capture tells them (the frames still show
+        // their own time).
+        let mut told: Vec<i64> = Vec::with_capacity(frames);
+        for &s in &stamps {
+            let e = match pick.below(1000) < off {
+                true => [-R, R][pick.below(2) as usize],
+                false => 0,
+            };
+            let before = told.last().copied().unwrap_or(i64::MIN);
+            told.push(if s + e > before { s + e } else { s });
+        }
         let arrivals: Vec<i64> = stamps
             .iter()
             .map(|s| s + rand.range(arrive.0, arrive.1))
             .collect();
-        // Updates: when decided on, the refresh that shows them, the content
-        // they show (the number of its frame).
+        // Updates: when decided on, the refresh that shows them, the time the
+        // content they show is of.
         let mut shown: Vec<(i64, i64, i64)> = Vec::new();
         let mut untold: Vec<(i64, i64)> = Vec::new();
         let (mut next, mut cur, mut last) = (0, 0, i64::MIN);
@@ -3724,13 +3765,22 @@ mod tests {
                 !told
             });
             if new {
-                timing.frame(stamps[next], true);
-                cur = next as i64;
+                timing.frame(told[next], true);
+                cur = next;
                 next += 1;
             }
             let plan = timing.plan(now);
             let k = screen.lands(now);
-            shown.push((now, k, cur + plan.changes));
+            let of = match content {
+                // The shader moves the motion found on by `ahead` over the
+                // step it was found over, as told.
+                Content::Timed if cur > 0 => {
+                    stamps[cur] + (stamps[cur] - stamps[cur - 1]) * plan.ahead / timing.step
+                }
+                Content::Timed => stamps[cur],
+                _ => stamps[(cur + plan.changes as usize).min(frames - 1)],
+            };
+            shown.push((now, k, of));
             if timing.moving {
                 untold.push((now, k * R));
             }
@@ -3744,19 +3794,34 @@ mod tests {
             behind: 0,
             refreshes: (to - from) as usize,
             draws: shown.len() as f64 / frames as f64,
+            error_ms: 0.0,
         };
+        let mut error = 0;
         for v in 0..to {
             while u < shown.len() && shown[u].1 <= v {
                 on_screen = Some(shown[u].2);
                 u += 1;
             }
-            let live = stamps.partition_point(|&s| s <= v * R) as i64 - 1;
+            let live = match content {
+                Content::Timed => v * R,
+                _ => match stamps.partition_point(|&s| s <= v * R) {
+                    0 => continue,
+                    n => stamps[n - 1],
+                },
+            };
             match on_screen {
-                Some(c) if v >= from && c > live => r.ahead += 1,
-                Some(c) if v >= from && c < live => r.behind += 1,
+                Some(c) if v >= from => {
+                    error += (c - live).abs();
+                    if c - live >= R / 2 {
+                        r.ahead += 1;
+                    } else if live - c >= R / 2 {
+                        r.behind += 1;
+                    }
+                }
                 _ => {}
             }
         }
+        r.error_ms = error as f64 / r.refreshes as f64 / 10_000.0;
         r
     }
 
@@ -3799,12 +3864,59 @@ mod tests {
         ] {
             let refreshes = frames * steps.iter().sum::<i64>() as usize + 100;
             let screen = Screen::new(refreshes, lo, hi, &mut rand);
-            let r = run(&screen, steps, (from, to), 3_000, frames);
+            let r = run(&screen, steps, (from, to), 3_000, frames, Content::Steps, 0);
             println!("{name}: {r:?}");
             assert!(
                 r.ahead == 0 && r.behind * 200 <= r.refreshes && r.draws < 3.0,
                 "{name}: {r:?}"
             );
+        }
+    }
+
+    /// A capture that gets every 2nd or 3rd composition, at random, as the
+    /// glass got it on the GPU that does not drive the panel (12-23, display
+    /// on, iGPU scan-out: about 100 frames a second at 240 Hz), its frames
+    /// coming in in time or up to 9 ms late, some stamped a refresh off.
+    #[test]
+    fn rim_follows_an_uneven_capture() {
+        let mut rand = Rand(5);
+        let frames = 3000;
+        // Content, lines, arrival, frames in 1000 stamped a refresh off; at
+        // most that many refreshes in 100 a frame off, and that error (ms).
+        for (content, lo, hi, from, to, off, wrong, error_ms) in [
+            (Content::Random, -10_000, -4_000, -8_000, -6_000, 0, 18, 2.2),
+            (Content::Random, -4 * R, -3 * R, 20_000, 90_000, 0, 48, 5.5),
+            (
+                Content::Random,
+                -4 * R,
+                -3 * R,
+                20_000,
+                90_000,
+                100,
+                50,
+                6.5,
+            ),
+            // What moves at every refresh: the rim shows it as of the last
+            // change of the capture before it lands (up to two refreshes
+            // behind), never ahead of it.
+            (Content::Timed, -10_000, -4_000, -8_000, -6_000, 0, 65, 3.6),
+            (Content::Timed, -4 * R, -3 * R, 20_000, 90_000, 0, 68, 4.6),
+            (Content::Timed, -4 * R, -3 * R, 20_000, 90_000, 100, 72, 7.0),
+        ] {
+            let screen = Screen::new(frames * 3 + 100, lo, hi, &mut rand);
+            let r = run(&screen, &[2, 3], (from, to), 3_000, frames, content, off);
+            println!(
+                "{content:?}, lines {lo}..{hi}, frames {from}..{to} late, {off}/1000 off: {r:?}"
+            );
+            assert!(
+                (r.ahead + r.behind) * 100 <= r.refreshes * wrong
+                    && r.error_ms <= error_ms
+                    && r.draws < 3.0,
+                "{content:?}, lines {lo}..{hi}, frames {from}..{to} late, {off}/1000 off: {r:?}"
+            );
+            if content == Content::Timed && off == 0 {
+                assert!(r.ahead * 100 <= r.refreshes, "{r:?}");
+            }
         }
     }
 
