@@ -6,6 +6,7 @@ export const welcomeScreen = document.getElementById("welcome-screen");
 export const recentGrid = document.getElementById("recent-grid");
 export const resultsList = document.getElementById("results-list");
 export const footerStatus = document.getElementById("footer-status");
+export const footerHints = document.getElementById("footer-hints");
 export const launcherContainer = document.getElementById("launcher-container");
 export const bgCanvas = document.getElementById("bg-canvas");
 

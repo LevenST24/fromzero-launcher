@@ -5,6 +5,7 @@ import { invoke, listen, appWindow } from "./js/tauri.js";
 import { state, APP_VERSION } from "./js/state.js";
 import {
   searchInput,
+  recentGrid,
   resultsList,
   footerStatus,
   settingsOverlay,
@@ -27,6 +28,9 @@ import {
   createIconElement,
   updateSelectionVisual,
   executeItemAction,
+  isHome,
+  handleHomeKey,
+  clearHomeSelection,
 } from "./js/search.js";
 import {
   applyTheme,
@@ -80,10 +84,17 @@ function bindCoreUiEvents() {
   window.addEventListener("keydown", handleGlobalKeys);
   window.addEventListener("blur", () => {
     // Focusing the embedded PDF can blur the top-level window too.
-    if (!document.hasFocus()) suspendSearch();
+    if (document.hasFocus()) return;
+    suspendSearch();
+    clearHomeSelection();
   });
   window.addEventListener("pagehide", cancelSearch);
   window.addEventListener("focus", resumeSearch);
+
+  // The mouse takes over from the keyboard highlight on the home page.
+  recentGrid?.addEventListener("pointermove", (event) => {
+    if (event.movementX || event.movementY) clearHomeSelection();
+  });
 
   if (!resultsList) return;
   resultsList.addEventListener("click", (event) => {
@@ -192,6 +203,14 @@ async function handleGlobalKeys(e) {
   if (settingsOverlay && settingsOverlay.classList.contains("active")) {
     if (e.key === "Escape") closeSettings();
     return;
+  }
+  // Enter on a focused button (reached with Tab) presses that button.
+  if (e.key === "Enter" && e.target instanceof HTMLButtonElement) return;
+  if (isHome() && !e.shiftKey && !e.ctrlKey && !e.altKey) {
+    if (!(e.key === "Enter" && e.repeat) && handleHomeKey(e.key)) {
+      e.preventDefault();
+      return;
+    }
   }
   if (["ArrowDown", "ArrowUp", "Enter"].includes(e.key)) {
     e.preventDefault();

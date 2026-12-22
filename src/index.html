@@ -18,13 +18,15 @@
             <div class="content-wrapper">
                 <!-- 搜索输入区域 -->
                 <header class="search-bar">
-                    <span class="search-icon" id="search-indicator">🔍</span>
+                    <span class="search-icon" id="search-indicator"
+                        ><svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 11a7 7 0 1 1-14 0 7 7 0 0 1 14 0M20.5 20.5 16 16" /></svg></span
+                    >
                     <div class="search-input-wrapper">
                         <input
                             type="text"
                             id="search-input"
                             class="search-input"
-                            placeholder="搜索应用、'f 文件名' 搜文件、'C:\' 浏览目录"
+                            placeholder="搜索应用、文件或网页"
                             autocomplete="off"
                             spellcheck="false"
                             autofocus
@@ -42,7 +44,7 @@
                         title="设置 (Ctrl+,)"
                         aria-label="打开设置"
                     >
-                        ⚙️
+                        <svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h2M10 17h10M18 7a2 2 0 1 1-4 0 2 2 0 0 1 4 0M10 17a2 2 0 1 1-4 0 2 2 0 0 1 4 0" /></svg>
                     </button>
                 </header>
 
@@ -81,12 +83,7 @@
                     <div id="footer-status" role="status" aria-live="polite">
                         v0.3.2 · 正在加载...
                     </div>
-                    <div class="footer-shortcuts">
-                        <span><span class="key-badge">↑↓</span> 选择</span>
-                        <span><span class="key-badge">Enter</span> 打开</span>
-                        <span><span class="key-badge">f</span> 搜文件</span>
-                        <span><span class="key-badge">Esc</span> 隐藏</span>
-                    </div>
+                    <div class="footer-shortcuts" id="footer-hints"></div>
                 </footer>
             </div>
             <!-- /content-wrapper -->
@@ -98,678 +95,182 @@
                 aria-hidden="true"
                 inert
             >
-                <div
-                    class="settings-modal"
-                    role="dialog"
-                    aria-modal="true"
-                    aria-labelledby="settings-title"
-                >
-                    <div class="modal-header">
-                        <h3 class="modal-title" id="settings-title">
-                            FromZero Launcher 设置
-                        </h3>
-                        <button
-                            class="modal-close"
-                            id="settings-close"
-                            type="button"
-                            aria-label="关闭设置"
-                        >
-                            ✕
-                        </button>
-                    </div>
-
-                    <div class="settings-tabs" role="tablist" aria-label="设置分类">
-                        <button
-                            class="tab-btn active"
-                            id="tab-btn-general"
-                            type="button"
-                            role="tab"
-                            aria-selected="true"
-                            aria-controls="panel-general"
-                        >
-                            常规
-                        </button>
-                        <button
-                            class="tab-btn"
-                            id="tab-btn-glass"
-                            type="button"
-                            role="tab"
-                            aria-selected="false"
-                            aria-controls="panel-glass"
-                        >材质</button>
-                        <button
-                            class="tab-btn"
-                            id="tab-btn-layout"
-                            type="button"
-                            role="tab"
-                            aria-selected="false"
-                            aria-controls="panel-layout"
-                        >
-                            布局
-                        </button>
-                    </div>
-
-                    <div
-                        class="tab-panel active"
-                        id="panel-general"
-                        role="tabpanel"
-                        aria-labelledby="tab-btn-general"
-                    >
-                        <div class="settings-group">
-                            <label class="settings-label">全局唤起快捷键</label>
-                            <div class="shortcut-recorder">
-                                <span
-                                    class="shortcut-text"
-                                    id="shortcut-display"
-                                    >Ctrl+Alt+Space</span
-                                >
-                                <button
-                                    class="record-btn"
-                                    id="record-btn"
-                                    type="button"
-                                >
-                                    录制组合键
-                                </button>
-                            </div>
-                        </div>
-
-                        <div class="settings-group">
-                            <label class="settings-label" for="theme-select"
-                                >视觉主题</label
-                            >
-                            <select class="settings-select" id="theme-select">
-                                <option value="dark">极简暗黑 (Dark)</option>
-                                <option value="light">清透高雅 (Light)</option>
-                            </select>
-                        </div>
-
-                        <div class="settings-group settings-autostart-row">
-                            <label class="settings-label settings-label-inline"
-                                >开机自启动</label
-                            >
-                            <label class="switch">
-                                <input
-                                    type="checkbox"
-                                    id="autostart-toggle"
-                                    aria-label="开机自启动"
-                                />
-                                <span class="slider"></span>
-                            </label>
-                        </div>
-
-                        <div class="settings-group">
-                            <label class="settings-label" for="custom-dirs-input"
-                                >自定义应用目录（可选）</label
-                            >
-                            <input
-                                type="text"
-                                class="settings-input"
-                                id="custom-dirs-input"
-                                placeholder="留空即可，仅在需要时补充"
-                                spellcheck="false"
-                            />
-                            <div class="settings-desc">
-                                非系统盘（D:\、E:\ 等）上的绿色软件 / 游戏会自动识别，通常无需配置。仅当程序装在系统盘或特殊位置时，在此补充目录（多个用 ; 分隔）。
-                            </div>
-                        </div>
-
-                        <div class="settings-group">
-                            <label class="settings-label">搜索引擎前缀</label>
-                            <input
-                                type="text"
-                                class="settings-input settings-engine-display"
-                                value="g : Google | b : 百度 | bi : Bing | gh : GitHub"
-                                disabled
-                            />
+                <div class="settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+                    <div class="settings-side">
+                        <h3 class="modal-title" id="settings-title">设置</h3>
+                        <div class="settings-tabs" role="tablist" aria-label="设置分类" aria-orientation="vertical">
+                            <button class="tab-btn active" id="tab-btn-general" type="button" role="tab" aria-selected="true" aria-controls="panel-general">常规</button>
+                            <button class="tab-btn" id="tab-btn-glass" type="button" role="tab" aria-selected="false" aria-controls="panel-glass">玻璃材质</button>
+                            <button class="tab-btn" id="tab-btn-layout" type="button" role="tab" aria-selected="false" aria-controls="panel-layout">布局</button>
                         </div>
                     </div>
-
-                    <div
-                        class="tab-panel"
-                        id="panel-glass"
-                        role="tabpanel"
-                        aria-labelledby="tab-btn-glass"
-                    >
-                        <div class="settings-section-title">
-                            模糊与折射 (Blur & Refraction)
-                        </div>
-                        <div class="settings-group">
-                            <div class="settings-slider-header">
-                                <label class="settings-label"
-                                    >背景模糊 (Glass Blur)</label
-                                >
-                                <span class="settings-slider-value"
-                                    ><span id="val-glass-blur">20</span>px</span
-                                >
-                            </div>
-                            <input
-                                type="range"
-                                class="settings-slider"
-                                id="slider-glass-blur"
-                                aria-label="背景模糊"
-                                min="0"
-                                max="50"
-                                value="28"
-                            />
-                            <div class="settings-desc">
-                                只柔化边缘折射出的画面，弯得越厉害越模糊；中间的玻璃面始终清晰、零延迟。
-                            </div>
-                        </div>
-
-                        <div class="settings-group">
-                            <div class="settings-slider-header">
-                                <label class="settings-label"
-                                    >折射强度 (Refraction)</label
-                                >
-                                <span class="settings-slider-value"
-                                    ><span id="val-strength">25</span></span
-                                >
-                            </div>
-                            <input
-                                type="range"
-                                class="settings-slider"
-                                id="slider-strength"
-                                aria-label="折射强度"
-                                min="0"
-                                max="60"
-                                value="25"
-                            />
-                            <div class="settings-desc">
-                                玻璃的厚度：越大，边缘把背后的画面弯折得越厉害。
-                            </div>
-                        </div>
-
-                        <div class="settings-group">
-                            <div class="settings-slider-header">
-                                <label class="settings-label"
-                                    >折射帧率 (FPS)</label
-                                >
-                                <span class="settings-slider-value"
-                                    ><span id="val-glass-fps">60</span></span
-                                >
-                            </div>
-                            <input
-                                type="range"
-                                class="settings-slider"
-                                id="slider-glass-fps"
-                                aria-label="折射帧率"
-                                min="15"
-                                max="60"
-                                step="5"
-                                value="60"
-                            />
-                            <div class="settings-desc">
-                                实时折射背景的刷新帧率 (FPS)。
-                            </div>
-                        </div>
-
-                        <div
-                            class="settings-group settings-autostart-row"
-                            style="margin-top: 10px"
-                        >
-                            <div>
-                                <label
-                                    class="settings-label settings-label-inline"
-                                    >穹顶透镜模式 (Dome)</label
-                                >
-                                <div class="settings-desc">
-                                    开启后整块面板变成一枚透镜，中间也会折射放大背景，因此中间不再是零延迟；关闭时只有边缘那一圈弯曲折射。
+                    <div class="settings-main">
+                        <button class="modal-close" id="settings-close" type="button" title="关闭 (Esc)" aria-label="关闭设置">
+                            <svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" /></svg>
+                        </button>
+                        <div class="tab-panel active" id="panel-general" role="tabpanel" aria-labelledby="tab-btn-general">
+                            <div class="settings-group settings-row">
+                                <span class="settings-label" id="shortcut-label">唤起快捷键</span>
+                                <div class="shortcut-recorder" role="group" aria-labelledby="shortcut-label">
+                                    <span class="shortcut-text" id="shortcut-display">Ctrl+Alt+Space</span>
+                                    <button class="record-btn" id="record-btn" type="button">录制</button>
                                 </div>
                             </div>
-                            <label class="switch">
-                                <input
-                                    type="checkbox"
-                                    id="slider-bevel-mode"
-                                    aria-label="穹顶透镜模式"
-                                />
-                                <span class="slider"></span>
-                            </label>
-                        </div>
-
-                        <div class="settings-section-title">
-                            反射与光影 (Reflection & Light)
-                        </div>
-
-                        <div class="settings-group">
-                            <div class="settings-slider-header">
-                                <label class="settings-label"
-                                    >边缘高光 (Edge Highlight)</label
-                                >
-                                <span class="settings-slider-value"
-                                    ><span id="val-edge-hl">1.00</span></span
-                                >
+                            <div class="settings-group settings-row">
+                                <label class="settings-label" for="theme-select">主题</label>
+                                <select class="settings-select" id="theme-select">
+                                    <option value="dark">深色</option>
+                                    <option value="light">浅色</option>
+                                </select>
                             </div>
-                            <input
-                                type="range"
-                                class="settings-slider"
-                                id="slider-edge-hl"
-                                aria-label="边缘高光"
-                                min="0.0"
-                                max="2.0"
-                                step="0.05"
-                                value="1.00"
-                            />
-                            <div class="settings-desc">
-                                玻璃边缘斜角高光和内部发光强度。
+                            <div class="settings-group settings-row">
+                                <label class="settings-label" for="autostart-toggle">开机自启动</label>
+                                <label class="switch"><input type="checkbox" id="autostart-toggle" aria-label="开机自启动" /><span class="slider"></span></label>
+                            </div>
+                            <div class="settings-group settings-row">
+                                <label class="settings-label" for="custom-dirs-input">额外的应用目录</label>
+                                <input type="text" class="settings-input" id="custom-dirs-input" placeholder="一般不用填" spellcheck="false" />
+                                <div class="settings-desc">D:\、E:\ 等非系统盘上的绿色软件和游戏会自动识别。程序装在其他位置时才需要填，多个目录用 ; 分隔。</div>
+                            </div>
+                            <div class="settings-group settings-row">
+                                <span class="settings-label">网页搜索前缀</span>
+                                <div class="engine-list" id="engine-list"></div>
+                                <div class="settings-desc">先输入前缀和空格，再输入要搜的内容，例如 “b 天气”。</div>
                             </div>
                         </div>
-
-                        <div class="settings-group">
-                            <div class="settings-slider-header">
-                                <label class="settings-label"
-                                    >镜面反射 (Specular)</label
-                                >
-                                <span class="settings-slider-value"
-                                    ><span id="val-specular">0.00</span></span
-                                >
+                        <div class="tab-panel" id="panel-glass" role="tabpanel" aria-labelledby="tab-btn-glass">
+                            <div class="settings-section-title">折射</div>
+                            <div class="settings-group settings-row">
+                                <label class="settings-label" for="slider-strength">折射强度</label>
+                                <input type="range" class="settings-slider" id="slider-strength" min="0" max="60" value="25" />
+                                <span class="settings-slider-value"><span id="val-strength">25</span></span>
+                                <div class="settings-desc">玻璃的厚度：越大，边缘把背后的画面弯折得越厉害。</div>
                             </div>
-                            <input
-                                type="range"
-                                class="settings-slider"
-                                id="slider-specular"
-                                aria-label="镜面反射"
-                                min="0.0"
-                                max="2.0"
-                                step="0.05"
-                                value="0.00"
-                            />
-                            <div class="settings-desc">
-                                光源在玻璃弧面上形成的镜面高光亮度。
+                            <div class="settings-group settings-row">
+                                <label class="settings-label" for="slider-z-radius">弧边宽度</label>
+                                <input type="range" class="settings-slider" id="slider-z-radius" min="5" max="150" step="1" value="35" />
+                                <span class="settings-slider-value"><span id="val-z-radius">35</span>px</span>
+                                <div class="settings-desc">边缘弯曲那一圈的宽度，只有这一圈折射背后的画面；穹顶模式下不起作用。</div>
                             </div>
-                        </div>
-
-                        <div class="settings-group">
-                            <div class="settings-slider-header">
-                                <label class="settings-label"
-                                    >菲涅尔反射 (Fresnel)</label
-                                >
-                                <span class="settings-slider-value"
-                                    ><span id="val-fresnel">0.50</span></span
-                                >
+                            <div class="settings-group settings-row">
+                                <label class="settings-label" for="slider-glass-blur">边缘模糊</label>
+                                <input type="range" class="settings-slider" id="slider-glass-blur" min="0" max="50" value="28" />
+                                <span class="settings-slider-value"><span id="val-glass-blur">28</span>px</span>
+                                <div class="settings-desc">只柔化边缘折射出的画面，弯得越厉害越模糊；中间始终清晰、零延迟。</div>
                             </div>
-                            <input
-                                type="range"
-                                class="settings-slider"
-                                id="slider-fresnel"
-                                aria-label="菲涅尔反射"
-                                min="0.0"
-                                max="5.0"
-                                step="0.1"
-                                value="0.50"
-                            />
-                            <div class="settings-desc">
-                                倾斜视角的边缘反光强度。
+                            <div class="settings-group settings-row">
+                                <label class="settings-label" for="slider-chroma">彩虹色散</label>
+                                <input type="range" class="settings-slider" id="slider-chroma" min="0.0" max="1.0" step="0.01" value="0.28" />
+                                <span class="settings-slider-value"><span id="val-chroma">0.28</span></span>
+                                <div class="settings-desc">光穿过玻璃边缘时红绿蓝分开的程度；0.12 约等于普通玻璃。</div>
                             </div>
-                        </div>
-
-                        <div class="settings-section-title">
-                            滤镜与色散 (Filters & Dispersion)
-                        </div>
-
-                        <div class="settings-group">
-                            <div class="settings-slider-header">
-                                <label class="settings-label"
-                                    >彩虹色散 (Chrom. Aberration)</label
-                                >
-                                <span class="settings-slider-value"
-                                    ><span id="val-chroma">0.28</span></span
-                                >
+                            <div class="settings-group settings-row">
+                                <label class="settings-label" for="slider-distort">表面起伏</label>
+                                <input type="range" class="settings-slider" id="slider-distort" min="0.0" max="0.1" step="0.005" value="0.00" />
+                                <span class="settings-slider-value"><span id="val-distort">0.00</span></span>
+                                <div class="settings-desc">模拟玻璃表面的微小凹凸产生的扭曲。</div>
                             </div>
-                            <input
-                                type="range"
-                                class="settings-slider"
-                                id="slider-chroma"
-                                aria-label="彩虹色散"
-                                min="0.0"
-                                max="1.0"
-                                step="0.01"
-                                value="0.28"
-                            />
-                            <div class="settings-desc">
-                                光线穿过玻璃边缘时红绿蓝分开的程度（色散）；0.12 约等于普通玻璃，越大彩边越明显。
+                            <div class="settings-group settings-row">
+                                <label class="settings-label" for="slider-glass-fps">折射帧率</label>
+                                <input type="range" class="settings-slider" id="slider-glass-fps" min="15" max="60" step="5" value="60" />
+                                <span class="settings-slider-value"><span id="val-glass-fps">60</span></span>
+                                <div class="settings-desc">实时折射背景的刷新帧率。</div>
                             </div>
-                        </div>
-
-                        <div class="settings-group">
-                            <div class="settings-slider-header">
-                                <label class="settings-label"
-                                    >噪点微畸变 (Distortion)</label
-                                >
-                                <span class="settings-slider-value"
-                                    ><span id="val-distort">0.00</span></span
-                                >
+                            <div class="settings-group settings-row">
+                                <label class="settings-label" for="slider-bevel-mode">穹顶透镜模式</label>
+                                <label class="switch"><input type="checkbox" id="slider-bevel-mode" aria-label="穹顶透镜模式" /><span class="slider"></span></label>
+                                <div class="settings-desc">整块面板变成一枚透镜，中间也会折射放大背景，因此中间不再是零延迟。</div>
                             </div>
-                            <input
-                                type="range"
-                                class="settings-slider"
-                                id="slider-distort"
-                                aria-label="噪点微畸变"
-                                min="0.0"
-                                max="0.1"
-                                step="0.005"
-                                value="0.00"
-                            />
-                            <div class="settings-desc">
-                                模拟玻璃表面的微小凹凸产生的光学扭曲。
+                            <div class="settings-section-title">光影</div>
+                            <div class="settings-group settings-row">
+                                <label class="settings-label" for="slider-edge-hl">边缘高光</label>
+                                <input type="range" class="settings-slider" id="slider-edge-hl" min="0.0" max="2.0" step="0.05" value="1.00" />
+                                <span class="settings-slider-value"><span id="val-edge-hl">1.00</span></span>
+                                <div class="settings-desc">边缘斜角高光和内部发光的强度。</div>
+                            </div>
+                            <div class="settings-group settings-row">
+                                <label class="settings-label" for="slider-specular">镜面反射</label>
+                                <input type="range" class="settings-slider" id="slider-specular" min="0.0" max="2.0" step="0.05" value="0.00" />
+                                <span class="settings-slider-value"><span id="val-specular">0.00</span></span>
+                                <div class="settings-desc">光源在玻璃弧面上形成的高光亮度。</div>
+                            </div>
+                            <div class="settings-group settings-row">
+                                <label class="settings-label" for="slider-fresnel">菲涅尔反射</label>
+                                <input type="range" class="settings-slider" id="slider-fresnel" min="0.0" max="5.0" step="0.1" value="0.50" />
+                                <span class="settings-slider-value"><span id="val-fresnel">0.50</span></span>
+                                <div class="settings-desc">倾斜视角的边缘反光强度。</div>
+                            </div>
+                            <div class="settings-group settings-row">
+                                <label class="settings-label" for="slider-shadow-opacity">阴影不透明度</label>
+                                <input type="range" class="settings-slider" id="slider-shadow-opacity" min="0.0" max="1.0" step="0.05" value="0.00" />
+                                <span class="settings-slider-value"><span id="val-shadow-opacity">0.00</span></span>
+                            </div>
+                            <div class="settings-group settings-row">
+                                <label class="settings-label" for="slider-shadow-spread">阴影扩散</label>
+                                <input type="range" class="settings-slider" id="slider-shadow-spread" min="0" max="50" step="1" value="0" />
+                                <span class="settings-slider-value"><span id="val-shadow-spread">0</span>px</span>
+                            </div>
+                            <div class="settings-section-title">颜色</div>
+                            <div class="settings-group settings-row">
+                                <label class="settings-label" for="slider-brightness">亮度</label>
+                                <input type="range" class="settings-slider" id="slider-brightness" min="-1.0" max="1.0" step="0.05" value="-0.30" />
+                                <span class="settings-slider-value"><span id="val-brightness">-0.30</span></span>
+                                <div class="settings-desc">负数压暗，正数提亮；背后太亮或太暗时还会自动再调一点，让文字看得清。</div>
+                            </div>
+                            <div class="settings-group settings-row">
+                                <label class="settings-label" for="slider-sat">饱和度</label>
+                                <input type="range" class="settings-slider" id="slider-sat" min="-1.0" max="1.0" step="0.1" value="0.00" />
+                                <span class="settings-slider-value"><span id="val-sat">0.00</span></span>
+                                <div class="settings-desc">只影响边缘折射出的画面。</div>
+                            </div>
+                            <div class="settings-group settings-row">
+                                <label class="settings-label" for="slider-tint-strength">冰蓝染色</label>
+                                <input type="range" class="settings-slider" id="slider-tint-strength" min="0.0" max="1.0" step="0.05" value="0.20" />
+                                <span class="settings-slider-value"><span id="val-tint-strength">0.20</span></span>
+                                <div class="settings-desc">叠一层冷蓝色调，深色主题偏深蓝，浅色主题偏浅蓝。</div>
+                            </div>
+                            <div class="settings-group settings-row">
+                                <label class="settings-label" for="slider-opacity">玻璃不透明度</label>
+                                <input type="range" class="settings-slider" id="slider-opacity" min="0.0" max="1.0" step="0.05" value="0.95" />
+                                <span class="settings-slider-value"><span id="val-opacity">0.95</span></span>
                             </div>
                         </div>
-
-                        <div class="settings-group">
-                            <div class="settings-slider-header">
-                                <label class="settings-label"
-                                    >色彩饱和度 (Saturation)</label
-                                >
-                                <span class="settings-slider-value"
-                                    ><span id="val-sat">0.00</span></span
-                                >
+                        <div class="tab-panel" id="panel-layout" role="tabpanel" aria-labelledby="tab-btn-layout">
+                            <div class="settings-section-title">窗口形状</div>
+                            <div class="settings-group settings-row">
+                                <label class="settings-label" for="slider-corner-radius">圆角半径</label>
+                                <input type="range" class="settings-slider" id="slider-corner-radius" min="0" max="100" step="1" value="30" />
+                                <span class="settings-slider-value"><span id="val-corner-radius">30</span>px</span>
                             </div>
-                            <input
-                                type="range"
-                                class="settings-slider"
-                                id="slider-sat"
-                                aria-label="色彩饱和度"
-                                min="-1.0"
-                                max="1.0"
-                                step="0.1"
-                                value="0.00"
-                            />
-                            <div class="settings-desc">
-                                边缘折射画面的饱和度调整；中间的玻璃面不受影响。
+                            <div class="settings-group settings-row">
+                                <label class="settings-label" for="slider-squircle-n">圆角曲线</label>
+                                <input type="range" class="settings-slider" id="slider-squircle-n" min="2" max="10" step="0.5" value="4.5" />
+                                <span class="settings-slider-value"><span id="val-squircle-n">4.5</span></span>
+                                <div class="settings-desc">2 是普通圆角，越大越接近直角。</div>
                             </div>
-                        </div>
-
-                        <div class="settings-group">
-                            <div class="settings-slider-header">
-                                <label class="settings-label"
-                                    >亮度调整 (Brightness)</label
-                                >
-                                <span class="settings-slider-value"
-                                    ><span id="val-brightness"
-                                        >-0.30</span
-                                    ></span
-                                >
+                            <div class="settings-section-title">搜索框与内容</div>
+                            <div class="settings-group settings-row">
+                                <label class="settings-label" for="slider-search-height">搜索框高度</label>
+                                <input type="range" class="settings-slider" id="slider-search-height" min="30" max="80" step="1" value="46" />
+                                <span class="settings-slider-value"><span id="val-search-height">46</span>px</span>
                             </div>
-                            <input
-                                type="range"
-                                class="settings-slider"
-                                id="slider-brightness"
-                                aria-label="亮度调整"
-                                min="-1.0"
-                                max="1.0"
-                                step="0.05"
-                                value="-0.30"
-                            />
-                            <div class="settings-desc">
-                                整块玻璃的基础明暗（负数压暗，正数提亮）；背后画面太亮或太暗时还会自动多压暗或提亮一点，让文字始终看得清。
+                            <div class="settings-group settings-row">
+                                <label class="settings-label" for="slider-search-offset">搜索框上边距</label>
+                                <input type="range" class="settings-slider" id="slider-search-offset" min="0" max="150" step="1" value="10" />
+                                <span class="settings-slider-value"><span id="val-search-offset">10</span>px</span>
+                            </div>
+                            <div class="settings-group settings-row">
+                                <label class="settings-label" for="slider-results-height">内容区高度</label>
+                                <input type="range" class="settings-slider" id="slider-results-height" min="150" max="330" step="1" value="280" />
+                                <span class="settings-slider-value"><span id="val-results-height">280</span>px</span>
                             </div>
                         </div>
-
-                        <div class="settings-group">
-                            <div class="settings-slider-header">
-                                <label class="settings-label"
-                                    >冰蓝染色 (Tint Strength)</label
-                                >
-                                <span class="settings-slider-value"
-                                    ><span id="val-tint-strength"
-                                        >0.20</span
-                                    ></span
-                                >
-                            </div>
-                            <input
-                                type="range"
-                                class="settings-slider"
-                                id="slider-tint-strength"
-                                aria-label="冰蓝染色"
-                                min="0.0"
-                                max="1.0"
-                                step="0.05"
-                                value="0.20"
-                            />
-                            <div class="settings-desc">
-                                给玻璃叠一层冷蓝色调（深色主题偏深蓝，浅色主题偏浅蓝）。
-                            </div>
+                        <div class="modal-actions">
+                            <button class="btn btn-ghost" id="settings-reset" type="button">恢复默认</button>
+                            <div class="settings-error" id="settings-error" role="alert"></div>
+                            <button class="btn btn-secondary" id="settings-cancel" type="button">取消</button>
+                            <button class="btn btn-primary" id="settings-save" type="button">保存</button>
                         </div>
-
-                        <div class="settings-section-title">
-                            物理与外观 (Physics & Shapes)
-                        </div>
-
-                        <div class="settings-group">
-                            <div class="settings-slider-header">
-                                <label class="settings-label"
-                                    >圆角半径 (Corner Radius)</label
-                                >
-                                <span class="settings-slider-value"
-                                    ><span id="val-corner-radius">30</span
-                                    >px</span
-                                >
-                            </div>
-                            <input
-                                type="range"
-                                class="settings-slider"
-                                id="slider-corner-radius"
-                                aria-label="平面圆角"
-                                min="0"
-                                max="100"
-                                step="1"
-                                value="30"
-                            />
-                            <div class="settings-desc">
-                                玻璃窗口四角的圆角半径（像素）。
-                            </div>
-                        </div>
-
-                        <div class="settings-group">
-                            <div class="settings-slider-header">
-                                <label class="settings-label"
-                                    >弧边宽度 (Rim Width)</label
-                                >
-                                <span class="settings-slider-value"
-                                    ><span id="val-z-radius">35</span>px</span
-                                >
-                            </div>
-                            <input
-                                type="range"
-                                class="settings-slider"
-                                id="slider-z-radius"
-                                aria-label="弧边宽度"
-                                min="5"
-                                max="150"
-                                step="1"
-                                value="35"
-                            />
-                            <div class="settings-desc">
-                                玻璃边缘弯曲那一圈的宽度（像素），只有这一圈折射背后的画面；穹顶模式下不起作用。
-                            </div>
-                        </div>
-
-                        <div class="settings-group">
-                            <div class="settings-slider-header">
-                                <label class="settings-label"
-                                    >玻璃不透明度 (Opacity)</label
-                                >
-                                <span class="settings-slider-value"
-                                    ><span id="val-opacity">0.95</span></span
-                                >
-                            </div>
-                            <input
-                                type="range"
-                                class="settings-slider"
-                                id="slider-opacity"
-                                aria-label="玻璃不透明度"
-                                min="0.0"
-                                max="1.0"
-                                step="0.05"
-                                value="0.95"
-                            />
-                            <div class="settings-desc">
-                                整个玻璃卡片的整体不透明度。
-                            </div>
-                        </div>
-
-                        <div class="settings-section-title">
-                            窗口阴影 (Window Shadows)
-                        </div>
-
-                        <div class="settings-group">
-                            <div class="settings-slider-header">
-                                <label class="settings-label"
-                                    >阴影不透明度 (Shadow Opacity)</label
-                                >
-                                <span class="settings-slider-value"
-                                    ><span id="val-shadow-opacity"
-                                        >0.00</span
-                                    ></span
-                                >
-                            </div>
-                            <input
-                                type="range"
-                                class="settings-slider"
-                                id="slider-shadow-opacity"
-                                aria-label="阴影不透明度"
-                                min="0.0"
-                                max="1.0"
-                                step="0.05"
-                                value="0.00"
-                            />
-                            <div class="settings-desc">
-                                窗口底层投射阴影的透明度。
-                            </div>
-                        </div>
-
-                        <div class="settings-group">
-                            <div class="settings-slider-header">
-                                <label class="settings-label"
-                                    >阴影散布 (Shadow Spread)</label
-                                >
-                                <span class="settings-slider-value"
-                                    ><span id="val-shadow-spread">0</span
-                                    >px</span
-                                >
-                            </div>
-                            <input
-                                type="range"
-                                class="settings-slider"
-                                id="slider-shadow-spread"
-                                aria-label="阴影扩散"
-                                min="0"
-                                max="50"
-                                step="1"
-                                value="0"
-                            />
-                            <div class="settings-desc">
-                                底层投影的羽化边缘发散宽度。
-                            </div>
-                        </div>
-                    </div>
-
-                    <div
-                        class="tab-panel"
-                        id="panel-layout"
-                        role="tabpanel"
-                        aria-labelledby="tab-btn-layout"
-                    >
-                        <div class="settings-group">
-                            <label
-                                class="settings-label"
-                                title="卡片圆角超椭圆幂率（2为圆角矩形，值越大越接近直角）"
-                                >超椭圆幂 (N):
-                                <span id="val-squircle-n">4.5</span></label
-                            >
-                            <input
-                                type="range"
-                                class="settings-slider"
-                                id="slider-squircle-n"
-                                aria-label="超椭圆曲线"
-                                min="2"
-                                max="10"
-                                step="0.5"
-                                value="4.5"
-                            />
-                        </div>
-
-                        <div class="settings-group">
-                            <label
-                                class="settings-label"
-                                title="搜索框高度（像素）"
-                                >搜索框高度:
-                                <span id="val-search-height">46</span>px</label
-                            >
-                            <input
-                                type="range"
-                                class="settings-slider"
-                                id="slider-search-height"
-                                aria-label="搜索栏高度"
-                                min="30"
-                                max="80"
-                                step="1"
-                                value="46"
-                            />
-                        </div>
-
-                        <div class="settings-group">
-                            <label
-                                class="settings-label"
-                                title="搜索框下沉/上边距距离（像素）"
-                                >搜索框下沉:
-                                <span id="val-search-offset">10</span>px</label
-                            >
-                            <input
-                                type="range"
-                                class="settings-slider"
-                                id="slider-search-offset"
-                                aria-label="搜索栏垂直偏移"
-                                min="0"
-                                max="150"
-                                step="1"
-                                value="10"
-                            />
-                        </div>
-
-                        <div class="settings-group">
-                            <label
-                                class="settings-label"
-                                title="搜索结果内容区域的纵向高度（像素）"
-                                >内容区高度:
-                                <span id="val-results-height">280</span
-                                >px</label
-                            >
-                            <input
-                                type="range"
-                                class="settings-slider"
-                                id="slider-results-height"
-                                aria-label="结果区域高度"
-                                min="150"
-                                max="330"
-                                step="1"
-                                value="280"
-                            />
-                        </div>
-                    </div>
-
-                    <div class="modal-actions">
-                        <button
-                            class="btn btn-secondary"
-                            id="settings-reset"
-                            type="button"
-                            style="margin-right: auto"
-                        >
-                            恢复默认
-                        </button>
-                        <button
-                            class="btn btn-secondary"
-                            id="settings-cancel"
-                            type="button"
-                        >
-                            取消
-                        </button>
-                        <button
-                            class="btn btn-primary"
-                            id="settings-save"
-                            type="button"
-                        >
-                            保存配置
-                        </button>
                     </div>
                 </div>
             </div>

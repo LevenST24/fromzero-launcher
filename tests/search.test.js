@@ -302,7 +302,7 @@ test("web fallback runs only after a completed inline search with no hits", asyn
 test("typing patches the rows in place instead of rebuilding the list", async (t) => {
   const { page, input, titles, resolve } = await launcher(t);
   await input.fill("w");
-  assert.deepEqual(await titles(), ["微信", "微信助手", "WPS", '在 百度 搜索: "w"']);
+  assert.deepEqual(await titles(), ["微信", "微信助手", "WPS", '在百度搜索“w”']);
   await page.evaluate(() => {
     window.rows = [...document.querySelectorAll(".result-item")];
     window.icon = document.querySelector(".result-icon");
@@ -324,7 +324,7 @@ test("typing patches the rows in place instead of rebuilding the list", async (t
   ]), [true, true, false, true, 0]);
   await page.clock.runFor(180);
   await resolve([file("wx.txt")]);
-  assert.deepEqual(await titles(), ["微信", "微信助手", "wx.txt", '在 百度 搜索: "wx"']);
+  assert.deepEqual(await titles(), ["微信", "微信助手", "wx.txt", '在百度搜索“wx”']);
   // Only the file row and the web fallback are new, and they do not slide in
   // under rows that are already on screen.
   assert.equal(await page.evaluate(() => added), 2);
@@ -388,7 +388,7 @@ test("hiding before the files arrive stops the scan and focus reruns the query",
   assert.equal((await calls("search_apps")).length, 2);
   await page.clock.runFor(180);
   await resolve([file("wx.txt")]);
-  assert.deepEqual(await titles(), ["微信", "微信助手", "wx.txt", '在 百度 搜索: "wx"']);
+  assert.deepEqual(await titles(), ["微信", "微信助手", "wx.txt", '在百度搜索“wx”']);
 });
 
 test("an app list refresh while hidden waits for the next summon", async (t) => {
@@ -412,7 +412,7 @@ test("an app list refresh while hidden waits for the next summon", async (t) => 
 
 test("a late icon replaces the placeholder in a kept row and on the home page", async (t) => {
   const { page, input } = await launcher(t);
-  const placeholder = (selector) => page.locator(selector).filter({ hasText: "📦" });
+  const placeholder = (selector) => page.locator(selector).and(page.locator('[data-kind="app"]'));
   const loaded = (selector) => page.waitForFunction((selector) => {
     const icon = document.querySelector(selector);
     return icon.tagName === "IMG" && icon.naturalWidth > 0;
@@ -428,7 +428,7 @@ test("a late icon replaces the placeholder in a kept row and on the home page", 
   await placeholder(".result-icon").waitFor();
   await page.evaluate(() => { window.row = document.querySelector(".result-item"); });
   await input.fill("w");
-  assert.equal(await placeholder(".result-icon").count(), 1);
+  assert.equal(await placeholder('.result-icon[data-app-path="微信.lnk"]').count(), 1);
 
   await page.evaluate(() => {
     const canvas = document.createElement("canvas");
@@ -439,4 +439,78 @@ test("a late icon replaces the placeholder in a kept row and on the home page", 
   assert.equal(await page.evaluate(() => row === document.querySelector(".result-item")), true);
   await input.fill("");
   await loaded(".recent-icon");
+});
+
+const appList = (page, count) => page.evaluate((count) => {
+  listeners["apps-updated"]({
+    payload: Array.from({ length: count }, (_, i) => ({ name: "App" + i, path: i + ".lnk", target: i + ".exe" })),
+  });
+}, count);
+
+test("arrow keys pick a home page app while the search box keeps focus", async (t) => {
+  const { page, input, calls } = await launcher(t);
+  await appList(page, 8);
+  const selected = () => page.locator(".recent-card.selected .recent-name").allTextContents();
+  await input.press("Enter");
+  assert.deepEqual(await calls("launch_app"), []);
+  await input.press("ArrowDown");
+  assert.deepEqual(await selected(), ["App0"]);
+  await input.press("ArrowUp");
+  assert.deepEqual(await selected(), []);
+  await input.press("ArrowRight");
+  await input.press("ArrowRight");
+  await input.press("ArrowDown");
+  assert.deepEqual(await selected(), ["App5"]);
+  assert.equal(await input.getAttribute("aria-activedescendant"), "recent-card-5");
+  await input.press("Enter");
+  assert.equal((await calls("launch_app"))[0].path, "5.lnk");
+  await input.press("ArrowDown");
+  await input.fill("wx");
+  assert.deepEqual(await selected(), []);
+  assert.equal(await input.getAttribute("aria-activedescendant"), "result-option-0");
+});
+
+test("Enter presses a button focused with Tab", async (t) => {
+  const { page, calls } = await launcher(t);
+  await appList(page, 2);
+  await page.locator(".recent-card").nth(1).press("Enter");
+  assert.equal((await calls("launch_app"))[0].path, "1.lnk");
+  await page.locator("#settings-toggle").press("Enter");
+  assert.equal(await page.locator("#settings-overlay.active").count(), 1);
+});
+
+test("footer hints follow the selection", async (t) => {
+  const { page, input, resolve } = await launcher(t);
+  const hints = () => page.locator("#footer-hints").textContent();
+  assert.match(await hints(), /系统命令/);
+  await input.fill("wx");
+  assert.match(await hints(), /Enter打开/);
+  await page.clock.runFor(180);
+  await resolve([file("wx.txt")]);
+  await input.press("ArrowDown");
+  await input.press("ArrowDown");
+  assert.match(await hints(), /Shift\+Enter所在文件夹/);
+  await input.fill("");
+  assert.match(await hints(), /系统命令/);
+});
+
+test("the theme previews at once and cancelling restores it", async (t) => {
+  const { page } = await launcher(t);
+  const theme = () => page.locator("html").getAttribute("data-theme");
+  await page.locator("#settings-toggle").click();
+  await page.locator("#theme-select").selectOption("light");
+  assert.equal(await theme(), "light");
+  await page.locator("#settings-cancel").click();
+  assert.equal(await theme(), "dark");
+});
+
+test("dragging a slider leaves only its own row over the launcher", async (t) => {
+  const { page } = await launcher(t);
+  await page.locator("#settings-toggle").click();
+  await page.locator("#tab-btn-layout").click();
+  await page.locator("#slider-search-height").press("ArrowRight");
+  assert.equal(await page.locator("#val-search-height").textContent(), "47");
+  assert.equal(await page.locator(".peek .peeking #slider-search-height").count(), 1);
+  await page.clock.runFor(1000);
+  assert.equal(await page.locator(".peek").count(), 0);
 });
