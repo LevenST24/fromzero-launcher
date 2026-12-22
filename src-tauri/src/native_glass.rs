@@ -627,6 +627,13 @@ void over(inout float3 P, inout float A, float3 c, float a)
     A = a + A * (1.0 - a);
 }
 
+// Coverage of a tinted sheet that covers a seen through all of it, seen
+// through the fraction t of its thickness instead (Beer and Lambert).
+float thinned(float a, float t)
+{
+    return 1.0 - pow(max(1.0 - a, 1e-6), t);
+}
+
 // What the eye sees through a curved rim at distance d inside its edge
 // (outward normal n, band W, thickness T, air gap G): the desktop refracted
 // by rimShift with one index per colour channel (the dispersion), filtered
@@ -845,10 +852,25 @@ float4 PSMain(VSOut i) : SV_Target
         else
             liftA = max(liftA, saturate((gToneLight - lv.y) / max(1.0 - lv.y, 1e-3)) * gAdapt);
     }
+    // The tone is a tinted sheet: light that crosses less of it is toned
+    // less (Beer and Lambert). The sheet's own edge rounds off over the outer
+    // 12 px of the rim, so the toning thins out there: over bright content
+    // the dark theme's edge reads lighter, over dark content the light
+    // theme's edge darker, and the rim shows its rounding even over a plain
+    // backdrop. No text of the page comes this close to the edge.
+    float tintA = saturate(gTint) * 0.4;
+    float WC = min(W, 12.0 * gPx);
+    [branch] if (gBevel < 0.5 && d < WC)
+    {
+        float thick = rimProfile(d, WC, 1.0, gProfP).x;
+        dimA = thinned(dimA, thick);
+        liftA = thinned(liftA, thick);
+        tintA = thinned(tintA, thick);
+    }
     over(P, A, float3(0, 0, 0), dimA);
     over(P, A, float3(1, 1, 1), liftA);
     float3 tintC = gDark > 0.5 ? float3(0.06, 0.11, 0.22) : float3(0.80, 0.89, 1.0);
-    over(P, A, tintC, saturate(gTint) * 0.4);
+    over(P, A, tintC, tintA);
 
     // ---- Lighting ----------------------------------------------------------
     float2 L2 = normalize(float2(-0.55, -0.85));   // key light, upper left
@@ -912,28 +934,45 @@ float4 PSMain(VSOut i) : SV_Target
                  * gEdgeHL * 1.1;
     light += inner * pow(max(facing, 0.0), 1.5) * 0.05 * gEdgeHL;
 
-    // Highlights of the two lights on the curved rim: a tight one, and a
-    // broad gloss over the band that faces the key light.
-    float3 V = float3(0.0, 0.0, 1.0);
-    float3 H1 = normalize(normalize(float3(-0.45, -0.70, 0.55)) + V);
-    float3 H3 = normalize(normalize(float3(0.50, 0.65, 0.60)) + V);
-    float s0 = pow(max(dot(N, H1), 0.0), 10.0) * 0.12;
-    float s1 = pow(max(dot(N, H1), 0.0), 70.0);
-    float s2 = pow(max(dot(N, H3), 0.0), 40.0) * 0.35;
-    light += (s0 + s1 + s2) * gSpec * bezelMask;
+    // The rim's highlights (none reach past it: the face skips them).
+    [branch] if (d < W)
+    {
+        // A broad gloss over the band that faces the key light (a soft light
+        // seen in the gently curved part of the rim), and a softer one round
+        // the far corner, where light reflected inside the glass gathers.
+        float3 V = float3(0.0, 0.0, 1.0);
+        float3 H1 = normalize(normalize(float3(-0.45, -0.70, 0.55)) + V);
+        float3 H3 = normalize(normalize(float3(0.50, 0.65, 0.60)) + V);
+        float s0 = pow(max(dot(N, H1), 0.0), 10.0) * 0.12;
+        float s2 = pow(max(dot(N, H3), 0.0), 40.0) * 0.35;
+
+        // Specular streaks on the polished edge. Its rounded lip holds every
+        // tilt within a pixel or two, so the bright key light is mirrored
+        // there wherever the edge faces it: a crisp crescent round the corner
+        // that faces the light, fading along the edges next to it, as the
+        // edge turns away. Light that enters the glass and is reflected inside
+        // by the far wall leaves round the opposite corner, weaker and just
+        // inside the edge.
+        float nearLobe = pow(max(facing, 0.0), 8.0);
+        float farLobe = pow(max(-facing, 0.0), 8.0);
+        float core = exp(-d / (1.0 * gPx));
+        float halo = exp(-d / (3.5 * gPx));
+        float farBand = exp(-abs(d - 2.5 * gPx) / (1.5 * gPx));
+        float streak = (nearLobe * (core + 0.35 * halo) + 0.45 * farLobe * farBand) * 1.4;
+        light += (s0 + s2 + streak) * gSpec * bezelMask;
+    }
 
     // The search bar slab's own light: its polished edge line, brighter on
-    // the side facing the light, and a small highlight on its rim.
+    // the side facing the light, and the same streaks on its edge, smaller.
     if (dl < WL + 2.0 * gPx)
     {
         float fl = dot(nl, L2);
         float lineL = exp(-dl / gPx) * maskL
                     * (0.16 + 0.70 * pow(max(fl, 0.0), 2.0) + 0.45 * pow(max(-fl, 0.0), 2.0));
-        float slopeL = dl < WL ? min(rimProfile(dl, WL, TL, gProfP).y, 6.0) : 0.0;
-        float3 NL = normalize(float3(nl * slopeL, 1.0));
-        float specL = (pow(max(dot(NL, H1), 0.0), 60.0) + pow(max(dot(NL, H3), 0.0), 40.0) * 0.35)
-                    * (1.0 - smoothstep(0.0, 1.0, dl / WL)) * maskL;
-        light += lineL * gEdgeHL * 0.9 + specL * gSpec * 0.8;
+        float specL = (pow(max(fl, 0.0), 8.0) * (exp(-dl / gPx) + 0.35 * exp(-dl / (2.5 * gPx)))
+                     + 0.45 * pow(max(-fl, 0.0), 8.0) * exp(-abs(dl - 1.5 * gPx) / gPx))
+                    * (1.0 - smoothstep(0.0, 1.0, dl / (WL + 2.0 * gPx))) * maskL;
+        light += lineL * gEdgeHL * 0.9 + specL * gSpec * 1.1;
     }
 
     // Gentle top-down sheen across the face.
