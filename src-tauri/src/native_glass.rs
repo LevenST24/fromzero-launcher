@@ -1092,8 +1092,10 @@ struct Buffers {
 }
 
 /// One on the screen, two on their way there (`Timing::again_at`), one to
-/// draw into.
-const BUFFERS: usize = 4;
+/// draw into, and room for those DWM still holds after a later update took
+/// their place. With 4, about 100 draws a second at 240 Hz found none free
+/// and were put off, and the rim showed later (p95 3 ms); with 8, none.
+const BUFFERS: usize = 8;
 
 /// An update handed to DWM, until it is known which refresh showed it.
 #[derive(Clone, Copy)]
