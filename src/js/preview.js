@@ -3,6 +3,7 @@
 import { invoke, convertFileSrc } from "./tauri.js";
 import { clearChildren } from "./dom.js";
 import { state } from "./state.js";
+import { iconRef, createLineIcon } from "./icons.js";
 
 /** Invalidate in-flight preview IPC when selection races */
 let previewRequestId = 0;
@@ -52,15 +53,6 @@ const IMAGE_EXTS = new Set([
   "ico",
   "svg",
 ]);
-const DOC_EXTS = new Set([
-  "doc",
-  "docx",
-  "pdf",
-  "ppt",
-  "pptx",
-  "xls",
-  "xlsx",
-]);
 const CODE_EXTS = new Set([
   "js",
   "jsx",
@@ -97,21 +89,36 @@ const AUDIO_EXTS = new Set([
 const VIDEO_EXTS = new Set(["mp4", "avi", "mkv", "webm", "mov", "ogv"]);
 
 export function getFileIcon(item) {
-  if (item.name === "..") return "↩️";
-  if (item.is_dir) return "📁";
-  const ext = (item.extension || "").toLowerCase();
-  if (IMAGE_EXTS.has(ext)) return "🖼️";
-  if (ext === "pptx" || ext === "pptm" || ext === "ppt") return "📊";
-  if (ext === "docx" || ext === "docm" || ext === "doc") return "📝";
-  if (ext === "xlsx" || ext === "xlsm" || ext === "xls") return "📈";
-  if (DOC_EXTS.has(ext)) return "📝";
-  if (CODE_EXTS.has(ext)) return "💻";
-  if (ARCHIVE_EXTS.has(ext)) return "📦";
-  if (ext === "txt" || ext === "md" || ext === "log") return "📄";
-  if (AUDIO_EXTS.has(ext)) return "🎵";
-  if (VIDEO_EXTS.has(ext)) return "🎬";
-  return "📄";
+  return iconRef(fileKind(item));
 }
+
+function fileKind(item) {
+  if (item.name === "..") return "up";
+  if (item.is_dir) return "folder";
+  const ext = (item.extension || "").toLowerCase();
+  if (IMAGE_EXTS.has(ext)) return "image";
+  if (ext === "pdf") return "pdf";
+  if (["pptx", "pptm", "ppt"].includes(ext)) return "slides";
+  if (["docx", "docm", "doc"].includes(ext)) return "doc";
+  if (["xlsx", "xlsm", "xls", "csv"].includes(ext)) return "sheet";
+  if (CODE_EXTS.has(ext)) return "code";
+  if (ARCHIVE_EXTS.has(ext)) return "archive";
+  if (["txt", "md", "log"].includes(ext)) return "text";
+  if (AUDIO_EXTS.has(ext)) return "audio";
+  if (VIDEO_EXTS.has(ext)) return "video";
+  return "file";
+}
+
+const TYPE_LABELS = {
+  image: "图片",
+  pdf: "PDF",
+  audio: "音频",
+  video: "视频",
+  text: "文本",
+  office: "文档",
+  archive: "压缩包",
+  folder: "文件夹",
+};
 
 function cachePreview(path, preview) {
   if (previewCache.has(path)) previewCache.delete(path);
@@ -294,7 +301,11 @@ const PREVIEW_RENDERERS = {
       preview.content.split("\n").forEach((line) => {
         if (!line.trim()) return;
         const li = document.createElement("li");
-        li.textContent = line;
+        // The backend marks each entry with a folder or file emoji.
+        const isDir = line.startsWith("📁");
+        const name = document.createElement("span");
+        name.textContent = line.replace(/^(?:📁|📄)\s*/u, "");
+        li.append(createLineIcon(isDir ? "folder" : "file"), name);
         ul.appendChild(li);
       });
     }
@@ -362,7 +373,7 @@ async function showPreview(item) {
     if (preview.size > 0) metaParts.push(formatFileSize(preview.size));
     if (preview.modified) metaParts.push(formatDate(preview.modified));
     if (preview.file_type && preview.file_type !== "binary") {
-      metaParts.push(preview.file_type.toUpperCase());
+      metaParts.push(TYPE_LABELS[preview.file_type] ?? preview.file_type);
     }
     previewMeta.textContent = metaParts.join(" · ") || "";
     renderPreviewBody(previewContent, item, preview);
@@ -380,7 +391,7 @@ async function showPreview(item) {
     return;
   }
 
-  previewMeta.textContent = "加载中...";
+  previewMeta.textContent = "加载中…";
   clearChildren(previewContent);
 
   try {

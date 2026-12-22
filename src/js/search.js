@@ -8,41 +8,28 @@ import {
   recentGrid,
   resultsList,
   footerStatus,
+  footerHints,
   clearChildren,
 } from "./dom.js";
 import { state, APP_VERSION } from "./state.js";
+import {
+  iconRef,
+  isIconRef,
+  createIconTile,
+  createLineIcon,
+} from "./icons.js";
 import { getFileIcon, triggerPreview, hidePreview } from "./preview.js";
 
-// System commands helper list
+// System commands. `alias` keeps the English names searchable.
 const SYSTEM_COMMANDS = [
-  {
-    key: "lock",
-    name: "锁定屏幕 (Lock Screen)",
-    desc: "锁定当前的 Windows 会话",
-    badge: "系统",
-  },
-  {
-    key: "sleep",
-    name: "休眠系统 (Sleep)",
-    desc: "使计算机进入低功耗睡眠状态",
-    badge: "系统",
-  },
-  {
-    key: "shutdown",
-    name: "关闭计算机 (Shutdown)",
-    desc: "关闭电源并退出所有应用",
-    badge: "警告",
-  },
-  {
-    key: "restart",
-    name: "重启计算机 (Restart)",
-    desc: "重新启动操作系统",
-    badge: "系统",
-  },
+  { key: "lock", name: "锁定屏幕", alias: "lock screen", desc: "锁定当前的 Windows 会话" },
+  { key: "sleep", name: "休眠系统", alias: "sleep", desc: "使计算机进入低功耗睡眠状态" },
+  { key: "shutdown", name: "关闭计算机", alias: "shutdown", desc: "关闭电源并退出所有应用" },
+  { key: "restart", name: "重启计算机", alias: "restart", desc: "重新启动操作系统" },
 ];
 
 // Helper: generate engine display name from prefix
-function getEngineName(prefix) {
+export function getEngineName(prefix) {
   const knownNames = { g: "Google", b: "百度", bi: "Bing", gh: "GitHub" };
   if (knownNames[prefix]) return knownNames[prefix];
   return prefix.charAt(0).toUpperCase() + prefix.slice(1);
@@ -51,15 +38,17 @@ function getEngineName(prefix) {
 export function renderRecentApps() {
   if (!recentGrid) return;
   clearChildren(recentGrid);
+  homeIndex = -1;
+  if (isHome()) searchInput?.removeAttribute("aria-activedescendant");
+  updateHints();
 
   // Dynamic row slicing based on left column client height
   const leftCol = document.getElementById("results-left-col");
   let maxApps = 8;
   if (leftCol) {
     const colHeight = leftCol.clientHeight;
-    // Threshold is 200px. If clientHeight is less than 200px, limit icons to 1 row (4 apps).
-    // Otherwise show 2 rows (8 apps). Always show at least 1 row (4 apps) as the minimum limit.
-    if (colHeight > 0 && colHeight < 200) {
+    // Two rows of cards (8 apps) need 220px; below that show one row (4 apps).
+    if (colHeight > 0 && colHeight < 220) {
       maxApps = 4;
     }
   }
@@ -77,10 +66,11 @@ export function renderRecentApps() {
     recentGrid.appendChild(emptyDiv);
     return;
   }
-  displayApps.forEach((app) => {
+  displayApps.forEach((app, index) => {
     const card = document.createElement("button");
     card.type = "button";
     card.className = "recent-card";
+    card.id = `recent-card-${index}`;
     card.title = app.target;
     card.setAttribute("aria-label", `打开 ${app.name}`);
     card.setAttribute("data-app-path", app.path);
@@ -97,48 +87,122 @@ export function renderRecentApps() {
   });
 }
 
-const EMOJI_ICON_REGEX =
-  /^[\u{2190}-\u{21FF}\u{1F300}-\u{1FAF8}\u{2600}-\u{27BF}\u{FE00}-\u{FEFF}⚡📂🌐📁🖼️📝💻📦📄🎵🎬]/u;
+// === Home page keyboard selection ===
+// Focus stays in the search box, so typing always works; the arrow keys only
+// move a highlight over the cards. Nothing is highlighted until the first
+// arrow key, so Enter on an untouched home page does nothing.
+const HOME_COLUMNS = 4;
+let homeIndex = -1;
 
-export function createIconElement(iconPath, cssClass) {
-  if (!iconPath || EMOJI_ICON_REGEX.test(iconPath)) {
-    const span = document.createElement("span");
-    span.className = (cssClass || "") + " emoji";
-    span.textContent = iconPath || "📱";
-    span.style.fontSize = cssClass === "recent-icon" ? "26px" : "20px";
-    if (cssClass === "recent-icon") span.style.marginBottom = "8px";
-    return span;
+export function isHome() {
+  return !searchInput?.value.trim();
+}
+
+function selectHomeCard(index) {
+  const cards = recentGrid?.querySelectorAll(".recent-card") ?? [];
+  cards[homeIndex]?.classList.remove("selected");
+  homeIndex = index;
+  const card = cards[index];
+  if (!card) {
+    if (isHome()) searchInput?.removeAttribute("aria-activedescendant");
+    return;
   }
+  card.classList.add("selected");
+  card.scrollIntoView({ block: "nearest" });
+  searchInput?.setAttribute("aria-activedescendant", card.id);
+}
+
+export function clearHomeSelection() {
+  if (homeIndex >= 0) selectHomeCard(-1);
+}
+
+/** Handles an arrow key or Enter on the home page; false if it has no use for it. */
+export function handleHomeKey(key) {
+  const cards = recentGrid?.querySelectorAll(".recent-card") ?? [];
+  if (!cards.length) return false;
+  if (key === "Enter") {
+    if (homeIndex < 0) return false;
+    cards[homeIndex].click();
+    return true;
+  }
+  const step = {
+    ArrowRight: 1,
+    ArrowLeft: -1,
+    ArrowDown: HOME_COLUMNS,
+    ArrowUp: -HOME_COLUMNS,
+  }[key];
+  if (!step) return false;
+  if (homeIndex < 0) {
+    if (step > 0) selectHomeCard(0);
+    return step > 0;
+  }
+  const next = homeIndex + step;
+  if (next >= 0 && next < cards.length) selectHomeCard(next);
+  // Up from the first row goes back to the search box.
+  else if (key === "ArrowUp") selectHomeCard(-1);
+  return true;
+}
+
+// === Footer key hints ===
+const HINTS = {
+  home: [["f", "搜文件"], ["C:\\", "浏览目录"], [">", "系统命令"], ["Esc", "隐藏"]],
+  app: [["↑↓", "选择"], ["Enter", "打开"], ["Esc", "隐藏"]],
+  file: [["↑↓", "选择"], ["Enter", "打开"], ["Shift+Enter", "所在文件夹"]],
+  dir: [["↑↓", "选择"], ["Enter", "进入"], ["Shift+Enter", "所在文件夹"]],
+  folder: [["Enter", "打开"], ["Esc", "隐藏"]],
+  web: [["↑↓", "选择"], ["Enter", "搜索"], ["Esc", "隐藏"]],
+  sys: [["↑↓", "选择"], ["Enter", "执行"], ["Esc", "隐藏"]],
+  empty: [["Esc", "隐藏"]],
+};
+let shownHints = null;
+
+/** Show the keys that work for what is selected right now. */
+export function updateHints() {
+  const selected = state.filteredItems[state.selectedIndex];
+  const kind = isHome() ? "home" : selected?.type ?? "empty";
+  if (kind === shownHints || !footerHints) return;
+  shownHints = kind;
+  footerHints.replaceChildren(
+    ...HINTS[kind].map(([key, label]) => {
+      const hint = document.createElement("span");
+      const badge = document.createElement("kbd");
+      badge.className = "key-badge";
+      badge.textContent = key;
+      hint.append(badge, label);
+      return hint;
+    }),
+  );
+}
+
+let indicatorName = "search";
+function setIndicator(name) {
+  if (name === indicatorName || !searchIndicator) return;
+  indicatorName = name;
+  searchIndicator.replaceChildren(createLineIcon(name));
+}
+
+// `iconPath` is an icon file or an iconRef() name. A file that is missing or
+// not extracted yet shows the generic app tile until icon-ready replaces it.
+export function createIconElement(iconPath, cssClass) {
+  if (!iconPath) return createIconTile(iconRef("app"), cssClass);
+  if (isIconRef(iconPath)) return createIconTile(iconPath, cssClass);
   const img = document.createElement("img");
-  img.className = cssClass || "";
+  img.className = cssClass;
+  img.alt = "";
   img.loading = "lazy";
-  const replaceWithFallbackEmoji = (element, className) => {
-    const fallback = document.createElement("span");
-    fallback.className = (className || "") + " emoji";
-    fallback.textContent = "📦";
-    fallback.style.fontSize = className === "recent-icon" ? "26px" : "20px";
-    if (className === "recent-icon") fallback.style.marginBottom = "8px";
-    if (element.hasAttribute("data-app-path"))
-      fallback.setAttribute(
-        "data-app-path",
-        element.getAttribute("data-app-path"),
-      );
-    if (element.hasAttribute("data-icon-path"))
-      fallback.setAttribute(
-        "data-icon-path",
-        element.getAttribute("data-icon-path"),
-      );
-    if (element.parentElement)
-      element.parentElement.replaceChild(fallback, element);
+  const showFallback = () => {
+    const fallback = createIconTile(iconRef("app"), cssClass);
+    for (const name of ["data-app-path", "data-icon-path"]) {
+      if (img.hasAttribute(name)) fallback.setAttribute(name, img.getAttribute(name));
+    }
+    img.replaceWith(fallback);
   };
-  img.onerror = () => {
-    replaceWithFallbackEmoji(img, cssClass);
-  };
+  img.onerror = showFallback;
   try {
     img.src = convertFileSrc(iconPath);
   } catch (e) {
     console.warn("[FromZero] Icon URL error:", e);
-    setTimeout(() => replaceWithFallbackEmoji(img, cssClass), 0);
+    setTimeout(showFallback, 0);
   }
   return img;
 }
@@ -194,7 +258,7 @@ function fileResult(file) {
   const parent = file.name === "..";
   return {
     type: file.is_dir ? "dir" : "file",
-    title: parent ? ".. (返回上级目录)" : file.name,
+    title: parent ? "返回上级目录" : file.name,
     subtitle: file.path,
     icon: getFileIcon(file),
     badge: file.is_dir
@@ -209,9 +273,9 @@ function appendFallback(query) {
   const url = "https://baidu.com/s?wd=" + encodeURIComponent(query);
   state.filteredItems.push({
     type: "web",
-    title: `在 百度 搜索: "${query}"`,
+    title: `在百度搜索“${query}”`,
     subtitle: url,
-    icon: "🌐",
+    icon: iconRef("web"),
     badge: "搜索",
     data: url,
   });
@@ -234,9 +298,9 @@ async function loadFiles(search) {
     if (command === "list_directory") {
       state.filteredItems = [{
         type: "folder",
-        title: `打开文件夹: "${query}"`,
+        title: `打开文件夹“${query}”`,
         subtitle: String(error),
-        icon: "📂",
+        icon: iconRef("folder"),
         badge: "错误",
         data: query,
       }];
@@ -315,10 +379,12 @@ export function handleSearch({ deferFiles = false } = {}) {
   if (welcomeScreen) welcomeScreen.style.display = empty ? "block" : "none";
   if (resultsList) resultsList.style.display = empty ? "none" : "flex";
   searchInput.setAttribute("aria-expanded", String(!empty));
-  if (searchIndicator) searchIndicator.textContent = "🔍";
+  clearHomeSelection();
+  setIndicator("search");
   if (empty) {
     if (resultsList) clearChildren(resultsList);
     lastRenderedSelectedIndex = -1;
+    updateHints();
     return;
   }
   // The old rows stay until the new results patch them in place, so typing
@@ -333,17 +399,17 @@ export function handleSearch({ deferFiles = false } = {}) {
 async function startSearch(search, deferFiles) {
   const { query } = search;
   if (query.startsWith(">")) {
-    if (searchIndicator) searchIndicator.textContent = "⚡";
+    setIndicator("command");
     const subQuery = query.slice(1).trim().toLowerCase();
     state.filteredItems = SYSTEM_COMMANDS.filter(
       (cmd) =>
-        cmd.key.includes(subQuery) || cmd.name.toLowerCase().includes(subQuery),
+        cmd.alias.includes(subQuery) || cmd.name.includes(subQuery),
     ).map((cmd) => ({
       type: "sys",
       title: cmd.name,
       subtitle: cmd.desc,
-      icon: "⚡",
-      badge: cmd.badge,
+      icon: iconRef(cmd.key),
+      badge: "系统",
       data: cmd.key,
     }));
     renderResults({ reveal: true });
@@ -363,7 +429,7 @@ async function startSearch(search, deferFiles) {
   }
 
   if (/^(?:[\\/]{2}|[a-z]:([\\/]|$))/i.test(query)) {
-    if (searchIndicator) searchIndicator.textContent = "📂";
+    setIndicator("folder");
     let path = query.replace(/\//g, "\\");
     if (/^[a-z]:$/i.test(path)) path += "\\";
     const split = path.lastIndexOf("\\") + 1;
@@ -378,13 +444,13 @@ async function startSearch(search, deferFiles) {
   const prefix = match?.[1].toLowerCase();
   const engine = prefix && state.settings.web_engines?.[prefix];
   if (typeof engine === "string" && engine) {
-    if (searchIndicator) searchIndicator.textContent = "🌐";
+    setIndicator("web");
     const url = engine.replace("{}", encodeURIComponent(match[2]));
     state.filteredItems = [{
       type: "web",
-      title: `在 ${getEngineName(prefix)} 搜索: "${match[2]}"`,
+      title: `在 ${getEngineName(prefix)} 搜索“${match[2]}”`,
       subtitle: url,
-      icon: "🌐",
+      icon: iconRef("web"),
       badge: "网页",
       data: url,
     }];
@@ -424,8 +490,6 @@ async function startSearch(search, deferFiles) {
 /** Tracks last selected DOM index to avoid O(n) classList thrash on hover */
 let lastRenderedSelectedIndex = -1;
 
-const PLAIN_EMOJI_ICONS = new Set(["⚡", "📂", "🌐"]);
-
 function hasRows() {
   return !!resultsList?.firstElementChild?.classList.contains("result-item");
 }
@@ -438,12 +502,6 @@ function iconKey(item) {
 }
 
 function createRowIcon(item) {
-  if (PLAIN_EMOJI_ICONS.has(item.icon)) {
-    const span = document.createElement("span");
-    span.className = "result-icon emoji";
-    span.textContent = item.icon;
-    return span;
-  }
   const icon = createIconElement(item.icon, "result-icon");
   if (item.type === "app" && item.data) {
     icon.setAttribute("data-app-path", item.data.path);
@@ -476,8 +534,12 @@ function createRow(index, slideIn) {
   badge.className = "result-badge";
   const action = document.createElement("span");
   action.className = "result-action";
-  action.textContent = "↵ 打开";
-  row.append(iconWrapper, info, badge, action);
+  // The badge and the action share one cell: the selected row swaps its type
+  // for what Enter does, and no row keeps an empty column for it.
+  const trail = document.createElement("div");
+  trail.className = "result-trail";
+  trail.append(badge, action);
+  row.append(iconWrapper, info, trail);
   return row;
 }
 
@@ -486,13 +548,16 @@ function setText(element, text) {
   if (element.textContent !== value) element.textContent = value;
 }
 
+const ACTIONS = { dir: "进入", web: "搜索", sys: "执行" };
+
 function fillRow(row, item, index) {
   const selected = index === state.selectedIndex;
   row.classList.toggle("selected", selected);
   if (row.getAttribute("aria-selected") !== String(selected)) {
     row.setAttribute("aria-selected", String(selected));
   }
-  const [iconWrapper, info, badge] = row.children;
+  row.classList.toggle("danger", !!item.confirmed);
+  const [iconWrapper, info, trail] = row.children;
   const key = iconKey(item);
   if (iconWrapper.dataset.icon !== key) {
     iconWrapper.dataset.icon = key;
@@ -500,7 +565,11 @@ function fillRow(row, item, index) {
   }
   setText(info.children[0], item.title);
   setText(info.children[1], item.subtitle);
-  setText(badge, item.badge);
+  setText(trail.children[0], item.badge);
+  setText(
+    trail.children[1],
+    `↵ ${item.confirmed ? "确认" : ACTIONS[item.type] ?? "打开"}`,
+  );
 }
 
 // Rows are reused by position. A kept row only has its changed text or icon
@@ -509,19 +578,22 @@ function fillRow(row, item, index) {
 // selection into view for the first render of a query.
 function renderResults({ reveal = false, empty = "无搜索匹配项" } = {}) {
   if (!resultsList) return;
+  updateHints();
   const items = state.filteredItems;
   const first = resultsList.firstElementChild;
   if (!items.length) {
     lastRenderedSelectedIndex = -1;
     searchInput?.removeAttribute("aria-activedescendant");
     if (first?.classList.contains("results-empty") && !first.nextElementSibling) {
-      setText(first, empty);
+      setText(first.lastElementChild, empty);
       return;
     }
     clearChildren(resultsList);
     const placeholder = document.createElement("div");
     placeholder.className = "results-empty";
-    placeholder.textContent = empty;
+    const message = document.createElement("div");
+    message.textContent = empty;
+    placeholder.append(createLineIcon("search"), message);
     resultsList.appendChild(placeholder);
     return;
   }
@@ -579,6 +651,7 @@ export function updateSelectionVisual() {
       searchInput.setAttribute("aria-activedescendant", items[next].id);
   }
   lastRenderedSelectedIndex = next;
+  updateHints();
 
   const selected = state.filteredItems[state.selectedIndex];
   if (selected && (selected.type === "file" || selected.type === "dir")) {
@@ -614,7 +687,9 @@ export async function executeItemAction(item) {
       if (item.data === "shutdown" || item.data === "restart") {
         if (!item.confirmed) {
           item.confirmed = true;
-          item.title = `⚠️ 确认${item.data === "shutdown" ? "关闭计算机" : "重新启动"}？(再次按回车/点击以确认)`;
+          item.title = `确认${item.data === "shutdown" ? "关闭" : "重启"}计算机？`;
+          item.subtitle = "再按一次回车或再双击一次确认；未保存的内容会丢失";
+          item.icon = iconRef("warning");
           renderResults();
           return;
         }
