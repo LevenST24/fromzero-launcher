@@ -22,6 +22,7 @@ import {
   panelLayout,
 } from "./dom.js";
 import { state, APP_VERSION } from "./state.js";
+import { getEngineName } from "./search.js";
 import {
   glassSettings,
   DEFAULT_GLASS_SETTINGS,
@@ -67,14 +68,24 @@ function formatSliderValue(def, val) {
   return def.precision !== undefined ? val.toFixed(def.precision) : String(val);
 }
 
-// Briefly fade the settings modal so live slider tweaks are visible behind it
-function peekSettingsOverlay() {
+// Paints the part of the track left of the thumb.
+function updateSliderFill(el) {
+  const range = el.max - el.min;
+  el.style.setProperty("--fill", `${range ? ((el.value - el.min) / range) * 100 : 0}%`);
+}
+
+// While a slider moves, everything but its own row clears away, so the change
+// shows on the launcher behind it and the slider can still be read.
+function peekSettingsOverlay(control) {
   if (!settingsOverlay) return;
+  const row = control.closest(".settings-group");
+  settingsOverlay.querySelector(".settings-group.peeking")?.classList.remove("peeking");
+  row?.classList.add("peeking");
   settingsOverlay.classList.add("peek");
   clearTimeout(peekTimer);
   peekTimer = setTimeout(() => {
     settingsOverlay.classList.remove("peek");
-  }, 1200);
+  }, 900);
 }
 
 function initSliderListeners() {
@@ -92,7 +103,8 @@ function initSliderListeners() {
       } else {
         applyVisualSettings(readSlidersState());
       }
-      peekSettingsOverlay();
+      updateSliderFill(el);
+      peekSettingsOverlay(el);
     });
   });
 
@@ -101,7 +113,7 @@ function initSliderListeners() {
   if (bevelEl) {
     bevelEl.addEventListener("change", () => {
       applyVisualSettings(readSlidersState());
-      peekSettingsOverlay();
+      peekSettingsOverlay(bevelEl);
     });
   }
 }
@@ -126,6 +138,7 @@ function syncSlidersToConfig(config) {
     if (!el) return;
     const val = config[def.key] ?? DEFAULT_GLASS_SETTINGS[def.key];
     el.value = val;
+    updateSliderFill(el);
     const valEl = document.getElementById(def.valId);
     if (valEl) valEl.textContent = formatSliderValue(def, val);
   });
@@ -179,6 +192,29 @@ function parseCustomDirsInput() {
     .filter(Boolean);
 }
 
+function fillEngineList() {
+  const list = document.getElementById("engine-list");
+  if (!list) return;
+  const engines = Object.keys(state.settings.web_engines || {}).sort();
+  list.replaceChildren(
+    ...engines.map((prefix) => {
+      const item = document.createElement("span");
+      const key = document.createElement("kbd");
+      key.className = "key-badge";
+      key.textContent = prefix;
+      item.append(key, getEngineName(prefix));
+      return item;
+    }),
+  );
+}
+
+function showSettingsError(message) {
+  const el = document.getElementById("settings-error");
+  if (!el) return;
+  el.textContent = message;
+  el.title = message;
+}
+
 export function openSettings() {
   previouslyFocusedElement = document.activeElement;
   switchTab("general");
@@ -193,6 +229,8 @@ export function openSettings() {
   if (autostartToggle)
     autostartToggle.checked = state.settings.autostart || false;
   fillCustomDirsInput();
+  fillEngineList();
+  showSettingsError("");
 
   // Back up settings in case of user cancel
   backupGlassSettings = { ...glassSettings };
@@ -211,13 +249,14 @@ export function closeSettings() {
   }
   isRecording = false;
   if (recordBtn) {
-    recordBtn.textContent = "录制组合键";
+    recordBtn.textContent = "录制";
     recordBtn.className = "record-btn";
   }
 
   // Restore backed up visual parameters if canceled
   if (backupGlassSettings) {
     applyVisualSettings(backupGlassSettings);
+    applyTheme(state.settings.theme || "dark");
     backupGlassSettings = null;
   }
 
@@ -236,6 +275,7 @@ function resetToDefaults() {
   currentShortcut = "Ctrl+Alt+Space";
   if (shortcutDisplay) shortcutDisplay.textContent = currentShortcut;
   if (themeSelect) themeSelect.value = "dark";
+  applyTheme("dark");
   if (autostartToggle) autostartToggle.checked = false;
 
   syncSlidersToConfig(DEFAULT_GLASS_SETTINGS);
@@ -277,7 +317,7 @@ async function saveSettingsConfig() {
     console.error("[FromZero] Save settings error:", error);
     if (footerStatus)
       footerStatus.textContent = `${APP_VERSION} · 保存设置失败: ${error}`;
-    alert("保存设置失败: " + error);
+    showSettingsError(`保存失败：${error}`);
   }
 }
 
@@ -285,7 +325,7 @@ function toggleRecordingShortcut() {
   isRecording = !isRecording;
   if (isRecording) {
     if (recordBtn) {
-      recordBtn.textContent = "请按下按键...";
+      recordBtn.textContent = "请按键…";
       recordBtn.classList.add("recording");
     }
     // Blur any focused element so keyboard events reach window/document reliably
@@ -294,7 +334,7 @@ function toggleRecordingShortcut() {
     }
   } else {
     if (recordBtn) {
-      recordBtn.textContent = "录制组合键";
+      recordBtn.textContent = "录制";
       recordBtn.classList.remove("recording");
     }
   }
@@ -319,7 +359,7 @@ function recordShortcut(e) {
     !isFunctionKey
   ) {
     if (shortcutDisplay)
-      shortcutDisplay.textContent = "请使用 Ctrl/Alt/Win 组合，或 F1-F24";
+      shortcutDisplay.textContent = "需含 Ctrl/Alt/Win";
     return;
   }
 
@@ -368,13 +408,13 @@ export function initSettingsUI() {
   const tabs = [tabBtnGeneral, tabBtnGlass, tabBtnLayout].filter(Boolean);
   tabs.forEach((tab, index) => {
     tab.addEventListener("keydown", (event) => {
-      if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key))
+      if (!["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key))
         return;
       event.preventDefault();
       let nextIndex = index;
       if (event.key === "Home") nextIndex = 0;
       else if (event.key === "End") nextIndex = tabs.length - 1;
-      else if (event.key === "ArrowRight") nextIndex = (index + 1) % tabs.length;
+      else if (event.key === "ArrowDown") nextIndex = (index + 1) % tabs.length;
       else nextIndex = (index - 1 + tabs.length) % tabs.length;
 
       const nextTab = tabs[nextIndex];
@@ -383,6 +423,10 @@ export function initSettingsUI() {
       nextTab.focus();
     });
   });
+
+  // The theme previews at once; closing without saving puts the old one back.
+  if (themeSelect)
+    themeSelect.addEventListener("change", () => applyTheme(themeSelect.value));
 
   if (recordBtn) recordBtn.addEventListener("click", toggleRecordingShortcut);
 
