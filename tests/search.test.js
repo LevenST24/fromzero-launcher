@@ -37,6 +37,8 @@ async function launcher(t, { delayScan = false } = {}) {
     window.calls = [];
     window.pending = [];
     window.listeners = {};
+    window.iconPaths = {};
+    window.iconFiles = {};
     const invoke = async (cmd, args) => {
       calls.push({ cmd, ...args });
       if (cmd === "get_settings") return { web_engines: { g: "https://example.org/?q={}" } };
@@ -49,7 +51,9 @@ async function launcher(t, { delayScan = false } = {}) {
           return new Promise((resolve) => pending.push(resolve));
         }
         const names = { w: ["微信", "微信助手", "WPS"], wx: ["微信", "微信助手"] }[args.query];
-        if (names) return names.map((name) => ({ name, path: name + ".lnk", target: name }));
+        if (names) {
+          return names.map((name) => ({ name, path: name + ".lnk", target: name, icon_path: iconPaths[name] }));
+        }
         return [];
       }
       if (["search_files", "list_directory", "read_preview_bytes"].includes(cmd)) {
@@ -63,7 +67,7 @@ async function launcher(t, { delayScan = false } = {}) {
       return {};
     };
     window.__TAURI__ = {
-      core: { invoke, convertFileSrc: () => null },
+      core: { invoke, convertFileSrc: (path) => iconFiles[path] ?? null },
       window: { getCurrentWindow: () => ({ hide: () => invoke("hide") }) },
       event: { listen: async (name, cb) => { listeners[name] = cb; } },
     };
@@ -404,4 +408,35 @@ test("an app list refresh while hidden waits for the next summon", async (t) => 
     window.dispatchEvent(new Event("focus"));
   });
   assert.equal((await calls("search_apps")).length, 2);
+});
+
+test("a late icon replaces the placeholder in a kept row and on the home page", async (t) => {
+  const { page, input } = await launcher(t);
+  const placeholder = (selector) => page.locator(selector).filter({ hasText: "📦" });
+  const loaded = (selector) => page.waitForFunction((selector) => {
+    const icon = document.querySelector(selector);
+    return icon.tagName === "IMG" && icon.naturalWidth > 0;
+  }, selector);
+  await page.evaluate(() => {
+    iconPaths["微信"] = "wx.png";
+    listeners["apps-updated"]({
+      payload: [{ name: "微信", path: "微信.lnk", target: "微信", icon_path: "wx.png" }],
+    });
+  });
+  await placeholder(".recent-icon").waitFor();
+  await input.fill("wx");
+  await placeholder(".result-icon").waitFor();
+  await page.evaluate(() => { window.row = document.querySelector(".result-item"); });
+  await input.fill("w");
+  assert.equal(await placeholder(".result-icon").count(), 1);
+
+  await page.evaluate(() => {
+    const canvas = document.createElement("canvas");
+    iconFiles["wx.png"] = canvas.toDataURL();
+    listeners["icon-ready"]({ payload: "微信.lnk" });
+  });
+  await loaded(".result-icon");
+  assert.equal(await page.evaluate(() => row === document.querySelector(".result-item")), true);
+  await input.fill("");
+  await loaded(".recent-icon");
 });

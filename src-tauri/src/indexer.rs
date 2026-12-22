@@ -3,8 +3,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::thread;
+use std::time::Duration;
 use tauri::Manager;
 use tauri::{AppHandle, Emitter};
 
@@ -604,28 +605,31 @@ struct IconExtractionItem {
     path: String,
 }
 
+/// One file may sit on a sleeping disk or wait for a virus scan. Only this much
+/// silence means the icon helper is stuck.
+const ICON_STALL: Duration = Duration::from_secs(60);
+
+/// Icons that are not cached yet. Recently used apps come first, because the
+/// home page is already showing them.
+fn missing_icons(apps: &[AppItem], recent: &[String]) -> Vec<IconExtractionItem> {
+    let mut items: Vec<_> = apps
+        .iter()
+        // Only files have an icon to extract (folders make PowerShell throw).
+        .filter(|app| !Path::new(&app.icon_path).exists() && Path::new(&app.target).is_file())
+        .map(|app| IconExtractionItem {
+            target: app.target.clone(),
+            icon_path: app.icon_path.clone(),
+            path: app.path.clone(),
+        })
+        .collect();
+    items.sort_by_key(|item| !recent.contains(&item.path));
+    items
+}
+
 pub fn trigger_icon_extraction(app_handle: AppHandle, apps: Arc<[AppItem]>, start: usize) {
     thread::spawn(move || {
-        let mut items_to_extract = Vec::new();
-        for app in apps.iter().skip(start) {
-            let icon_path = Path::new(&app.icon_path);
-            if icon_path.exists() {
-                continue; // Already cached
-            }
-
-            let target_path = &app.target;
-            let path = Path::new(target_path);
-            if !path.is_file() {
-                continue; // Only extract icons from files (skip folders to avoid PowerShell exceptions)
-            }
-
-            items_to_extract.push(IconExtractionItem {
-                target: app.target.clone(),
-                icon_path: app.icon_path.clone(),
-                path: app.path.clone(),
-            });
-        }
-
+        let recent = crate::settings::load_settings(&app_handle).recent_apps;
+        let items_to_extract = missing_icons(apps.get(start..).unwrap_or_default(), &recent);
         if items_to_extract.is_empty() {
             return;
         }
@@ -685,18 +689,18 @@ public class IconExtractor {
                 #[cfg(target_os = "windows")]
                 cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
 
-                if let Ok(output) =
-                    run_command_with_timeout(cmd, std::time::Duration::from_secs(15))
-                {
-                    let out_str = String::from_utf8_lossy(&output.stdout);
-                    for line in out_str.lines() {
-                        let trimmed = line.trim();
-                        if !trimmed.is_empty() {
-                            let _ = app_handle.emit("icon-ready", trimmed.to_string());
-                            // Pacing: Sleep 15ms between events to prevent choking the frontend JS thread with a massive sudden flood
-                            std::thread::sleep(std::time::Duration::from_millis(15));
-                        }
+                // The page swaps in each icon as soon as its file is written.
+                let paths: HashSet<&str> =
+                    items_to_extract.iter().map(|i| i.path.as_str()).collect();
+                let result = stream_lines(cmd, ICON_STALL, |line| {
+                    if paths.contains(line) {
+                        let _ = app_handle.emit("icon-ready", line);
+                    } else if !line.is_empty() {
+                        eprintln!("[FromZero] Icon extraction: {line}");
                     }
+                });
+                if let Err(e) = result {
+                    eprintln!("[FromZero] Icon extraction stopped early: {e}");
                 }
             }
             // Clean up temporary JSON file
@@ -705,13 +709,43 @@ public class IconExtractor {
     });
 }
 
+/// Run `cmd` and hand over each line as soon as it is printed. The command may
+/// take as long as it needs; it is stopped after `stall` without a new line.
+fn stream_lines(
+    mut cmd: std::process::Command,
+    stall: Duration,
+    mut on_line: impl FnMut(&str),
+) -> std::io::Result<()> {
+    use std::io::{BufRead, BufReader, Error, ErrorKind};
+    use std::process::Stdio;
+
+    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+    let stdout = child.stdout.take().expect("stdout is piped");
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(stdout).split(b'\n').map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                return;
+            }
+        }
+    });
+
+    loop {
+        match rx.recv_timeout(stall) {
+            Ok(line) => on_line(String::from_utf8_lossy(&line).trim()),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return child.wait().map(drop),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                child.kill()?;
+                return Err(Error::new(ErrorKind::TimedOut, "no progress"));
+            }
+        }
+    }
+}
+
 fn run_command_with_timeout(
     mut cmd: std::process::Command,
     timeout: std::time::Duration,
 ) -> std::io::Result<std::process::Output> {
-    use std::sync::mpsc;
-    use std::thread;
-
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
 
@@ -752,6 +786,75 @@ fn run_command_with_timeout(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_icons_skips_cached_and_dead_apps_and_puts_recent_first() {
+        let dir = std::env::temp_dir().join(format!("fz-icons-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str| {
+            let path = dir.join(name);
+            fs::write(&path, b"x").unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let exe = file("app.exe");
+        let mut apps: Vec<AppItem> = ["a", "cached", "b", "dead", "folder", "c"]
+            .iter()
+            .map(|name| make_app_item(name.to_string(), name.to_string(), exe.clone(), &dir))
+            .collect();
+        apps[1].icon_path = file("cached.png");
+        apps[3].target = dir.join("gone.exe").to_string_lossy().into_owned();
+        apps[4].target = dir.to_string_lossy().into_owned();
+
+        let recent = ["c".to_string(), "not installed".to_string()];
+        let paths: Vec<_> = missing_icons(&apps, &recent)
+            .into_iter()
+            .map(|item| item.path)
+            .collect();
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(paths, ["c", "a", "b"]);
+    }
+
+    /// `ping -n 2` waits one second, without a console or a slow shell start.
+    #[cfg(target_os = "windows")]
+    fn printed_by(script: &str, stall: Duration) -> (Vec<(String, Duration)>, std::io::Result<()>) {
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.args(["/d", "/c", script]);
+        let start = std::time::Instant::now();
+        let mut lines = Vec::new();
+        let result = stream_lines(cmd, stall, |line| {
+            lines.push((line.to_string(), start.elapsed()));
+        });
+        (lines, result)
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn a_long_batch_reports_each_line_at_once_and_may_outlast_the_stall_limit() {
+        let step = "ping -n 2 127.0.0.1 >nul";
+        let script = format!("echo a& {step}& echo b& {step}& echo c& {step}& echo d");
+        let (lines, result) = printed_by(&script, Duration::from_millis(2500));
+        assert!(result.is_ok());
+        let texts: Vec<_> = lines.iter().map(|(text, _)| text.as_str()).collect();
+        assert_eq!(texts, ["a", "b", "c", "d"]);
+        // The whole run took longer than the limit, yet "a" did not wait for it.
+        assert!(lines[3].1 > Duration::from_millis(2500), "{lines:?}");
+        assert!(
+            lines[3].1 - lines[0].1 > Duration::from_millis(2000),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn a_stuck_command_is_stopped_and_keeps_what_it_printed() {
+        let start = std::time::Instant::now();
+        let script = "echo a& ping -n 9 127.0.0.1 >nul& echo b";
+        let (lines, result) = printed_by(script, Duration::from_millis(1500));
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].0, "a");
+        assert!(start.elapsed() < Duration::from_secs(6));
+    }
 
     #[test]
     fn shortcut_parser_distinguishes_empty_and_invalid_output() {
