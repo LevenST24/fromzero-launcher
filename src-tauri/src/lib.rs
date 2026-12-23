@@ -18,6 +18,8 @@ mod settings;
 mod shared_frame;
 #[cfg(target_os = "windows")]
 mod shell;
+#[cfg(any(target_os = "windows", test))]
+mod summon;
 #[cfg(target_os = "windows")]
 mod text_size;
 mod usage;

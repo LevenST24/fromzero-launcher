@@ -753,10 +753,15 @@ pub fn hide_if_left(window: tauri::WebviewWindow) {
 fn toggle_window_visibility(window: &tauri::WebviewWindow) {
     let is_visible = window.is_visible().unwrap_or(false);
     let is_focused = window.is_focused().unwrap_or(false);
+    // Shown without the keyboard, it must not stay on top of everything.
+    #[cfg(target_os = "windows")]
+    let is_focused = is_focused || crate::summon::refused();
     if is_visible && is_focused {
         let _ = window.hide();
     } else {
         show_and_focus_window(window);
+        #[cfg(target_os = "windows")]
+        crate::summon::watch(window, is_visible);
     }
 }
 
