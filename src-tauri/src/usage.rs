@@ -75,6 +75,22 @@ impl Usage {
     }
 }
 
+/// For apps whose path has changed.
+impl Usage {
+    pub fn paths(&self) -> impl Iterator<Item = &String> {
+        self.0.keys()
+    }
+
+    /// The app at `old` is now at `new`.
+    pub fn rename(&mut self, old: &str, new: &str, now: u64) {
+        if let Some(launches) = self.0.remove(old) {
+            let count = launches.count_at(now) + self.0.get(new).map_or(0.0, |l| l.count_at(now));
+            self.0
+                .insert(new.to_string(), Launches { count, last: now });
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -106,5 +122,17 @@ mod tests {
         assert_eq!(json, r#"{"C:\\a.lnk":{"count":1.0,"last":5}}"#);
         let read: Usage = serde_json::from_str(&json).unwrap();
         assert_eq!(read.bonus("C:\\a.lnk", 5), 6);
+    }
+
+    #[test]
+    fn a_new_path_takes_over_the_launches() {
+        let mut usage = Usage::default();
+        for path in ["old", "old", "new"] {
+            usage.record(path, 0);
+        }
+        usage.rename("old", "new", 0);
+        assert_eq!((usage.bonus("old", 0), usage.bonus("new", 0)), (0, 12));
+        usage.rename("old", "new", 0);
+        assert_eq!(usage.bonus("new", 0), 12);
     }
 }

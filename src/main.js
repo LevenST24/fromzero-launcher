@@ -158,6 +158,10 @@ async function registerTauriListeners() {
   if (!listen) return;
 
   const subscriptions = [
+    // Some have another path since an update. Their list of apps comes next.
+    listen("recent-apps", (event) => {
+      state.settings.recent_apps = event.payload;
+    }),
     listen("apps-updated", (event) => {
       const newApps = Array.isArray(event.payload) ? event.payload : [];
       console.log(

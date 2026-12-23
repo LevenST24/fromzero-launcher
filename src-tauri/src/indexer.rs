@@ -294,6 +294,37 @@ pub fn keep_libraries(apps: &mut Vec<AppItem>, previous: &[AppItem]) {
     );
 }
 
+/// A path without the numbers of a version: that of a new one is the same.
+fn without_version(path: &str) -> String {
+    let version = |c| matches!(c, '0'..='9' | '.' | '-' | '_' | ' ');
+    path.to_lowercase().replace(version, "")
+}
+
+/// The path of the app that was listed as `old` before, if it has another one
+/// now: a shortcut or a game's link has taken the place of the program itself,
+/// or a new version is in a folder or has a shortcut of its own, as "Blender
+/// 4.5.lnk" after "Blender 4.2.lnk".
+pub fn moved_to<'a>(old: &str, apps: &'a [AppItem]) -> Option<&'a str> {
+    if apps.iter().any(|app| app.path == old) {
+        return None;
+    }
+    let same_program = |app: &&AppItem| app.target.eq_ignore_ascii_case(old);
+    if let Some(app) = apps.iter().find(same_program) {
+        return Some(&app.path);
+    }
+    // The numbers of a link or a packaged app are no version.
+    let is_file = |path: &str| path.get(1..3) == Some(":\\");
+    if !is_file(old) || Path::new(old).exists() {
+        return None;
+    }
+    let name = without_version(old);
+    let mut found = apps
+        .iter()
+        .filter(|app| is_file(&app.path) && without_version(&app.path) == name);
+    let app = found.next()?;
+    found.next().is_none().then_some(&app.path)
+}
+
 fn get_path_hash(input: &str) -> u64 {
     let mut hash: u64 = 0xcbf29ce484222325;
     for byte in input.bytes() {
@@ -886,6 +917,39 @@ mod tests {
             .collect();
         fs::remove_dir_all(&dir).unwrap();
         assert_eq!(paths, ["c", "a", "b"]);
+    }
+
+    #[test]
+    fn an_app_is_recognized_after_an_update_moved_it() {
+        let apps: Vec<_> = [
+            (r"C:\Menu\Blender 4.5.lnk", r"C:\Blender 4.5\blender.exe"),
+            (r"D:\Tools\Everything-1.5.0\Everything.exe", ""),
+            (r"D:\Tools\Python313\python.exe", ""),
+            (r"D:\Tools\Python314\python.exe", ""),
+            ("steam://rungameid/620", r"D:\Steam\Portal 2\portal2.exe"),
+            ("steam://rungameid/400", r"D:\Steam\Portal\hl2.exe"),
+        ]
+        .iter()
+        .map(|(path, target)| {
+            make_app_item("".into(), path.to_string(), target.to_string(), "".as_ref())
+        })
+        .collect();
+        for (old, new) in [
+            (r"C:\Menu\Blender 4.2.lnk", Some(apps[0].path.as_str())),
+            (
+                r"D:\Tools\Everything-1.4.1.1024\Everything.exe",
+                Some(&apps[1].path),
+            ),
+            // The program itself was listed; now the store's link is.
+            (r"d:\steam\portal 2\Portal2.exe", Some(&apps[4].path)),
+            // Still there, one of two, another drive, and another game.
+            (r"D:\Tools\Python313\python.exe", None),
+            (r"D:\Tools\Python312\python.exe", None),
+            (r"E:\Tools\Everything-1.4.1.1024\Everything.exe", None),
+            ("steam://rungameid/70", None),
+        ] {
+            assert_eq!(moved_to(old, &apps), new, "{old}");
+        }
     }
 
     #[test]
