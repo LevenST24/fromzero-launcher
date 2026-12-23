@@ -5,7 +5,7 @@ use crate::usage::{self, Usage};
 use crate::walk::Walk;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -678,6 +678,14 @@ pub fn shortcut_status(state: State<'_, AppState>) -> ShortcutStatus {
     status.clone()
 }
 
+/// Whether the settings wait for the user to press a new hotkey.
+static RECORDING: AtomicBool = AtomicBool::new(false);
+
+#[tauri::command]
+pub fn record_shortcut(on: bool) {
+    RECORDING.store(on, Ordering::Relaxed);
+}
+
 impl ShortcutStatus {
     /// What to do about a hotkey that does not work, for the tray icon.
     pub fn tray_tooltip(&self) -> String {
@@ -769,12 +777,20 @@ fn register_shortcut_internal(app_handle: &AppHandle, shortcut_str: &str) -> Res
     // raised when it simply wasn't registered.
     let _ = app_handle.global_shortcut().unregister(shortcut);
 
+    let name = shortcut_str.to_string();
     match app_handle
         .global_shortcut()
         .on_shortcut(shortcut, move |app, _shortcut, event| {
             if let tauri_plugin_global_shortcut::ShortcutState::Pressed = event.state {
                 if let Some(window) = app.get_webview_window("main") {
-                    toggle_window_visibility(&window);
+                    // A registered hotkey never reaches the page as a key.
+                    // Pressed for a recording, it must not hide the launcher.
+                    let recording = RECORDING.load(Ordering::Relaxed);
+                    if recording && window.is_focused().unwrap_or(false) {
+                        let _ = window.emit("shortcut-pressed", &name);
+                    } else {
+                        toggle_window_visibility(&window);
+                    }
                 }
             }
         }) {
@@ -790,7 +806,7 @@ fn register_shortcut_internal(app_handle: &AppHandle, shortcut_str: &str) -> Res
                 "[FromZero] ✗ Failed to register shortcut '{}': {}",
                 shortcut_str, e
             );
-            Err(format!("快捷键 '{}' 注册失败: {}", shortcut_str, e))
+            Err(format!("{shortcut_str} 被占用，请换一个"))
         }
     }
 }

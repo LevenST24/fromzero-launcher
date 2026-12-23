@@ -878,6 +878,23 @@ test("recorded hotkeys have the names Windows registers", async (t) => {
   assert.equal(await shown.textContent(), "F9");
 });
 
+test("the hotkey in use can be recorded again", async (t) => {
+  const { page, calls } = await launcher(t);
+  await page.locator("#settings-toggle").click();
+  const shown = page.locator("#shortcut-display");
+  const press = () => page.evaluate(() => listeners["shortcut-pressed"]({ payload: "Alt+Space" }));
+  await press();
+  assert.equal(await shown.textContent(), "Ctrl+Alt+Space");
+  await page.locator("#record-btn").click();
+  await press();
+  assert.equal(await shown.textContent(), "Alt+Space");
+  assert.equal(await page.locator("#record-btn").textContent(), "录制");
+  // Closing the settings stops the recording too.
+  await page.locator("#record-btn").click();
+  await page.locator("#settings-cancel").click();
+  assert.deepEqual((await calls("record_shortcut")).map((c) => c.on), [true, false, true, false]);
+});
+
 test("the system theme follows Windows until another one is chosen", async (t) => {
   const { page, calls } = await launcher(t);
   const theme = () => page.locator("html").getAttribute("data-theme");
