@@ -1092,12 +1092,23 @@ pub fn is_link(metadata: &std::fs::Metadata) -> bool {
     metadata.file_type().is_symlink()
 }
 
+/// Folders, and links to them: what was moved to another drive with a junction
+/// is still a folder to the user, and to Explorer. Does not look where the link
+/// leads, which can take long.
+pub fn is_folder(kind: std::fs::FileType) -> bool {
+    #[cfg(target_os = "windows")]
+    let link = std::os::windows::fs::FileTypeExt::is_symlink_dir(&kind);
+    #[cfg(not(target_os = "windows"))]
+    let link = false;
+    kind.is_dir() || link
+}
+
 fn file_item_from_meta(
     name: String,
     path: std::path::PathBuf,
     metadata: &std::fs::Metadata,
 ) -> FileItem {
-    let is_dir = metadata.is_dir();
+    let is_dir = is_folder(metadata.file_type());
     let size = if is_dir { 0 } else { metadata.len() };
     let extension = if is_dir {
         String::new()
@@ -1274,7 +1285,8 @@ fn list_directory_sync(
         } else {
             2 - u8::from(lower.starts_with(&search_lower))
         };
-        let key = (rank, !metadata.is_dir(), Name::new(&name), position);
+        let is_file = !is_folder(metadata.file_type());
+        let key = (rank, is_file, Name::new(&name), position);
         if page.len() == MAX_LISTED {
             more += 1;
             if page.last_key_value().is_some_and(|(last, _)| key >= *last) {
@@ -2134,6 +2146,7 @@ mod tests {
         let target = dir.0.join("real");
         std::fs::create_dir(&target).unwrap();
         std::fs::write(target.join("Match.txt"), b"x").unwrap();
+        std::fs::write(dir.0.join("a.txt"), b"x").unwrap();
         // Junctions need no privileges, unlike symbolic links.
         let created = std::process::Command::new("cmd")
             .args(["/C", "mklink", "/J"])
@@ -2148,9 +2161,16 @@ mod tests {
             .files;
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].name, "link");
+        // A folder like any other, before the files.
+        assert!(listed[0].is_dir);
+        let listed = list_directory_sync(dir.0.to_str().unwrap(), "", &token).unwrap();
+        let names: Vec<_> = listed.files.iter().map(|item| &*item.name).collect();
+        assert_eq!(names, ["..", "link", "real", "a.txt"]);
+        let inside = list_directory_sync(&listed.files[1].path, "match", &token).unwrap();
+        assert_eq!(inside.files[0].name, "Match.txt");
         let preview =
             crate::preview::build_preview(&dir.0, &|entry| visible_entry(entry).is_none()).unwrap();
-        assert!(preview.content.lines().any(|line| line.ends_with(" link")));
+        assert!(preview.content.lines().any(|line| line == "📁 link"));
         let walk = Walk::start(vec![dir.0.clone()], Duration::from_secs(10));
         let (found, _) = walk.search("match", 9, true, || false);
         assert_eq!(found.len(), 1);
