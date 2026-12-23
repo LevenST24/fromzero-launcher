@@ -65,6 +65,22 @@ pub fn open(target: &str, directory: Option<&Path>) -> Result<()> {
     unsafe { ShellExecuteExW(&mut info) }
 }
 
+/// Opens the folder that holds `item` in Explorer, with the item selected.
+pub fn show_in_folder(item: &Path) -> Result<()> {
+    use windows::Win32::UI::Shell::{SHOpenFolderAndSelectItems, SHParseDisplayName};
+
+    let _com = ComApartment::enter();
+    let name = wide(item);
+    let mut id = std::ptr::null_mut();
+    // SAFETY: `name` is NUL-terminated; the id is freed once, after its use.
+    unsafe {
+        SHParseDisplayName(PCWSTR(name.as_ptr()), None::<&IBindCtx>, &mut id, 0, None)?;
+        let result = SHOpenFolderAndSelectItems(id, None, 0);
+        CoTaskMemFree(Some(id.cast()));
+        result
+    }
+}
+
 /// Yields CPU, disk and memory to everything else until dropped.
 pub struct BackgroundPriority(bool);
 
@@ -472,6 +488,8 @@ mod tests {
                 .unwrap();
             open(lnk.to_str().unwrap(), None).unwrap();
         }
+
+        assert!(show_in_folder(&dir.join("missing")).is_err());
 
         std::fs::write(dir.join("broken.lnk"), b"x").unwrap();
         assert!(reader.read(&dir.join("broken.lnk")).is_err());

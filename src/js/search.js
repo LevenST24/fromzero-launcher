@@ -149,6 +149,7 @@ const HINTS = {
   app: [["↑↓", "选择"], ["Enter", "打开"], ["Esc", "隐藏"]],
   file: [["↑↓", "选择"], ["Enter", "打开"], ["Shift+Enter", "所在文件夹"]],
   dir: [["↑↓", "选择"], ["Enter", "进入"], ["Shift+Enter", "所在文件夹"]],
+  up: [["↑↓", "选择"], ["Enter", "返回"], ["Shift+Enter", "打开此文件夹"]],
   folder: [["Enter", "打开"], ["Esc", "隐藏"]],
   web: [["↑↓", "选择"], ["Enter", "搜索"], ["Esc", "隐藏"]],
   sys: [["↑↓", "选择"], ["Enter", "执行"], ["Esc", "隐藏"]],
@@ -159,7 +160,9 @@ let shownHints = null;
 /** Show the keys that work for what is selected right now. */
 export function updateHints() {
   const selected = state.filteredItems[state.selectedIndex];
-  const kind = isHome() ? "home" : selected?.type ?? "empty";
+  const kind = isHome()
+    ? "home"
+    : selected?.data?.name === ".." ? "up" : selected?.type ?? "empty";
   if (kind === shownHints || !footerHints) return;
   shownHints = kind;
   footerHints.replaceChildren(
@@ -764,6 +767,20 @@ export async function executeItemAction(item) {
   } finally {
     executing = false;
     if (launched) void bumpRecentApp(launched);
+  }
+}
+
+/** Shift+Enter: the file or folder in Explorer; on ".." the folder shown here. */
+export async function showInExplorer(item) {
+  try {
+    if (item.data.name === "..") {
+      await invoke("open_folder", { path: state.currentDirPath });
+    } else {
+      await invoke("show_in_folder", { path: item.data.path });
+    }
+  } catch (error) {
+    if (footerStatus)
+      footerStatus.textContent = `${APP_VERSION} · 打开失败: ${error}`;
   }
 }
 

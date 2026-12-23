@@ -184,6 +184,7 @@ pub fn run() {
             commands::search_apps,
             commands::launch_app,
             commands::open_folder,
+            commands::show_in_folder,
             commands::open_search,
             commands::execute_sys_command,
             commands::debug_log,

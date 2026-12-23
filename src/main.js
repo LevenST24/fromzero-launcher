@@ -28,6 +28,7 @@ import {
   createIconElement,
   updateSelectionVisual,
   executeItemAction,
+  showInExplorer,
   isHome,
   handleHomeKey,
   clearHomeSelection,
@@ -256,16 +257,7 @@ async function handleGlobalKeys(e) {
       selected &&
       (selected.type === "file" || selected.type === "dir")
     ) {
-      // Open parent directory in Explorer
-      const filePath = selected.data.path;
-      const parentDir = filePath.slice(0, filePath.lastIndexOf("\\") + 1);
-      if (parentDir) {
-        try {
-          await invoke("open_folder", { path: parentDir });
-        } catch (err) {
-          console.warn(err);
-        }
-      }
+      await showInExplorer(selected);
       return;
     }
     if (state.filteredItems.length > 0 && selected) {

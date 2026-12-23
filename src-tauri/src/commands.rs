@@ -447,6 +447,21 @@ pub async fn open_folder(path: String) -> Result<(), String> {
     .map_err(|e| format!("Open thread failed: {}", e))?
 }
 
+/// Opens Explorer on the folder of a file or folder, with that one selected.
+#[tauri::command]
+pub async fn show_in_folder(path: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let path = crate::preview::resolve_preview_path(&path, &is_safe_path)?;
+        let path = clean_path_str(path.to_string_lossy().into_owned());
+        #[cfg(target_os = "windows")]
+        return crate::shell::show_in_folder(path.as_ref()).map_err(|e| e.message());
+        #[cfg(not(target_os = "windows"))]
+        shell_open(&path, None)
+    })
+    .await
+    .map_err(|e| format!("Open thread failed: {}", e))?
+}
+
 #[tauri::command]
 pub async fn open_search(url: String) -> Result<(), String> {
     // Security restriction: Only allow standard HTTP/HTTPS schemes to prevent protocol handler abuses
