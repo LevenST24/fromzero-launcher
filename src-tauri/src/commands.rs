@@ -192,21 +192,26 @@ pub fn update_settings(
     Ok(settings)
 }
 
-#[tauri::command]
+/// Not on the UI thread: this writes two files just when the program that was
+/// opened keeps the disk busy, and the hotkey would have to wait for that.
+#[tauri::command(async)]
 pub fn bump_recent_app(
     app_handle: AppHandle,
     state: State<'_, AppState>,
     path: String,
 ) -> Result<Settings, String> {
-    {
+    // Also keeps the writes of two launches in order.
+    let _guard = state.settings_lock.lock().map_err(|e| e.to_string())?;
+    let usage = {
         let mut usage = state.usage.lock().unwrap_or_else(|e| e.into_inner());
         usage.record(&path, usage::now());
-        if let Err(e) = usage.save(&app_handle) {
-            eprintln!("[FromZero] Failed to save app usage: {e}");
-        }
+        // Searches wait for the lock, so not to be held while writing.
+        usage.clone()
+    };
+    if let Err(e) = usage.save(&app_handle) {
+        eprintln!("[FromZero] Failed to save app usage: {e}");
     }
 
-    let _guard = state.settings_lock.lock().map_err(|e| e.to_string())?;
     let mut settings = settings::load_settings(&app_handle);
 
     // Update chronological recent apps list (bump existing app to front)
@@ -1530,9 +1535,13 @@ fn is_known_app(state: &AppState, path_clean: &str) -> bool {
         let index = state.apps.lock().unwrap_or_else(|e| e.into_inner());
         Arc::clone(&index.items)
     };
-    let resolve = |path: &str| match std::path::Path::new(path).canonicalize() {
-        Ok(full) => clean_path_str(full.to_string_lossy().to_string()),
-        Err(_) => clean_path_str(path.to_string()),
+    let resolve = |path: &str| {
+        // One on a computer that is off would hold up every other for a long time.
+        let full = (!indexer::on_network(path)).then(|| std::path::Path::new(path).canonicalize());
+        match full {
+            Some(Ok(full)) => clean_path_str(full.to_string_lossy().to_string()),
+            _ => clean_path_str(path.to_string()),
+        }
     };
     apps.iter().any(|app| {
         resolve(&app.path).eq_ignore_ascii_case(path_clean)
