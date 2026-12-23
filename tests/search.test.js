@@ -42,6 +42,7 @@ async function launcher(t, { delayScan = false, shortcut = {}, status = "已成�
     window.iconFiles = {};
     const invoke = async (cmd, args) => {
       calls.push({ cmd, ...args });
+      if (window.failures?.[cmd]) throw window.failures[cmd];
       if (cmd === "get_settings") return { web_engines: { g: "https://example.org/?q={}" } };
       if (cmd === "shortcut_status") return window.shortcut;
       if (cmd === "glass_backend") return "native";
@@ -199,7 +200,21 @@ test("directory filtering keeps the drive root and ignores unrelated app refresh
   await page.evaluate(() => listeners["apps-updated"]({ payload: [] }));
   await resolve([file("document.txt")]);
   assert.deepEqual(await calls("list_directory"), [{ cmd: "list_directory", path: "C:\\", searchTerm: "doc" }]);
-  assert.equal((await calls("open_folder"))[0].path, "C:\\");
+  assert.equal((await calls("show_in_folder"))[0].path, "C:\\document.txt");
+});
+
+test("Shift+Enter on the parent row opens the folder shown; a failure is told", async (t) => {
+  const { page, input, calls, resolve } = await launcher(t);
+  await input.fill("D:\\Foo\\");
+  await page.clock.runFor(180);
+  await resolve([{ name: "..", path: "D:\\", is_dir: true }, file("a.txt")]);
+  await page.locator("#footer-hints", { hasText: "打开此文件夹" }).waitFor();
+  await input.press("Shift+Enter");
+  assert.deepEqual(await calls("open_folder"), [{ cmd: "open_folder", path: "D:\\Foo\\" }]);
+  await page.evaluate(() => { window.failures = { show_in_folder: "文件不存在" }; });
+  await input.press("ArrowDown");
+  await input.press("Shift+Enter");
+  await page.locator("#footer-status", { hasText: "打开失败: 文件不存在" }).waitFor();
 });
 
 test("a delayed PDF cannot replace the next file's preview", async (t) => {
