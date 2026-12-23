@@ -32,6 +32,7 @@ import {
   handleHomeKey,
   clearHomeSelection,
 } from "./js/search.js";
+import { pausePreview } from "./js/preview.js";
 import {
   applyTheme,
   openSettings,
@@ -87,6 +88,7 @@ function bindCoreUiEvents() {
     // Focusing the embedded PDF can blur the top-level window too.
     if (document.hasFocus()) return;
     suspendSearch();
+    pausePreview();
     clearHomeSelection();
   });
   window.addEventListener("pagehide", cancelSearch);
