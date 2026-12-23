@@ -283,6 +283,7 @@ fn refresh_apps(app: AppHandle, menu: Option<Arc<[AppItem]>>, quiet: bool, libra
         if changed {
             let items = publish_apps(&state, &apps);
             let _ = app.emit("apps-updated", &apps);
+            indexer::remove_old_icons(&app, &apps);
             indexer::trigger_icon_extraction(app.clone(), items, menu.map_or(0, |m| m.len()));
         }
     });

@@ -218,8 +218,9 @@ pub fn packaged_apps() -> Result<Vec<(String, String)>> {
     Ok(apps)
 }
 
-/// Saves the tile icon of the packaged app at `path` ("shell:AppsFolder\\id").
-pub fn save_packaged_icon(
+/// Saves the shell's own picture for `path`: a file, or a packaged app as
+/// "shell:AppsFolder\\id".
+pub fn save_shell_icon(
     _com: &ComApartment,
     path: &str,
     png: &Path,
@@ -250,6 +251,42 @@ fn straight_alpha(mut rgba: Vec<u8>) -> Vec<u8> {
     rgba
 }
 
+impl ShortcutReader {
+    /// The file and the number of the icon that the shortcut itself names, as
+    /// those of web apps and of programs behind an updater do.
+    fn own_icon(&mut self, path: &Path) -> Option<(String, i32)> {
+        let name = wide(path);
+        let mut index = 0;
+        self.buf[0] = 0;
+        // SAFETY: as in `read`.
+        unsafe {
+            self.file.Load(PCWSTR(name.as_ptr()), STGM_READ).ok()?;
+            self.link.GetIconLocation(&mut self.buf, &mut index).ok()?;
+        }
+        let file = until_nul(&self.buf);
+        (!file.is_empty()).then(|| (crate::commands::expand_variables(file), index))
+    }
+
+    /// Saves the icon that Windows shows for a shortcut to `target`.
+    pub fn save_icon(
+        &mut self,
+        path: &Path,
+        target: &Path,
+        png: &Path,
+    ) -> std::result::Result<(), String> {
+        if let Some((file, index)) = self.own_icon(path) {
+            if save_icon_number(Path::new(&file), Some(index), png).is_ok() {
+                return Ok(());
+            }
+        }
+        // To something that is not a file, such as the Control Panel.
+        if path == target && save_shell_icon(&self._com, &path.to_string_lossy(), png).is_ok() {
+            return Ok(());
+        }
+        save_icon(&self._com, target, png)
+    }
+}
+
 struct Icon(HICON);
 
 impl Drop for Icon {
@@ -270,8 +307,10 @@ impl Drop for Bitmap {
     }
 }
 
-/// The file's own icon at 256 px, or else the one Windows associates with it.
-fn load_icon(path: &Path) -> Option<Icon> {
+/// The icon of that number in the file at 256 px; a negative one is a resource
+/// id. Without a number the first, or else the one Windows associates with the
+/// file.
+fn load_icon(path: &Path, number: Option<i32>) -> Option<Icon> {
     let name = wide(path);
     if name.len() > MAX_PATH {
         return None;
@@ -283,9 +322,20 @@ fn load_icon(path: &Path) -> Option<Icon> {
     // types ExtractAssociatedIconW's as 128 long, but it is an in/out path
     // that Windows treats as MAX_PATH long.
     unsafe {
-        let n = PrivateExtractIconsW(&buf, 0, 256, 256, Some(&mut icons), None, 0);
+        let n = PrivateExtractIconsW(
+            &buf,
+            number.unwrap_or(0),
+            256,
+            256,
+            Some(&mut icons),
+            None,
+            0,
+        );
         if n > 0 && n != u32::MAX && !icons[0].is_invalid() {
             return Some(Icon(icons[0]));
+        }
+        if number.is_some() {
+            return None;
         }
         let mut index = 0u16;
         let icon = ExtractAssociatedIconW(
@@ -360,11 +410,19 @@ fn to_rgba(mut color: Vec<u8>, mask: Option<&[u8]>) -> Vec<u8> {
 /// complete. Icons of files like .msc and .url come from shell handlers, which
 /// need COM; without it Windows returns a blank page.
 pub fn save_icon(_com: &ComApartment, file: &Path, png: &Path) -> std::result::Result<(), String> {
+    save_icon_number(file, None, png)
+}
+
+fn save_icon_number(
+    file: &Path,
+    number: Option<i32>,
+    png: &Path,
+) -> std::result::Result<(), String> {
     // Windows has a generic icon even for files that do not exist.
     if !file.is_file() {
         return Err("no such file".into());
     }
-    let icon = load_icon(file).ok_or("no icon")?;
+    let icon = load_icon(file, number).ok_or("no icon")?;
     let mut info = ICONINFO::default();
     // SAFETY: the icon is alive; the bitmaps are freed by `Bitmap`.
     unsafe { GetIconInfo(icon.0, &mut info) }.map_err(|e| e.to_string())?;
@@ -464,11 +522,11 @@ mod tests {
             .all(|(name, id)| !name.is_empty() && id.contains('!')));
         let png = std::env::temp_dir().join(format!("fz-tile-{}.png", std::process::id()));
         let com = ComApartment::enter();
-        save_packaged_icon(&com, &format!("shell:AppsFolder\\{}", apps[0].1), &png).unwrap();
+        save_shell_icon(&com, &format!("shell:AppsFolder\\{}", apps[0].1), &png).unwrap();
         let bytes = std::fs::read(&png).unwrap();
         std::fs::remove_file(&png).unwrap();
         assert_eq!(&bytes[1..4], b"PNG");
-        assert!(save_packaged_icon(&com, "shell:AppsFolder\\none!App", &png).is_err());
+        assert!(save_shell_icon(&com, "shell:AppsFolder\\none!App", &png).is_err());
     }
 
     #[test]
@@ -526,6 +584,46 @@ mod tests {
         save_icon(&com, &text, &dir.join("text.png")).unwrap();
         assert!(save_icon(&com, &dir.join("missing.exe"), &dir.join("no.png")).is_err());
         assert!(!dir.join("no.png").exists());
+
+        // A shortcut's own icon wins over its target's.
+        let shell32 = Path::new(&target).with_file_name("shell32.dll");
+        let picture = |number: i32| {
+            let png = dir.join(format!("{number}.png"));
+            save_icon_number(&shell32, Some(number), &png).unwrap();
+            std::fs::read(&png).unwrap()
+        };
+        // The folder there is the fourth icon and has the id 4.
+        let folder = picture(-4);
+        assert!(folder == picture(3) && folder != picture(0));
+        let lnk = dir.join("web app.lnk");
+        // SAFETY: as above.
+        unsafe {
+            let file = HSTRING::from("%SystemRoot%\\System32\\shell32.dll");
+            reader.link.SetPath(&HSTRING::from(&target)).unwrap();
+            reader.link.SetIconLocation(&file, -4).unwrap();
+            reader
+                .file
+                .Save(&HSTRING::from(lnk.as_path()), true)
+                .unwrap();
+        }
+        let mut save = || {
+            let png = dir.join("lnk.png");
+            reader.save_icon(&lnk, Path::new(&target), &png).unwrap();
+            std::fs::read(&png).unwrap()
+        };
+        assert!(save() == folder);
+        // One that is gone leaves the target's.
+        // SAFETY: as above.
+        unsafe {
+            let link: IShellLinkW =
+                CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+            link.SetPath(&HSTRING::from(&target)).unwrap();
+            link.SetIconLocation(&HSTRING::from(dir.join("gone.ico").as_path()), 0)
+                .unwrap();
+            let file: IPersistFile = link.cast().unwrap();
+            file.Save(&HSTRING::from(lnk.as_path()), true).unwrap();
+        }
+        assert!(save() == bytes);
         drop(reader);
         std::fs::remove_dir_all(&dir).unwrap();
     }
