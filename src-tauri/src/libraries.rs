@@ -1,25 +1,42 @@
-//! The installed games that Steam itself knows. Many have no shortcut, and the
+//! The installed games that Steam and Epic themselves know. Many have no shortcut, and the
 //! folder of one often has another name than the game.
 
+use serde::Deserialize;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 const STEAM_GAME: &str = "steam://rungameid/";
+const EPIC_GAME: &str = "com.epicgames.launcher://apps/";
 
 pub struct Game {
     pub name: String,
     /// Has the store start the game, like the store's own shortcuts do.
     pub link: String,
     pub folder: PathBuf,
+    /// If the store says which one it is.
+    pub program: Option<PathBuf>,
 }
 
 /// Whether an app is opened through its store rather than through a file.
 pub fn is_link(path: &str) -> bool {
-    path.starts_with(STEAM_GAME)
+    path.starts_with(STEAM_GAME) || path.starts_with(EPIC_GAME)
+}
+
+/// The game that a store's link opens. Epic's shortcuts of earlier years have
+/// only this last part of what stands between "apps/" and "?" today.
+pub fn id(link: &str) -> Option<String> {
+    let link = link.split('?').next().filter(|link| is_link(link))?;
+    let id = link.rsplit('/').next()?.to_lowercase();
+    id.rsplit("%3a").next().map(str::to_string)
 }
 
 pub fn installed() -> Vec<Game> {
-    steam_folder().map_or_else(Vec::new, |folder| steam_games(&folder))
+    let mut games = steam_folder().map_or_else(Vec::new, |folder| steam_games(&folder));
+    if let Some(data) = std::env::var_os("ProgramData") {
+        let launcher = Path::new(&data).join("Epic\\EpicGamesLauncher");
+        games.extend(epic_games(&launcher.join("Data\\Manifests")));
+    }
+    games
 }
 
 #[cfg(target_os = "windows")]
@@ -111,8 +128,57 @@ fn steam_game(manifest: &str, library: &Path) -> Option<Game> {
         name: value("name")?.to_string(),
         link: format!("{STEAM_GAME}{id}"),
         folder,
+        program: None,
     };
     game.folder.is_dir().then_some(game)
+}
+
+/// What Epic keeps about an installed game in a file of its own.
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "PascalCase", default)]
+struct EpicItem {
+    display_name: String,
+    install_location: String,
+    launch_executable: String,
+    app_name: String,
+    main_game_app_name: String,
+    catalog_namespace: String,
+    catalog_item_id: String,
+    app_categories: Vec<String>,
+    #[serde(rename = "bIsIncompleteInstall")]
+    incomplete: bool,
+}
+
+pub fn epic_games(manifests: &Path) -> Vec<Game> {
+    let files = fs::read_dir(manifests).into_iter().flatten().flatten();
+    files
+        .filter(|entry| entry.path().extension().is_some_and(|e| e == "item"))
+        .filter_map(|entry| serde_json::from_slice(&fs::read(entry.path()).ok()?).ok())
+        .filter_map(epic_game)
+        .collect()
+}
+
+fn epic_game(item: EpicItem) -> Option<Game> {
+    // Extra content has a file of its own that names the game it is for.
+    let extra = !item.main_game_app_name.is_empty() && item.main_game_app_name != item.app_name;
+    let is_game = item.app_categories.iter().any(|kind| kind == "games");
+    if extra || !is_game || item.incomplete || item.display_name.is_empty() {
+        return None;
+    }
+    let folder = PathBuf::from(item.install_location);
+    let program = folder.join(
+        item.launch_executable
+            .replace('/', std::path::MAIN_SEPARATOR_STR),
+    );
+    folder.is_dir().then(|| Game {
+        name: item.display_name,
+        link: format!(
+            "{EPIC_GAME}{}%3A{}%3A{}?action=launch&silent=true",
+            item.catalog_namespace, item.catalog_item_id, item.app_name
+        ),
+        folder,
+        program: Some(program).filter(|file| file.is_file()),
+    })
 }
 
 /// Every `"key" "value"` of a Valve text file with the number of braces around
@@ -222,5 +288,52 @@ pub mod tests {
         assert_eq!(steam_games(&top.join("Steam")).len(), 2);
         fs::remove_dir_all(&top).unwrap();
         assert!(steam_games(&top.join("Steam")).is_empty());
+    }
+
+    #[test]
+    fn epics_games_are_read_without_their_extras() {
+        let top = std::env::temp_dir().join(format!("fz-epic-{}", std::process::id()));
+        let game = top.join("NuclearThrone");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join("nuclearthrone.exe"), b"x").unwrap();
+        let item = |file: &str, app: &str, kind: &str, incomplete: bool, folder: &Path| {
+            // As Epic writes it, less what is not read here.
+            let item = serde_json::json!({
+                "FormatVersion": 0,
+                "bIsIncompleteInstall": incomplete,
+                "LaunchCommand": "",
+                "LaunchExecutable": "nuclearthrone.exe",
+                "bIsApplication": true,
+                "AppName": app,
+                "CatalogItemId": "3524134c7a4e4cf2832d8d2a634baef8",
+                "CatalogNamespace": "742f165671424189aecdfdadf5ea9755",
+                "AppCategories": ["public", kind, "applications"],
+                "DisplayName": "Nuclear Throne",
+                "InstallLocation": folder,
+                "InstallSize": 164670619,
+                "MainGameAppName": "Turaco",
+            });
+            fs::write(top.join(file), serde_json::to_vec_pretty(&item).unwrap()).unwrap();
+        };
+        item("1.item", "Turaco", "games", false, &game);
+        item("2.item", "Extra", "games", false, &game);
+        item("3.item", "Turaco", "engines", false, &game);
+        item("4.item", "Turaco", "games", true, &game);
+        item("5.item", "Turaco", "games", false, &top.join("gone"));
+        fs::write(top.join("6.item"), "{").unwrap();
+        let games = epic_games(&top);
+        fs::remove_dir_all(&top).unwrap();
+        assert_eq!(games.len(), 1);
+        assert_eq!(games[0].name, "Nuclear Throne");
+        assert_eq!(games[0].program, Some(game.join("nuclearthrone.exe")));
+        assert_eq!(
+            games[0].link,
+            "com.epicgames.launcher://apps/742f165671424189aecdfdadf5ea9755%3A\
+             3524134c7a4e4cf2832d8d2a634baef8%3ATuraco?action=launch&silent=true"
+        );
+        let old = "com.epicgames.launcher://apps/Turaco?action=launch&silent=true";
+        assert_eq!(id(&games[0].link), id(old));
+        assert_eq!(id("steam://rungameid/620").as_deref(), Some("620"));
+        assert_eq!(id("https://example.org/620"), None);
     }
 }
