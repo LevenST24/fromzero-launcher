@@ -290,7 +290,7 @@ Texture2D<float4> gPrev : register(t1);
 Texture2D<float4> gPart : register(t2);    // band scores, one band per row of tiles
 Texture2D<float4> gCoarse : register(t3);  // x = mean difference, y = samples
 Texture2D<float4> gFine : register(t4);
-Texture2D<float4> gMotion : register(t5);  // xy = shift (px), z = confidence, w: PSPick
+Texture2D<float4> gMotion : register(t5);  // PSPick (2x1): xy = shift (px), z = confidence, w
 Texture2D<float4> gLast : register(t6);    // the same for the frame before (0, 0, 0, 1 if none)
 
 cbuffer Glass : register(b0)
@@ -425,7 +425,8 @@ float4 PSFineSum(float4 pos : SV_Position) : SV_Target
     return sumBands(int2(pos.xy), 2 * FINE_R + 1);
 }
 
-float4 PSPick(float4 pos : SV_Position) : SV_Target
+// The shift between the two frames: xy (px), z = confidence, w: timed.
+float4 pick()
 {
     float coarse;
     int2 bc = best(gCoarse, COARSE_R, coarse);
@@ -447,6 +448,33 @@ float4 PSPick(float4 pos : SV_Position) : SV_Target
     // Whole pixels: pages scroll and windows move by whole pixels, and a
     // fraction would only blur the rim.
     return float4(float2(cf), saturate((0.8 - ratio) * 4.0), timed);
+}
+
+// Each pick decays the ones before it by this in the recent motion, and by
+// TURN where it goes against them (the content turned).
+static const float DECAY = 0.7;
+static const float TURN = 0.25;
+
+// Texel 0 of the result: the pick. Texel 1: the recent motion, which the
+// rim's lead may not outrun (SHADER's speedLimit): sums over the picks so
+// far, each weighted by its confidence and by DECAY for every pick since,
+// xy = shift (px), z = refreshes, w = 1 + picks; cleared to (0, 0, 0, 1),
+// none yet. Where nothing behind the panel changed between the two frames
+// right after a step that moved, the content stood still for the step, as
+// surely as a shift found: a page that catches up after missing compositions
+// moves twice as far in one step as in its time and not at all in the next.
+// (Once it rests, the recent motion only fades.)
+float4 PSPick(float4 pos : SV_Position) : SV_Target
+{
+    float4 m = pick();
+    if (pos.x < 1.0)
+        return m;
+    float4 s = gLast.Load(int3(1, 0, 0));
+    bool still = gFine.Load(int3(2 * FINE_R + 1, 0, 0)).y < MIN_SAMPLES
+        && gLast.Load(int3(0, 0, 0)).z >= 0.5;
+    float decay = m.z >= 0.5 && dot(s.xy, m.xy) < 0.0 ? TURN : DECAY;
+    float4 add = still ? float4(0.0, 0.0, gStep, 1.0) : m.z * float4(m.xy, gStep, 1.0);
+    return float4(s.xyz * decay, 1.0 + (s.w - 1.0) * decay) + add;
 }
 
 // One texel per 32 px block of the source: x = gate * weight, y = weight.
@@ -490,8 +518,8 @@ Texture2D<float4> gSrc : register(t0);
 // 1x1, from PSTone: x = bright level, y = dark level of what is behind.
 Texture2D<float4> gTone : register(t1);
 // Motion of what is behind (MOTION_SHADER): the shift between the last two
-// frames with its confidence, and per 32 px block whether the content there
-// moved with it.
+// frames with its confidence and the recent motion (2x1, see PSPick), and per
+// 32 px block whether the content there moved with it.
 Texture2D<float4> gMotion : register(t2);
 Texture2D<float4> gGate : register(t3);
 // gTone as last measured before the capture stopped (or no levels yet).
@@ -712,6 +740,32 @@ float3 rimColor(float2 px, float d, float W, float T, float G, float2 n, float2 
     return saturate(lerp(luma(col).xxx, col, 1.0 + gSat * grow));
 }
 
+// How much of the latest shift m the rim may be drawn on with: no faster
+// than the recent motion (texel 1 of gMotion, see MOTION_SHADER's PSPick),
+// none against it. One pair of frames can show far more motion than its time
+// (a page that missed compositions and then caught up at once); drawn on for
+// several refreshes, that threw the rim far ahead. Rather a little late.
+float speedLimit(float4 m)
+{
+    float4 s = gMotion.Load(int3(1, 0, 0));
+    float d = dot(m.xy, m.xy);
+    if (d <= 0.0 || s.z <= 0.0)
+        return 1.0;
+    // The recent motion along m, in shifts m.
+    float along = dot(s.xy, m.xy) / d;
+    // Timed content: px per refresh against the mean px per refresh.
+    if (m.w > 0.5)
+        return saturate(along * gStep / s.z);
+    // Else px per frame against the mean px per frame, and gChanges frames
+    // on no further than the mean px per refresh takes it in the time ahead
+    // (a pair that caught up looks like content of its own pace, as far with
+    // every frame).
+    float k = s.w > 1.0 ? along / (s.w - 1.0) : 1.0;
+    if (gChanges > 0.0)
+        k = min(k, along * gPredict * gStep / (s.z * gChanges));
+    return saturate(k);
+}
+
 // Prediction: while the content behind moves from frame to frame, a rim that
 // is shown with a later one shows the content at screen point p where it
 // will be by then, like the live face. Only where the content there really
@@ -725,7 +779,8 @@ float2 predictAt(float2 p)
     gGate.GetDimensions(gw, gh);
     float2 g = gGate.SampleLevel(gSamp, (p + gSrcOrigin) / (float2(gw, gh) * 32.0), 0.0).xy;
     float gate = g.y > 0.004 ? saturate(g.x / g.y) : 0.0;
-    float2 shift = m.w > 0.5 ? round(m.xy * gPredict) : m.xy * gChanges;
+    float k = speedLimit(m);
+    float2 shift = round(m.xy * (m.w > 0.5 ? gPredict * k : gChanges * k));
     return -shift * (m.z * gate);
 }
 
@@ -1756,6 +1811,8 @@ const ME_COARSE_SIDE: u32 = 17;
 const ME_FINE_SIDE: u32 = 13;
 const ME_BANDS: u32 = 8;
 const ME_CELL: u32 = 32;
+/// Width of the motion result (MOTION_SHADER's PSPick), one row.
+const ME_OUT: u32 = 2;
 
 /// Motion search for the rim's prediction (MOTION_SHADER).
 struct Motion {
@@ -1769,9 +1826,10 @@ struct Motion {
     coarse: Target,
     fine_part: Target,
     fine: Target,
-    /// The result, in turns: `out[cur]` is the latest (found for the frame
-    /// captured at `time`), the other one the one before, which the next
-    /// search starts from.
+    /// The result (ME_OUT texels: the shift found and the recent motion), in
+    /// turns: `out[cur]` is the latest (found for the frame captured at
+    /// `time`), the other one the one before, which the next search starts
+    /// from.
     out: [Target; 2],
     cur: usize,
     time: i64,
@@ -2215,8 +2273,8 @@ impl Gpu {
                 DXGI_FORMAT_R32G32_FLOAT,
             )?,
             out: [
-                small_target(&device, 1, 1, DXGI_FORMAT_R32G32B32A32_FLOAT)?,
-                small_target(&device, 1, 1, DXGI_FORMAT_R32G32B32A32_FLOAT)?,
+                small_target(&device, ME_OUT, 1, DXGI_FORMAT_R32G32B32A32_FLOAT)?,
+                small_target(&device, ME_OUT, 1, DXGI_FORMAT_R32G32B32A32_FLOAT)?,
             ],
             cur: 0,
             time: 0,
@@ -2776,7 +2834,7 @@ impl Gpu {
         pass(
             &m.pick_ps,
             out,
-            1,
+            ME_OUT,
             1,
             [
                 None,
@@ -3907,6 +3965,8 @@ mod tests {
         /// Mean time between the content the rim shows and the live face's
         /// (ms), as the probe measures it.
         error_ms: f64,
+        /// Refreshes whose rim was 30 ms or more ahead of the live face.
+        far_ahead: usize,
     }
 
     /// How the content behind moves and is captured.
@@ -3921,6 +3981,42 @@ mod tests {
         /// captured (a 240 fps page while the capture gets every 2nd or 3rd
         /// composition); the glass draws it ahead by the time.
         Timed,
+        /// The same, but the page is uneven (see `uneven`): a pair of frames
+        /// can show several times the motion of its time. `limit`: the rim's
+        /// lead is held to the recent motion (MOTION_SHADER's PSPick,
+        /// SHADER's speedLimit), as it is; else drawn on from the last pair
+        /// alone.
+        Uneven { limit: bool },
+    }
+
+    /// The decay of the recent motion, as the shader has it.
+    fn decay() -> f64 {
+        MOTION_SHADER
+            .split("static const float DECAY = ")
+            .nth(1)
+            .and_then(|s| s.split(';').next())
+            .and_then(|s| s.trim().parse().ok())
+            .expect("DECAY in MOTION_SHADER")
+    }
+
+    /// The time what the page shows at each refresh is of (100 ns), for a
+    /// page drawn on one GPU and shown by another (as recorded on a laptop):
+    /// `newer` refreshes in 100 show a frame three refreshes newer than the
+    /// usual ones, `older` in 100 one a refresh older, and what was shown
+    /// stays until the page's time passes it. A frame can then come in with
+    /// five refreshes of motion after two, and the next one with none.
+    fn uneven(refreshes: usize, newer: i64, older: i64, rand: &mut Rand) -> Vec<i64> {
+        let mut shows = vec![0; refreshes];
+        for v in 1..refreshes {
+            let r = rand.below(100);
+            let off = match r < newer {
+                true => 3 * R,
+                false if r < newer + older => -R,
+                false => 0,
+            };
+            shows[v] = shows[v - 1].max(v as i64 * R + off);
+        }
+        shows
     }
 
     /// `Timing` against `screen`, for content that moves as `content` says,
@@ -3951,6 +4047,14 @@ mod tests {
                 k * R
             })
             .collect();
+        // The time what the page shows at each refresh is of. A frame that
+        // shows nothing new still comes in as new while the content keeps
+        // changing (the glass does not wait to compare it then).
+        let page = match content {
+            Content::Uneven { .. } => uneven(k as usize + 1, 8, 24, &mut Rand(6)),
+            _ => (0..=k).map(|v| v * R).collect(),
+        };
+        let shows = |s: i64| page[(s / R) as usize];
         // The time stamps as the capture tells them (the frames still show
         // their own time).
         let mut told: Vec<i64> = Vec::with_capacity(frames);
@@ -3971,6 +4075,11 @@ mod tests {
         let mut shown: Vec<(i64, i64, i64)> = Vec::new();
         let mut untold: Vec<(i64, i64)> = Vec::new();
         let (mut next, mut cur, mut last) = (0, 0, i64::MIN);
+        // The recent motion (the shader's texel 1: time moved, refreshes),
+        // whether the last pair moved, and how much of the last pair's speed
+        // the rim takes.
+        let (decay, mut moved, mut took, mut limit) = (decay(), 0.0, 0.0, 1.0);
+        let mut moving = false;
         loop {
             let arrival = arrivals.get(next).copied();
             let wake = timing.due().map(|at| at + slack);
@@ -3994,16 +4103,36 @@ mod tests {
                 timing.frame(told[next], true);
                 cur = next;
                 next += 1;
+                if cur > 0 {
+                    // As PSPick: a shift found counts, and so does a step that
+                    // shows nothing new right after one that moved.
+                    let d = (shows(stamps[cur]) - shows(stamps[cur - 1])) as f64;
+                    let step = timing.step as f64;
+                    moved *= decay;
+                    took *= decay;
+                    if d != 0.0 || moving {
+                        moved += d;
+                        took += step;
+                    }
+                    moving = d != 0.0;
+                    limit = match content {
+                        Content::Uneven { limit: false } => 1.0,
+                        _ if d != 0.0 => (moved / took / (d / step)).clamp(0.0, 1.0),
+                        _ => 1.0,
+                    };
+                }
             }
             let plan = timing.plan(now);
             let k = screen.lands(now);
             let of = match content {
                 // The shader moves the motion found on by `ahead` over the
-                // step it was found over, as told.
-                Content::Timed if cur > 0 => {
-                    stamps[cur] + (stamps[cur] - stamps[cur - 1]) * plan.ahead / timing.step
+                // step it was found over, as told, held to the recent motion.
+                Content::Timed | Content::Uneven { .. } if cur > 0 => {
+                    let d = shows(stamps[cur]) - shows(stamps[cur - 1]);
+                    let lead = d as f64 * plan.ahead as f64 / timing.step as f64 * limit;
+                    shows(stamps[cur]) + lead.round() as i64
                 }
-                Content::Timed => stamps[cur],
+                Content::Timed | Content::Uneven { .. } => shows(stamps[cur]),
                 _ => stamps[(cur + plan.changes as usize).min(frames - 1)],
             };
             shown.push((now, k, of));
@@ -4021,6 +4150,7 @@ mod tests {
             refreshes: (to - from) as usize,
             draws: shown.len() as f64 / frames as f64,
             error_ms: 0.0,
+            far_ahead: 0,
         };
         let mut error = 0;
         for v in 0..to {
@@ -4029,7 +4159,7 @@ mod tests {
                 u += 1;
             }
             let live = match content {
-                Content::Timed => v * R,
+                Content::Timed | Content::Uneven { .. } => shows(v * R),
                 _ => match stamps.partition_point(|&s| s <= v * R) {
                     0 => continue,
                     n => stamps[n - 1],
@@ -4038,6 +4168,9 @@ mod tests {
             match on_screen {
                 Some(c) if v >= from => {
                     error += (c - live).abs();
+                    if c - live >= 300_000 {
+                        r.far_ahead += 1;
+                    }
                     if c - live >= R / 2 {
                         r.ahead += 1;
                     } else if live - c >= R / 2 {
@@ -4144,6 +4277,39 @@ mod tests {
                 assert!(r.ahead * 100 <= r.refreshes, "{r:?}");
             }
         }
+    }
+
+    #[test]
+    fn rim_is_not_thrown_ahead_by_an_uneven_page() {
+        let mut rand = Rand(7);
+        let frames = 3000;
+        let screen = Screen::new(frames * 3 + 100, -4 * R, -3 * R, &mut rand);
+        let with = |limit| {
+            let content = Content::Uneven { limit };
+            run(
+                &screen,
+                &[2, 3],
+                (20_000, 90_000),
+                3_000,
+                frames,
+                content,
+                0,
+            )
+        };
+        let (last_pair, held) = (with(false), with(true));
+        println!("drawn on from the last pair alone: {last_pair:?}");
+        println!("held to the recent motion: {held:?}");
+        // As recorded (the page drawn on another GPU than the one showing
+        // it): drawn on from the last pair alone, the rim was 30 ms or more
+        // ahead of the live face now and then; held to the recent motion,
+        // hardly ever, and not further off on the whole.
+        assert!(
+            last_pair.far_ahead * 100 >= last_pair.refreshes,
+            "{last_pair:?}"
+        );
+        assert!(held.far_ahead * 1000 <= held.refreshes, "{held:?}");
+        assert!(held.error_ms <= last_pair.error_ms + 0.5, "{held:?}");
+        assert!(held.draws < 3.0, "{held:?}");
     }
 
     #[test]
