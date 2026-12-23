@@ -43,7 +43,7 @@
       "icons/icon.ico"
     ],
     "windows": {
-      "nsis": { "languages": ["SimpChinese"] },
+      "nsis": { "languages": ["SimpChinese"], "installerIcon": "icons/icon.ico" },
       "wix": { "language": "zh-CN" }
     }
   }
