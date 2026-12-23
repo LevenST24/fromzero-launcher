@@ -3,7 +3,7 @@ use crate::matching::{AppKeys, Query};
 use crate::order::Name;
 use crate::settings::{self, Settings};
 use crate::usage::{self, Usage};
-use crate::walk::Walk;
+use crate::walk::{Stage, Walk};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -30,12 +30,13 @@ impl AppIndex {
         }
     }
 
-    /// `bonus` ranks an app that is often used above a slightly better match.
+    /// `used` ranks an app that is often used above a slightly better match, and
+    /// of equally good ones the one used most first.
     fn search(
         &self,
         query: &str,
         limit: Option<usize>,
-        bonus: impl Fn(&str) -> u32,
+        used: impl Fn(&str) -> (u32, u32),
     ) -> Vec<AppItem> {
         let limit = limit.unwrap_or(self.items.len()).min(self.items.len());
         let query = Query::new(query);
@@ -43,15 +44,18 @@ impl AppIndex {
             return self.items[..limit].to_vec();
         }
 
-        // Keep only the best visible rows. The original position breaks ties
-        // between shortcuts with identical display names, as in a stable sort.
+        // Keep only the best visible rows. Of equally good ones, those typed out to
+        // their end come first; the original position breaks ties between
+        // shortcuts with identical display names, as in a stable sort.
         let mut best = BinaryHeap::new();
         for (i, (app, keys)) in self.items.iter().zip(&self.keys).enumerate() {
             let score = keys.score(&query);
             if score == 0 {
                 continue;
             }
-            let key = (Reverse(score + bonus(&app.path)), keys.name.as_str(), i);
+            let (bonus, launches) = used(&app.path);
+            let order = (Reverse(score + bonus), Reverse(launches));
+            let key = (order, !keys.is_typed_out(&query), keys.name.as_str(), i);
             if best.len() < limit {
                 best.push(key);
             } else if let Some(mut worst) = best.peek_mut() {
@@ -62,7 +66,7 @@ impl AppIndex {
         }
         best.into_sorted_vec()
             .into_iter()
-            .map(|(_, _, i)| self.items[i].clone())
+            .map(|(.., i)| self.items[i].clone())
             .collect()
     }
 }
@@ -179,7 +183,14 @@ pub fn update_settings(
     if let Some(file) = settings::load_intact(&app_handle) {
         settings.keep_from_file(file);
     }
-    settings::save_settings(&app_handle, &settings)?;
+    if let Err(e) = settings::save_settings(&app_handle, &settings) {
+        // The window goes on showing the old ones, so they stay in use.
+        let _ = bind_shortcut(&app_handle, &old_settings.shortcut);
+        if old_settings.autostart != settings.autostart {
+            let _ = settings::apply_autostart_setting(&app_handle, old_settings.autostart);
+        }
+        return Err(e);
+    }
 
     if old_settings.custom_app_dirs != settings.custom_app_dirs {
         refresh_apps(app_handle, None, false, true);
@@ -188,21 +199,26 @@ pub fn update_settings(
     Ok(settings)
 }
 
-#[tauri::command]
+/// Not on the UI thread: this writes two files just when the program that was
+/// opened keeps the disk busy, and the hotkey would have to wait for that.
+#[tauri::command(async)]
 pub fn bump_recent_app(
     app_handle: AppHandle,
     state: State<'_, AppState>,
     path: String,
 ) -> Result<Settings, String> {
-    {
+    // Also keeps the writes of two launches in order.
+    let _guard = state.settings_lock.lock().map_err(|e| e.to_string())?;
+    let usage = {
         let mut usage = state.usage.lock().unwrap_or_else(|e| e.into_inner());
         usage.record(&path, usage::now());
-        if let Err(e) = usage.save(&app_handle) {
-            eprintln!("[FromZero] Failed to save app usage: {e}");
-        }
+        // Searches wait for the lock, so not to be held while writing.
+        usage.clone()
+    };
+    if let Err(e) = usage.save(&app_handle) {
+        eprintln!("[FromZero] Failed to save app usage: {e}");
     }
 
-    let _guard = state.settings_lock.lock().map_err(|e| e.to_string())?;
     let mut settings = settings::load_settings(&app_handle);
 
     // Update chronological recent apps list (bump existing app to front)
@@ -226,11 +242,54 @@ fn publish_apps(state: &AppState, apps: &[AppItem]) -> Arc<[AppItem]> {
     items
 }
 
+/// The apps opened before keep their place on the home page and in searches
+/// when their path has changed.
+fn follow_moved_apps(app: &AppHandle, state: &AppState, apps: &[AppItem]) {
+    let _guard = state
+        .settings_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut settings = settings::load_settings(app);
+    let usage = || state.usage.lock().unwrap_or_else(|e| e.into_inner());
+    let mut paths: Vec<_> = usage().paths().cloned().collect();
+    paths.extend(settings.recent_apps.iter().cloned());
+    // Not under the lock that searches wait for.
+    let moved: std::collections::HashMap<_, _> = paths
+        .into_iter()
+        .filter_map(|old| {
+            let new = indexer::moved_to(&old, apps)?.to_string();
+            Some((old, new))
+        })
+        .collect();
+    if moved.is_empty() {
+        return;
+    }
+    let mut usage = usage();
+    for (old, new) in &moved {
+        usage.rename(old, new, usage::now());
+    }
+    let saved = usage.save(app);
+    drop(usage);
+
+    let mut recent: Vec<String> = Vec::new();
+    for path in settings.recent_apps {
+        let path = moved.get(&path).cloned().unwrap_or(path);
+        if !recent.contains(&path) {
+            recent.push(path);
+        }
+    }
+    settings.recent_apps = recent;
+    if let Err(e) = saved.and(settings::save_settings(app, &settings)) {
+        eprintln!("[FromZero] Moved apps not saved: {e}");
+    }
+    let _ = app.emit("recent-apps", &settings.recent_apps);
+}
+
 /// On first run reuse the Start Menu already returned to the UI. A warm cache
 /// or a settings change needs a fresh Start Menu scan as well. `quiet` is for
 /// a refresh nobody waits for: it yields to everything else on the computer.
 /// Without `libraries`, the portable programs on the other drives are kept as
-/// they were.
+/// they were, unless a drive has come since.
 fn refresh_apps(app: AppHandle, menu: Option<Arc<[AppItem]>>, quiet: bool, libraries: bool) {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
@@ -261,7 +320,7 @@ fn refresh_apps(app: AppHandle, menu: Option<Arc<[AppItem]>>, quiet: bool, libra
             let index = state.apps.lock().unwrap_or_else(|e| e.into_inner());
             Arc::clone(&index.items)
         };
-        if libraries {
+        if libraries || indexer::has_new_folder(&app) {
             indexer::scan_libraries(&app, &mut apps, &previous);
         } else {
             indexer::keep_libraries(&mut apps, &previous);
@@ -283,6 +342,7 @@ fn refresh_apps(app: AppHandle, menu: Option<Arc<[AppItem]>>, quiet: bool, libra
         }
         if changed {
             let items = publish_apps(&state, &apps);
+            follow_moved_apps(&app, &state, &apps);
             let _ = app.emit("apps-updated", &apps);
             indexer::remove_old_icons(&app, &apps);
             indexer::trigger_icon_extraction(app.clone(), items, menu.map_or(0, |m| m.len()));
@@ -321,7 +381,7 @@ pub async fn scan_apps(app_handle: AppHandle) -> Result<Vec<AppItem>, String> {
         let (apps, cold) = match indexer::load_apps_cache(&app_handle) {
             Some(cache) => (cache, false),
             None => {
-                // Portable apps remain discoverable if PowerShell is unavailable.
+                // Portable apps are still found without the Start Menu.
                 let menu = indexer::scan_start_menu(&app_handle).unwrap_or_else(|error| {
                     eprintln!("[FromZero] {error}");
                     Vec::new()
@@ -352,7 +412,7 @@ pub fn search_apps(
     let usage = state.usage.lock().unwrap_or_else(|e| e.into_inner());
     let now = usage::now();
     match state.apps.lock() {
-        Ok(index) => index.search(&query, limit, |path| usage.bonus(path, now)),
+        Ok(index) => index.search(&query, limit, |path| usage.rank(path, now)),
         Err(e) => {
             eprintln!("[FromZero] Apps lock poisoned: {}", e);
             Vec::new()
@@ -401,6 +461,8 @@ pub async fn launch_app(path: String, state: State<'_, AppState>) -> Result<(), 
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
         let folder = path_buf.parent().filter(|_| is_exe);
+        #[cfg(target_os = "windows")]
+        crate::shell::let_next_to_front();
         if let Some(folder) = folder {
             #[cfg(target_os = "windows")]
             crate::environment::follow();
@@ -615,35 +677,9 @@ pub fn show_and_focus_window(window: &tauri::WebviewWindow) {
     let _ = window.set_focus();
     refresh_on_summon(window.app_handle());
     #[cfg(target_os = "windows")]
-    {
-        use std::ffi::c_void;
-        type SetForegroundWindowFn = unsafe extern "system" fn(hwnd: *mut c_void) -> i32;
-        // Resolve SetForegroundWindow once; user32.dll stays loaded for the
-        // process lifetime so the raw fn pointer remains valid.
-        static SET_FG: std::sync::OnceLock<Option<SetForegroundWindowFn>> =
-            std::sync::OnceLock::new();
-        let set_fg = SET_FG.get_or_init(|| unsafe {
-            let user32_name = std::ffi::CString::new("user32.dll").ok()?;
-            let user32 = winapi::um::libloaderapi::LoadLibraryA(user32_name.as_ptr());
-            if user32.is_null() {
-                return None;
-            }
-            let func_name = std::ffi::CString::new("SetForegroundWindow").ok()?;
-            let proc_addr = winapi::um::libloaderapi::GetProcAddress(user32, func_name.as_ptr());
-            if proc_addr.is_null() {
-                None
-            } else {
-                Some(std::mem::transmute::<
-                    *mut winapi::shared::minwindef::__some_function,
-                    SetForegroundWindowFn,
-                >(proc_addr))
-            }
-        });
-        if let (Ok(hwnd), Some(set_fg)) = (window.hwnd(), set_fg) {
-            unsafe {
-                set_fg(hwnd.0);
-            }
-        }
+    if let Ok(hwnd) = window.hwnd() {
+        // SAFETY: plain call on the launcher's own window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd) };
     }
 
     // Pre-warm the background capture in parallel with the window fade-in and
@@ -683,10 +719,15 @@ pub fn show_and_focus_window(window: &tauri::WebviewWindow) {
 fn toggle_window_visibility(window: &tauri::WebviewWindow) {
     let is_visible = window.is_visible().unwrap_or(false);
     let is_focused = window.is_focused().unwrap_or(false);
+    // Shown without the keyboard, it must not stay on top of everything.
+    #[cfg(target_os = "windows")]
+    let is_focused = is_focused || crate::summon::refused();
     if is_visible && is_focused {
         let _ = window.hide();
     } else {
         show_and_focus_window(window);
+        #[cfg(target_os = "windows")]
+        crate::summon::watch(window, is_visible);
     }
 }
 
@@ -1042,12 +1083,23 @@ pub fn is_link(metadata: &std::fs::Metadata) -> bool {
     metadata.file_type().is_symlink()
 }
 
+/// Folders, and links to them: what was moved to another drive with a junction
+/// is still a folder to the user, and to Explorer. Does not look where the link
+/// leads, which can take long.
+pub fn is_folder(kind: std::fs::FileType) -> bool {
+    #[cfg(target_os = "windows")]
+    let link = std::os::windows::fs::FileTypeExt::is_symlink_dir(&kind);
+    #[cfg(not(target_os = "windows"))]
+    let link = false;
+    kind.is_dir() || link
+}
+
 fn file_item_from_meta(
     name: String,
     path: std::path::PathBuf,
     metadata: &std::fs::Metadata,
 ) -> FileItem {
-    let is_dir = metadata.is_dir();
+    let is_dir = is_folder(metadata.file_type());
     let size = if is_dir { 0 } else { metadata.len() };
     let extension = if is_dir {
         String::new()
@@ -1224,7 +1276,8 @@ fn list_directory_sync(
         } else {
             2 - u8::from(lower.starts_with(&search_lower))
         };
-        let key = (rank, !metadata.is_dir(), Name::new(&name), position);
+        let is_file = !is_folder(metadata.file_type());
+        let key = (rank, is_file, Name::new(&name), position);
         if page.len() == MAX_LISTED {
             more += 1;
             if page.last_key_value().is_some_and(|(last, _)| key >= *last) {
@@ -1239,12 +1292,13 @@ fn list_directory_sync(
 }
 
 /// Files whose name fits the query, best first. `complete` is false while the
-/// folders are still being read; asking again with `wait` then gives the
-/// final answer.
+/// folders are still being read. Asking again `after` that stage then gives the
+/// next better answer, with `wait` the final one.
 #[derive(serde::Serialize)]
 pub struct FoundFiles {
     files: Vec<FileItem>,
     complete: bool,
+    stage: Stage,
 }
 
 #[tauri::command]
@@ -1253,9 +1307,15 @@ pub async fn search_files(
     query: String,
     is_inline: Option<bool>,
     wait: Option<bool>,
+    after: Option<Stage>,
     state: State<'_, AppState>,
 ) -> Result<FoundFiles, String> {
     let is_inline = is_inline.unwrap_or(false);
+    let after = if wait == Some(true) {
+        Some(Stage::Near)
+    } else {
+        after
+    };
     let token = SearchToken::new(&state.search_epoch);
     tokio::task::spawn_blocking(move || {
         let walk = {
@@ -1272,15 +1332,16 @@ pub async fn search_files(
             });
             Arc::clone(walk)
         };
-        let (found, complete) =
-            walk.search(&query, MAX_FILE_RESULTS, wait.unwrap_or(false), || {
-                token.cancelled()
-            });
+        let (found, stage) = walk.search(&query, MAX_FILE_RESULTS, after, || token.cancelled());
         let files = found
             .into_iter()
             .map(|file| file_item_from_meta(file.name, file.path, &file.metadata))
             .collect();
-        Ok(FoundFiles { files, complete })
+        Ok(FoundFiles {
+            files,
+            complete: stage == Stage::Done,
+            stage,
+        })
     })
     .await
     .map_err(|e| format!("Search thread failed: {}", e))?
@@ -1416,15 +1477,7 @@ fn confirm_program(pending: &mut Option<Program>, program: Program, confirmed: b
 pub async fn open_file(app: AppHandle, path: String, confirmed: bool) -> Result<bool, String> {
     tokio::task::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let file_path = std::path::PathBuf::from(&path);
-        if !is_safe_path(&file_path) {
-            return Err(crate::preview::NOT_LOCAL.to_string());
-        }
-        let file_path = real_path(&file_path)
-            .map_err(|e| crate::preview::read_error(&e, crate::preview::GONE))?;
-        if !is_safe_path(&file_path) {
-            return Err(crate::preview::NOT_LOCAL.to_string());
-        }
+        let file_path = crate::preview::resolve_preview_path(&path, &is_safe_path)?;
         let path_clean = clean_path_str(file_path.to_string_lossy().to_string());
         let metadata = file_path.metadata().map_err(|e| e.to_string())?;
 
@@ -1468,9 +1521,13 @@ fn is_known_app(state: &AppState, path_clean: &str) -> bool {
         let index = state.apps.lock().unwrap_or_else(|e| e.into_inner());
         Arc::clone(&index.items)
     };
-    let resolve = |path: &str| match std::path::Path::new(path).canonicalize() {
-        Ok(full) => clean_path_str(full.to_string_lossy().to_string()),
-        Err(_) => clean_path_str(path.to_string()),
+    let resolve = |path: &str| {
+        // One on a computer that is off would hold up every other for a long time.
+        let full = (!indexer::on_network(path)).then(|| std::path::Path::new(path).canonicalize());
+        match full {
+            Some(Ok(full)) => clean_path_str(full.to_string_lossy().to_string()),
+            _ => clean_path_str(path.to_string()),
+        }
     };
     apps.iter().any(|app| {
         resolve(&app.path).eq_ignore_ascii_case(path_clean)
@@ -1816,26 +1873,73 @@ mod tests {
                 .iter()
                 .filter_map(|app| {
                     let name = app.name.to_lowercase();
-                    let score = AppKeys::new(&app.name, &app.program).score(&q);
-                    (q.is_empty() || score > 0).then_some((Reverse(score), name, &app.path))
+                    let keys = AppKeys::new(&app.name, &app.program);
+                    let score = keys.score(&q);
+                    let key = (Reverse(score), !keys.is_typed_out(&q), name);
+                    (q.is_empty() || score > 0).then_some((key, &app.path))
                 })
                 .collect();
             if !q.is_empty() {
-                expected.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+                expected.sort_by(|a, b| a.0.cmp(&b.0));
             }
             for limit in [Some(0), Some(1), Some(7), Some(100), None] {
-                let actual = index.search(query, limit, |_| 0);
+                let actual = index.search(query, limit, |_| (0, 0));
                 assert_eq!(
                     actual.iter().map(|app| &app.path).collect::<Vec<_>>(),
                     expected
                         .iter()
                         .take(limit.unwrap_or(usize::MAX))
-                        .map(|item| item.2)
+                        .map(|item| item.1)
                         .collect::<Vec<_>>(),
                     "query={query:?}, limit={limit:?}"
                 );
             }
         }
+    }
+
+    #[test]
+    fn of_equal_matches_the_name_that_was_typed_out_comes_first() {
+        let app = |name: &str| AppItem {
+            name: name.to_string(),
+            program: String::new(),
+            path: name.to_string(),
+            target: String::new(),
+            icon_path: String::new(),
+        };
+        let index = AppIndex::new(
+            &[
+                "AMD Software: Adrenalin Edition",
+                "Android Studio",
+                "OBS Studio",
+                "Obsidian",
+                "万兴喵影",
+                "仙剑奇侠传七",
+                "印象笔记",
+                "微信",
+                "相机",
+                "角色扮演",
+                "记事本",
+                "运行",
+            ]
+            .map(app),
+        );
+        for (query, name) in [
+            ("as", "Android Studio"),
+            ("obs", "OBS Studio"),
+            ("wx", "微信"),
+            ("xj", "相机"),
+            ("jsb", "记事本"),
+            ("yx", "运行"),
+        ] {
+            assert_eq!(
+                index.search(query, Some(1), |_| (0, 0))[0].name,
+                name,
+                "{query}"
+            );
+        }
+        // One launch of the other app counts for more.
+        let used = |path: &str| (if path == "印象笔记" { 6 } else { 0 }, 0);
+        assert_eq!(index.search("yx", Some(1), used)[0].name, "印象笔记");
     }
 
     #[test]
@@ -1853,7 +1957,7 @@ mod tests {
         let index = AppIndex::new(&apps);
         let mut usage = Usage::default();
         let search = |usage: &Usage| -> Vec<String> {
-            let found = index.search("c", None, |path| usage.bonus(path, 0));
+            let found = index.search("c", None, |path| usage.rank(path, 0));
             found.into_iter().map(|app| app.name).collect()
         };
         assert_eq!(
@@ -1876,6 +1980,45 @@ mod tests {
             search(&usage),
             ["C", "Google Chrome", "Calculator", "Discord"]
         );
+    }
+
+    /// Two months of use, then one letter.
+    #[test]
+    fn of_the_usual_apps_the_one_opened_most_comes_first() {
+        let first = |query: &str, launches_per_week: &[(&str, u64)]| {
+            const HOUR: u64 = 60 * 60;
+            let apps: Vec<_> = launches_per_week
+                .iter()
+                .map(|(name, _)| AppItem {
+                    name: name.to_string(),
+                    program: String::new(),
+                    path: name.to_string(),
+                    target: String::new(),
+                    icon_path: String::new(),
+                })
+                .collect();
+            let mut usage = Usage::default();
+            for hour in 0..60 * 24 {
+                for &(name, times) in launches_per_week {
+                    if times > 0 && hour % (7 * 24 / times) == 0 {
+                        usage.record(name, hour * HOUR);
+                    }
+                }
+            }
+            let now = 60 * 24 * HOUR;
+            let found = AppIndex::new(&apps).search(query, Some(1), |path| usage.rank(path, now));
+            found[0].name.clone()
+        };
+        assert_eq!(first("c", &[("Clash Verge", 2), ("Cursor", 56)]), "Cursor");
+        assert_eq!(
+            first("c", &[("Clash Verge", 56), ("Cursor", 2)]),
+            "Clash Verge"
+        );
+        // A name in letters is no better a match for one letter than 微信.
+        assert_eq!(first("w", &[("WPS Office", 2), ("微信", 56)]), "微信");
+        assert_eq!(first("w", &[("WPS Office", 0), ("微信", 1)]), "微信");
+        assert_eq!(first("w", &[("WPS Office", 2), ("微信", 1)]), "WPS Office");
+        assert_eq!(first("w", &[("微信", 0), ("WPS Office", 0)]), "WPS Office");
     }
 
     struct TestDir(std::path::PathBuf);
@@ -1998,6 +2141,7 @@ mod tests {
         let target = dir.0.join("real");
         std::fs::create_dir(&target).unwrap();
         std::fs::write(target.join("Match.txt"), b"x").unwrap();
+        std::fs::write(dir.0.join("a.txt"), b"x").unwrap();
         // Junctions need no privileges, unlike symbolic links.
         let created = std::process::Command::new("cmd")
             .args(["/C", "mklink", "/J"])
@@ -2012,11 +2156,18 @@ mod tests {
             .files;
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].name, "link");
+        // A folder like any other, before the files.
+        assert!(listed[0].is_dir);
+        let listed = list_directory_sync(dir.0.to_str().unwrap(), "", &token).unwrap();
+        let names: Vec<_> = listed.files.iter().map(|item| &*item.name).collect();
+        assert_eq!(names, ["..", "link", "real", "a.txt"]);
+        let inside = list_directory_sync(&listed.files[1].path, "match", &token).unwrap();
+        assert_eq!(inside.files[0].name, "Match.txt");
         let preview =
             crate::preview::build_preview(&dir.0, &|entry| visible_entry(entry).is_none()).unwrap();
-        assert!(preview.content.lines().any(|line| line.ends_with(" link")));
+        assert!(preview.content.lines().any(|line| line == "📁 link"));
         let walk = Walk::start(vec![dir.0.clone()], Duration::from_secs(10));
-        let (found, _) = walk.search("match", 9, true, || false);
+        let (found, _) = walk.search("match", 9, Some(Stage::Near), || false);
         assert_eq!(found.len(), 1);
         assert!(found[0].path.ends_with("real/Match.txt"));
     }

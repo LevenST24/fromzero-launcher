@@ -17,6 +17,7 @@ pub struct FilePreview {
     /// Renderer key: image | pdf | audio | video | text | office | archive | folder | binary
     pub file_type: String,
     /// Text/listing body, or "asset" when the webview should load via convertFileSrc.
+    /// For binary: why nothing can be shown, if there is more to say than that.
     pub content: String,
     pub size: u64,
     pub modified: u64,
@@ -126,27 +127,28 @@ fn preview_folder(
     path: &Path,
     modified: u64,
     is_hidden: &dyn Fn(&std::fs::DirEntry) -> bool,
-) -> FilePreview {
+) -> Result<FilePreview, String> {
+    // Not to be called empty: the old user folder after Windows was installed
+    // again cannot be read either.
+    let entries = std::fs::read_dir(path).map_err(|e| read_error(&e, GONE))?;
     // The first ones as in Explorer, folders before files.
     let mut items = BTreeMap::new();
     let mut more = 0;
-    if let Ok(entries) = std::fs::read_dir(path) {
-        for (position, entry) in entries.flatten().enumerate() {
-            if is_hidden(&entry) {
+    for (position, entry) in entries.flatten().enumerate() {
+        if is_hidden(&entry) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let is_dir = entry.file_type().is_ok_and(crate::commands::is_folder);
+        let key = (!is_dir, Name::new(&name), position);
+        if items.len() == FOLDER_ITEMS {
+            more += 1;
+            if items.last_key_value().is_some_and(|(last, _)| key >= *last) {
                 continue;
             }
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
-            let key = (!is_dir, Name::new(&name), position);
-            if items.len() == FOLDER_ITEMS {
-                more += 1;
-                if items.last_key_value().is_some_and(|(last, _)| key >= *last) {
-                    continue;
-                }
-                items.pop_last();
-            }
-            items.insert(key, name);
+            items.pop_last();
         }
+        items.insert(key, name);
     }
     let mut lines: Vec<_> = items
         .iter()
@@ -155,7 +157,7 @@ fn preview_folder(
     if more > 0 {
         lines.push(format!("… 另有 {more} 项未显示"));
     }
-    ok("folder", lines.join("\n"), 0, modified)
+    Ok(ok("folder", lines.join("\n"), 0, modified))
 }
 
 /// UTF-8, UTF-16 with a byte order mark (Notepad's "Unicode"), or else GBK,
@@ -185,14 +187,33 @@ pub fn decode_text(bytes: &[u8], cut: bool) -> Option<String> {
         }
         Err(_) => {}
     }
+    // Line by line: into the log of a program that writes UTF-8, others write
+    // their messages in GBK. The end of a cut file may lack three bytes.
+    let mut text = String::with_capacity(bytes.len());
+    for line in bytes.split_inclusive(|&b| b == b'\n') {
+        text.push_str(&decode_line(line));
+    }
+    if cut {
+        text.truncate(text.trim_end_matches('\u{FFFD}').len());
+    }
+    Some(text)
+}
+
+/// A line of a text that is not all UTF-8. One damaged character, such as one
+/// that a program cut in half, must not make the others unreadable.
+fn decode_line(line: &[u8]) -> String {
+    let utf8 = String::from_utf8_lossy(line);
     #[cfg(target_os = "windows")]
-    // The longest GBK (GB18030) character is four bytes.
-    for end in (0..=if cut { 3 } else { 0 }).filter_map(|n| bytes.len().checked_sub(n)) {
-        if let Some(text) = decode_gbk(&bytes[..end]) {
-            return Some(text);
+    {
+        // GBK read as UTF-8 hardly ever gives a Chinese character, but almost
+        // always something that is none.
+        let bad = utf8.matches('\u{FFFD}').count();
+        let chinese = utf8.chars().filter(|&c| c >= '\u{800}').count() - bad;
+        if chinese <= bad && !line.is_ascii() {
+            return decode_damaged_gbk(line);
         }
     }
-    Some(String::from_utf8_lossy(bytes).into_owned())
+    utf8.into_owned()
 }
 
 /// Text in GB18030, which contains GBK and GB2312; None if it is not.
@@ -209,17 +230,42 @@ fn decode_gbk(bytes: &[u8]) -> Option<String> {
     }
 }
 
+/// GBK where bytes that belong to no character are allowed, each shown as one
+/// that cannot be read.
+#[cfg(target_os = "windows")]
+fn decode_damaged_gbk(mut bytes: &[u8]) -> String {
+    let mut text = String::new();
+    while !bytes.is_empty() {
+        let mut good = 0;
+        while let Some(len) = match bytes[good..] {
+            [..=0x7F, ..] => Some(1),
+            [0x81..=0xFE, 0x40..=0x7E | 0x80..=0xFE, ..] => Some(2),
+            [0x81..=0xFE, b'0'..=b'9', 0x81..=0xFE, b'0'..=b'9', ..] => Some(4),
+            _ => None,
+        } {
+            good += len;
+        }
+        let (whole, rest) = bytes.split_at(good);
+        text += &decode_gbk(whole).unwrap_or_else(|| String::from_utf8_lossy(whole).into_owned());
+        if !rest.is_empty() {
+            text.push('\u{FFFD}');
+        }
+        bytes = rest.get(1..).unwrap_or_default();
+    }
+    text
+}
+
 fn preview_text_file(path: &Path, size: u64, modified: u64) -> FilePreview {
     let file = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(e) => {
-            return ok("binary", format!("无法打开文件: {}", e), size, modified);
+            return ok("binary", read_error(&e, GONE), size, modified);
         }
     };
     let mut handle = file.take(TEXT_BYTES);
     let mut buffer = Vec::new();
-    if handle.read_to_end(&mut buffer).is_err() {
-        return ok("binary", String::new(), size, modified);
+    if let Err(e) = handle.read_to_end(&mut buffer) {
+        return ok("binary", read_error(&e, GONE), size, modified);
     }
     let cut = (size as usize) > buffer.len();
     let Some(text) = decode_text(&buffer, cut) else {
@@ -264,6 +310,10 @@ pub const GONE: &str = "文件不在了，可能已移走或删除";
 /// Why a file or folder cannot be read, for the user; `missing` if it does
 /// not exist.
 pub fn read_error(e: &std::io::Error, missing: &str) -> String {
+    // ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION
+    if cfg!(target_os = "windows") && matches!(e.raw_os_error(), Some(32 | 33)) {
+        return "其他程序正在使用，暂时无法读取".to_string();
+    }
     match e.kind() {
         std::io::ErrorKind::NotFound => missing.to_string(),
         std::io::ErrorKind::PermissionDenied => "没有权限查看".to_string(),
@@ -286,7 +336,7 @@ pub fn build_preview(
         .unwrap_or(0);
 
     if metadata.is_dir() {
-        return Ok(preview_folder(path, modified, is_hidden));
+        return preview_folder(path, modified, is_hidden);
     }
 
     #[cfg(target_os = "windows")]
@@ -363,7 +413,8 @@ pub fn build_preview(
     Ok(preview)
 }
 
-/// Resolve + safety gate used by the Tauri command.
+/// Where the path of a file leads, if that is on this computer. For every command
+/// that previews, opens or shows a file.
 pub fn resolve_preview_path(raw: &str, is_safe: &dyn Fn(&Path) -> bool) -> Result<PathBuf, String> {
     let path = PathBuf::from(raw);
     if !is_safe(&path) {
@@ -372,9 +423,6 @@ pub fn resolve_preview_path(raw: &str, is_safe: &dyn Fn(&Path) -> bool) -> Resul
     let path = crate::commands::real_path(&path).map_err(|e| read_error(&e, GONE))?;
     if !is_safe(&path) {
         return Err(NOT_LOCAL.to_string());
-    }
-    if !path.exists() {
-        return Err(format!("文件不存在: {}", raw));
     }
     Ok(path)
 }
@@ -443,6 +491,25 @@ mod tests {
         wanted.push("… 另有 3 项未显示".to_string());
         assert_eq!(lines(), wanted);
         std::fs::remove_dir_all(&dir).unwrap();
+        // One that cannot be read is not empty.
+        assert_eq!(preview_folder(&dir, 0, &|_| false).unwrap_err(), GONE);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_folder_without_permission_is_not_called_empty() {
+        let dir = std::env::temp_dir().join(format!("fz-{}-closed", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // S-1-1-0 is everyone; RD is the right to list.
+        let icacls = |args: [&str; 2]| {
+            let mut command = std::process::Command::new("icacls");
+            assert!(command.arg(&dir).args(args).status().unwrap().success());
+        };
+        icacls(["/deny", "*S-1-1-0:(RD)"]);
+        let preview = build_preview(&dir, &|_| false);
+        icacls(["/remove:d", "*S-1-1-0"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(preview.unwrap_err(), "没有权限查看");
     }
 
     #[test]
@@ -459,11 +526,38 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[test]
+    fn a_file_another_program_keeps_to_itself_is_said_to_be_in_use() {
+        use std::os::windows::fs::OpenOptionsExt;
+        for name in ["a.log", "a.docx", "a.unknown"] {
+            let path = std::env::temp_dir().join(format!("fz-{}-used-{name}", std::process::id()));
+            let mut options = std::fs::OpenOptions::new();
+            let held = options.write(true).create(true).share_mode(0).open(&path);
+            let preview = build_preview(&path, &|_| false).unwrap();
+            drop(held.unwrap());
+            std::fs::remove_file(&path).unwrap();
+            assert!(preview.content.contains("其他程序正在使用"), "{preview:?}");
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
     fn gbk_text_is_readable() {
         // 安装说明 in GBK, as old programs write their readme files.
         let gbk = b"\xB0\xB2\xD7\xB0\xCB\xB5\xC3\xF7";
         assert_eq!(decode_text(gbk, false).unwrap(), "安装说明");
         assert_eq!(decode_text(&gbk[..7], true).unwrap(), "安装说");
+        // A log with one name cut in the middle, 户 without its second byte.
+        let damaged = b"\xD3\xC3\xBB\n\xB0\xB2\xD7\xB0";
+        assert_eq!(decode_text(damaged, false).unwrap(), "用\u{FFFD}\n安装");
+        // UTF-8 with a line in GBK between, and with a character cut in half.
+        let mixed = [
+            "登录成功\n".as_bytes(),
+            gbk,
+            b"\n",
+            &"登录成功".as_bytes()[..11],
+        ];
+        let text = decode_text(&mixed.concat(), false).unwrap();
+        assert_eq!(text, "登录成功\n安装说明\n登录成\u{FFFD}");
         // Neither UTF-8 nor GBK: shown as before.
         assert_eq!(decode_text(b"caf\xE9", false).unwrap(), "caf\u{FFFD}");
     }

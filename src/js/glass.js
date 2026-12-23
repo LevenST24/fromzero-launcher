@@ -255,6 +255,9 @@ async function handleWindowBlur() {
   }
   setTimeout(async () => {
     if (!document.hasFocus() && glassState === "Stopping") {
+      // Left from inside a PDF, it would get the keyboard again at the next
+      // summon, and typing would go nowhere.
+      if (document.activeElement instanceof HTMLIFrameElement) searchInput?.focus();
       try {
         await appWindow.hide();
       } catch (e) {
@@ -374,6 +377,13 @@ export function setGlassFps(val) {
   activeGlassFps = val;
 }
 
+/**
+ * The radius of the circle that meets the glass in the middle of its corner,
+ * which is a superellipse of `radius` and exponent `n` and so less round.
+ */
+const pageCorner = (radius, n) =>
+  radius * (1 - 2 ** (-1 / n)) / (1 - Math.SQRT1_2);
+
 // Helper: Apply visual configurations to DOM/CSS in real time
 export function applyVisualSettings(config) {
   const container = launcherContainer;
@@ -403,7 +413,7 @@ export function applyVisualSettings(config) {
   );
   container.style.setProperty(
     "--corner-radius",
-    `${glassSettings.cornerRadius}px`,
+    `${pageCorner(glassSettings.cornerRadius, glassSettings.squircleN)}px`,
   );
 
   // Re-render the recent apps grid only when layout-affecting values change;
@@ -1081,14 +1091,4 @@ function drawGlass() {
       launcherContainer.classList.add("liquid-glass-active");
     }
   }
-}
-
-// Development aid: render a static RGBA frame (used by the browser preview
-// harness; harmless in the app).
-export function renderStaticFrame(pixels, w, h) {
-  if (!bgCanvas) return false;
-  if (!webglInitialized && !initWebGL(bgCanvas)) return false;
-  uploadFrame(pixels, w, h);
-  drawGlass();
-  return true;
 }

@@ -3569,7 +3569,25 @@ fn recover(n: &'static Native) {
     }
 }
 
+/// Captures `monitor`. A kept capture item may no longer work (its monitor went
+/// away, or Explorer was restarted): then once more with a new one.
 fn open_session(
+    n: &'static Native,
+    device: &IDirect3DDevice,
+    monitor: HMONITOR,
+    epoch: u64,
+) -> windows::core::Result<Session> {
+    let kept = lock(&n.item).is_some();
+    match try_session(n, device, monitor, epoch) {
+        Err(_) if kept => {
+            *lock(&n.item) = None;
+            try_session(n, device, monitor, epoch)
+        }
+        opened => opened,
+    }
+}
+
+fn try_session(
     n: &'static Native,
     device: &IDirect3DDevice,
     monitor: HMONITOR,
@@ -3600,17 +3618,8 @@ fn open_session(
     );
     let refresh = refresh_period(monitor);
 
-    // A kept item that no longer works (its monitor went away) is replaced.
-    let (item, size, kept) = capture_item(n, monitor, mon_size, false)?;
-    let (item, size, pool, session) = match capture_objects(device, &item, size) {
-        Ok((pool, session)) => (item, size, pool, session),
-        Err(_) if kept => {
-            let (item, size, _) = capture_item(n, monitor, mon_size, true)?;
-            let (pool, session) = capture_objects(device, &item, size)?;
-            (item, size, pool, session)
-        }
-        Err(e) => return Err(e),
-    };
+    let (item, size) = capture_item(n, monitor, mon_size)?;
+    let (pool, session) = capture_objects(device, &item, size)?;
 
     let _ = session.SetIsCursorCaptureEnabled(false);
     let _ = session.SetIsBorderRequired(false);
@@ -3652,22 +3661,18 @@ fn open_session(
     })
 }
 
-/// The capture item for `monitor`, its size, and whether it is the one kept
-/// from an earlier session. Making one takes about 50 ms, most of a capture
-/// start, so it is kept; a new one is made for another monitor, after a mode
-/// change, or when asked (`fresh`: the kept one failed).
+/// The capture item for `monitor` and its size. Making one takes about 50 ms,
+/// most of a capture start, so it is kept for the next session; a new one is
+/// made for another monitor and after a mode change.
 fn capture_item(
     n: &Native,
     monitor: HMONITOR,
     mon_size: (i32, i32),
-    fresh: bool,
-) -> windows::core::Result<(GraphicsCaptureItem, SizeInt32, bool)> {
+) -> windows::core::Result<(GraphicsCaptureItem, SizeInt32)> {
     let mut kept = lock(&n.item);
-    if !fresh {
-        if let Some(k) = kept.as_ref() {
-            if k.monitor == monitor && k.mon_size == mon_size {
-                return Ok((k.item.clone(), k.size, true));
-            }
+    if let Some(k) = kept.as_ref() {
+        if k.monitor == monitor && k.mon_size == mon_size {
+            return Ok((k.item.clone(), k.size));
         }
     }
     *kept = None;
@@ -3680,7 +3685,7 @@ fn capture_item(
         size,
         item: item.clone(),
     });
-    Ok((item, size, false))
+    Ok((item, size))
 }
 
 /// A frame pool on `device` for `item` (of `size`), and a capture session on it.

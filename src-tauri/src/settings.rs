@@ -320,32 +320,6 @@ pub fn load_settings(app_handle: &AppHandle) -> Settings {
     settings
 }
 
-#[cfg(target_os = "windows")]
-fn save_settings_win_atomic(
-    from_path: &std::path::Path,
-    to_path: &std::path::Path,
-) -> Result<(), String> {
-    use std::os::windows::ffi::OsStrExt;
-
-    extern "system" {
-        fn MoveFileExW(
-            lpExistingFileName: *const u16,
-            lpNewFileName: *const u16,
-            dwFlags: u32,
-        ) -> i32;
-    }
-    const MOVEFILE_REPLACE_EXISTING: u32 = 1;
-
-    let from: Vec<u16> = from_path.as_os_str().encode_wide().chain(Some(0)).collect();
-    let to: Vec<u16> = to_path.as_os_str().encode_wide().chain(Some(0)).collect();
-
-    let ok = unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_REPLACE_EXISTING) };
-    if ok == 0 {
-        return Err(not_written(std::io::Error::last_os_error()));
-    }
-    Ok(())
-}
-
 /// For the user: the settings window shows it.
 fn not_written(e: std::io::Error) -> String {
     format!("设置文件无法写入（{e}）")
@@ -369,24 +343,19 @@ pub fn save_settings(app_handle: &AppHandle, settings: &Settings) -> Result<(), 
         tmp_path.push("settings.json.tmp");
 
         // Write temporary file and sync to disk
-        {
-            let mut file = File::create(&tmp_path).map_err(not_written)?;
-            file.write_all(content.as_bytes()).map_err(not_written)?;
-            file.sync_all().map_err(not_written)?;
+        let written = File::create(&tmp_path)
+            .and_then(|mut file| {
+                file.write_all(content.as_bytes())?;
+                file.sync_all()
+            })
+            .map_err(not_written);
+        if written.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+            return written;
         }
 
-        // Perform atomic replacement: MoveFileExW on Windows (NTFS single-step transaction),
-        // or std::fs::rename on POSIX systems (which is natively atomic).
-        let replace_res = {
-            #[cfg(target_os = "windows")]
-            {
-                save_settings_win_atomic(&tmp_path, &path)
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                fs::rename(&tmp_path, &path).map_err(not_written)
-            }
-        };
+        // Replaces the old file in one step, on Windows too.
+        let replace_res = fs::rename(&tmp_path, &path).map_err(not_written);
 
         // Clean up temp file on failure to avoid leaking temp files
         if replace_res.is_err() {
@@ -453,9 +422,7 @@ pub fn apply_autostart_setting(app_handle: &tauri::AppHandle, enabled: bool) -> 
     let autostart_manager = app_handle.autolaunch();
 
     if enabled {
-        autostart_manager
-            .enable()
-            .map_err(|e| format!("Failed to enable autostart: {}", e))?;
+        autostart_manager.enable().map_err(|e| e.to_string())?;
         #[cfg(target_os = "windows")]
         if let Ok(exe) = std::env::current_exe() {
             quote_autostart_path(&app_handle.package_info().name, &exe)?;

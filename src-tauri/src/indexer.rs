@@ -1,12 +1,16 @@
-use crate::libraries::{is_link, Game};
+use crate::libraries::{self, Game};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use tauri::Manager;
 use tauri::{AppHandle, Emitter};
+#[cfg(target_os = "windows")]
+use windows::Win32::System::WindowsProgramming::{
+    DRIVE_FIXED, DRIVE_NO_ROOT_DIR, DRIVE_RAMDISK, DRIVE_REMOTE, DRIVE_REMOVABLE, DRIVE_UNKNOWN,
+};
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct AppItem {
@@ -312,11 +316,11 @@ pub fn scan_start_menu(app_handle: &AppHandle) -> Result<Vec<AppItem>, String> {
     Ok(apps)
 }
 
-/// What the game stores' own shortcuts among `apps` open.
-fn shortcut_links(apps: &[AppItem]) -> HashSet<String> {
+/// The games that the stores' own shortcuts among `apps` open.
+fn shortcut_games(apps: &[AppItem]) -> HashSet<String> {
     apps.iter()
         .filter(|app| is_url_file(Path::new(&app.path)))
-        .filter_map(|app| url_file_value(Path::new(&app.path), "URL"))
+        .filter_map(|app| libraries::id(&url_file_value(Path::new(&app.path), "URL")?))
         .collect()
 }
 
@@ -328,18 +332,24 @@ fn add_games(
     seen: &mut HashSet<String>,
     icons_dir: &Path,
 ) {
-    let links = shortcut_links(apps);
+    let with_shortcut = shortcut_games(apps);
     // Some games share a folder, like those of Half-Life 2.
     let mut programs = HashSet::new();
     for game in games {
         let mut state = ScanState::new(icons_dir, HashSet::new());
         let library = game.folder.parent().unwrap_or(&game.folder);
         state.detect(&game.folder, 0, library);
-        let listed = links.contains(&game.link) || !state.seen.is_disjoint(seen);
+        // Another one than the drive walk would take, perhaps.
+        let program = game.program.map(|file| file.to_string_lossy().into_owned());
+        state
+            .seen
+            .extend(program.iter().map(|file| file.to_lowercase()));
+        let listed = libraries::id(&game.link).is_some_and(|id| with_shortcut.contains(&id))
+            || !state.seen.is_disjoint(seen);
         if !listed {
             let folder = || game.folder.to_string_lossy().into_owned();
-            let program = state.apps.into_iter().next();
-            let target = program.map_or_else(folder, |app| app.target);
+            let found = || state.apps.into_iter().next().map(|app| app.target);
+            let target = program.or_else(found).unwrap_or_else(folder);
             apps.push(make_app_item(game.name, game.link, target, icons_dir));
         }
         programs.extend(state.seen);
@@ -351,18 +361,49 @@ fn add_games(
 /// found before, unless the Start Menu has them now.
 pub fn keep_libraries(apps: &mut Vec<AppItem>, previous: &[AppItem]) {
     let known: HashSet<String> = apps.iter().map(|a| a.target.to_lowercase()).collect();
-    let links = shortcut_links(apps);
+    let with_shortcut = shortcut_games(apps);
     apps.extend(
         previous
             .iter()
             // Found by the drive walk: the program itself, not a shortcut.
             .filter(|a| {
                 a.path == a.target && a.path.to_lowercase().ends_with(".exe")
-                    || is_link(&a.path) && !links.contains(&a.path)
+                    || libraries::id(&a.path).is_some_and(|id| !with_shortcut.contains(&id))
             })
             .filter(|a| !known.contains(&a.target.to_lowercase()))
             .cloned(),
     );
+}
+
+/// A path without the numbers of a version: that of a new one is the same.
+fn without_version(path: &str) -> String {
+    let version = |c| matches!(c, '0'..='9' | '.' | '-' | '_' | ' ');
+    path.to_lowercase().replace(version, "")
+}
+
+/// The path of the app that was listed as `old` before, if it has another one
+/// now: a shortcut or a game's link has taken the place of the program itself,
+/// or a new version is in a folder or has a shortcut of its own, as "Blender
+/// 4.5.lnk" after "Blender 4.2.lnk".
+pub fn moved_to<'a>(old: &str, apps: &'a [AppItem]) -> Option<&'a str> {
+    if apps.iter().any(|app| app.path == old) {
+        return None;
+    }
+    let same_program = |app: &&AppItem| app.target.eq_ignore_ascii_case(old);
+    if let Some(app) = apps.iter().find(same_program) {
+        return Some(&app.path);
+    }
+    // The numbers of a link or a packaged app are no version.
+    let is_file = |path: &str| path.get(1..3) == Some(":\\");
+    if !is_file(old) || on_network(old) || Path::new(old).exists() {
+        return None;
+    }
+    let name = without_version(old);
+    let mut found = apps
+        .iter()
+        .filter(|app| is_file(&app.path) && without_version(&app.path) == name);
+    let app = found.next()?;
+    found.next().is_none().then_some(&app.path)
 }
 
 fn get_path_hash(input: &str) -> u64 {
@@ -388,18 +429,22 @@ fn program_name<'a>(path: &'a str, target: &'a str) -> &'a str {
     }
 }
 
+/// One of Windows' DRIVE_ constants.
+#[cfg(target_os = "windows")]
+fn drive_type(letter: u8) -> u32 {
+    use windows::{core::PCWSTR, Win32::Storage::FileSystem::GetDriveTypeW};
+    let root = [letter, b':', b'\\', 0].map(u16::from);
+    // SAFETY: `root` ends with a zero.
+    unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) }
+}
+
 /// Whether the file is on another computer. Just asking about it takes many
 /// seconds while that one is off.
-fn on_network(path: &str) -> bool {
+pub fn on_network(path: &str) -> bool {
     match path.as_bytes() {
         [b'\\', b'\\', ..] => true,
         #[cfg(target_os = "windows")]
-        [letter, b':', ..] => {
-            const DRIVE_REMOTE: u32 = 4;
-            let root = [*letter, b':', b'\\', 0];
-            // SAFETY: `root` ends with a zero.
-            unsafe { winapi::um::fileapi::GetDriveTypeA(root.as_ptr().cast()) == DRIVE_REMOTE }
-        }
+        [letter, b':', ..] => drive_type(*letter) == DRIVE_REMOTE,
         _ => false,
     }
 }
@@ -702,7 +747,7 @@ pub fn secondary_drives(include_removable: bool) -> Vec<String> {
     let system_drive = std::env::var("SystemDrive")
         .unwrap_or_else(|_| "C:".to_string())
         .to_uppercase();
-    let mask = unsafe { winapi::um::fileapi::GetLogicalDrives() };
+    let mask = unsafe { windows::Win32::Storage::FileSystem::GetLogicalDrives() };
     let mut roots = Vec::new();
     for i in 0..26u32 {
         if mask & (1 << i) == 0 {
@@ -713,13 +758,13 @@ pub fn secondary_drives(include_removable: bool) -> Vec<String> {
         if prefix.eq_ignore_ascii_case(&system_drive) || (include_removable && i < 2) {
             continue;
         }
-        let root = format!("{}:\\", letter);
-        if let Ok(c) = std::ffi::CString::new(root.clone()) {
-            // DRIVE_REMOVABLE == 2, DRIVE_FIXED == 3, DRIVE_RAMDISK == 6
-            let dtype = unsafe { winapi::um::fileapi::GetDriveTypeA(c.as_ptr()) };
-            if dtype == 3 || (include_removable && matches!(dtype, 2 | 6)) {
-                roots.push(root);
-            }
+        let wanted = match drive_type(b'A' + i as u8) {
+            DRIVE_FIXED => true,
+            DRIVE_REMOVABLE | DRIVE_RAMDISK => include_removable,
+            _ => false,
+        };
+        if wanted {
+            roots.push(prefix + "\\");
         }
     }
     roots
@@ -734,19 +779,13 @@ pub fn secondary_drives(_include_removable: bool) -> Vec<String> {
 #[cfg(target_os = "windows")]
 pub fn on_local_drive(path: &Path) -> bool {
     use std::path::{Component, Prefix};
-    const UNKNOWN: u32 = 0;
-    const NO_ROOT: u32 = 1;
-    const REMOTE: u32 = 4;
     let Some(Component::Prefix(prefix)) = path.components().next() else {
         return false;
     };
     let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = prefix.kind() else {
         return false;
     };
-    let root = [letter, b':', b'\\', 0];
-    // SAFETY: `root` ends with a zero.
-    let kind = unsafe { winapi::um::fileapi::GetDriveTypeA(root.as_ptr().cast()) };
-    ![UNKNOWN, NO_ROOT, REMOTE].contains(&kind)
+    ![DRIVE_UNKNOWN, DRIVE_NO_ROOT_DIR, DRIVE_REMOTE].contains(&drive_type(letter))
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -964,19 +1003,49 @@ pub fn scan_libraries(app_handle: &AppHandle, apps: &mut Vec<AppItem>, previous:
     // Seed dedup with Start Menu targets so a game already pinned there isn't
     // duplicated by the drive walk.
     let mut seen: HashSet<String> = apps.iter().map(|a| a.target.to_lowercase()).collect();
-    add_games(apps, crate::libraries::installed(), &mut seen, &icons_dir);
+    add_games(apps, libraries::installed(), &mut seen, &icons_dir);
     let mut state = ScanState::new(&icons_dir, seen);
+
+    let settings = crate::settings::load_settings(app_handle);
+    let searched = searched_folders(&settings);
+    *READ.lock().unwrap_or_else(|e| e.into_inner()) = readable(&searched, &[]);
 
     state.auto_scan();
 
-    let settings = crate::settings::load_settings(app_handle);
     if !settings.custom_app_dirs.is_empty() {
         state.scan_dirs(&settings.custom_app_dirs);
     }
 
-    let mut searched = secondary_drives(false);
-    searched.extend(settings.custom_app_dirs);
     state.add_to(apps, &still_searched(previous, &searched));
+}
+
+/// The folders that could be read when programs were last looked for in them.
+static READ: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Where programs are looked for besides the Start Menu and the desktop.
+fn searched_folders(settings: &crate::settings::Settings) -> Vec<String> {
+    let mut folders = secondary_drives(false);
+    folders.extend(settings.custom_app_dirs.iter().cloned());
+    folders
+}
+
+/// Those of `folders` that can be read, less the ones `known` to be. A computer
+/// that is off would take long to say so.
+fn readable(folders: &[String], known: &[String]) -> Vec<String> {
+    let new = folders
+        .iter()
+        .filter(|folder| !known.contains(folder) && !on_network(folder.trim()));
+    new.filter(|folder| fs::read_dir(folder.trim()).is_ok())
+        .cloned()
+        .collect()
+}
+
+/// Whether a drive or folder can be read now that could not be the last time: a
+/// disk that was plugged in or unlocked since. Leaves the other ones asleep.
+pub fn has_new_folder(app_handle: &AppHandle) -> bool {
+    let known = READ.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let folders = searched_folders(&crate::settings::load_settings(app_handle));
+    !readable(&folders, &known).is_empty()
 }
 
 /// The programs below `folders`, without those of a folder that the user has
@@ -1129,6 +1198,39 @@ mod tests {
         assert!(!Path::new(&old.icon_path).exists());
         assert!(Path::new(&new.icon_path).exists() && exe.exists());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_app_is_recognized_after_an_update_moved_it() {
+        let apps: Vec<_> = [
+            (r"C:\Menu\Blender 4.5.lnk", r"C:\Blender 4.5\blender.exe"),
+            (r"D:\Tools\Everything-1.5.0\Everything.exe", ""),
+            (r"D:\Tools\Python313\python.exe", ""),
+            (r"D:\Tools\Python314\python.exe", ""),
+            ("steam://rungameid/620", r"D:\Steam\Portal 2\portal2.exe"),
+            ("steam://rungameid/400", r"D:\Steam\Portal\hl2.exe"),
+        ]
+        .iter()
+        .map(|(path, target)| {
+            make_app_item("".into(), path.to_string(), target.to_string(), "".as_ref())
+        })
+        .collect();
+        for (old, new) in [
+            (r"C:\Menu\Blender 4.2.lnk", Some(apps[0].path.as_str())),
+            (
+                r"D:\Tools\Everything-1.4.1.1024\Everything.exe",
+                Some(&apps[1].path),
+            ),
+            // The program itself was listed; now the store's link is.
+            (r"d:\steam\portal 2\Portal2.exe", Some(&apps[4].path)),
+            // Still there, one of two, another drive, and another game.
+            (r"D:\Tools\Python313\python.exe", None),
+            (r"D:\Tools\Python312\python.exe", None),
+            (r"E:\Tools\Everything-1.4.1.1024\Everything.exe", None),
+            ("steam://rungameid/70", None),
+        ] {
+            assert_eq!(moved_to(old, &apps), new, "{old}");
+        }
     }
 
     #[test]
@@ -1307,7 +1409,7 @@ mod tests {
     #[test]
     fn a_steam_game_is_listed_once_and_started_by_steam() {
         let top = std::env::temp_dir().join(format!("fz-games-{}", std::process::id()));
-        crate::libraries::tests::install(
+        libraries::tests::install(
             &top,
             &[
                 ("Steam", 367520, "Hollow Knight", "Hollow Knight", 4),
@@ -1345,7 +1447,7 @@ mod tests {
 
         let mut apps = start_menu.to_vec();
         let mut seen = apps.iter().map(|a| a.target.to_lowercase()).collect();
-        let games = crate::libraries::steam_games(&top.join("Steam"));
+        let games = libraries::steam_games(&top.join("Steam"));
         add_games(&mut apps, games, &mut seen, &top);
         let mut state = ScanState::new(&top, seen);
         for folder in ["Steam", "Library"] {
@@ -1467,6 +1569,22 @@ mod tests {
         let kept = still_searched(&previous, &folders);
         assert_eq!(kept.iter().map(|a| &a.name).collect::<Vec<_>>(), ["Tool"]);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_disk_that_was_plugged_in_since_is_noticed() {
+        let disk = std::env::temp_dir().join(format!("fz-disk-{}", std::process::id()));
+        let folders = [
+            std::env::temp_dir().to_string_lossy().into_owned(),
+            format!(" {} ", disk.display()),
+            r"\\nas\tools".to_string(),
+        ];
+        let known = readable(&folders, &[]);
+        assert_eq!(known, folders[..1]);
+        assert!(readable(&folders, &known).is_empty());
+        fs::create_dir(&disk).unwrap();
+        assert_eq!(readable(&folders, &known), folders[1..2]);
+        fs::remove_dir(&disk).unwrap();
     }
 
     /// The names found below a folder `name` that holds `files`.

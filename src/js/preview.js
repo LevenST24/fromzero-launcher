@@ -12,6 +12,7 @@ const previewCache = new Map();
 const PREVIEW_CACHE_MAX = 48;
 /** Skip re-fetch if same path is already showing */
 let activePreviewPath = null;
+let activePreviewModified = 0;
 let previewDebounceTimeout = null;
 let pdfFetch = null;
 
@@ -165,6 +166,21 @@ export function pausePreview() {
     .forEach((player) => player.pause());
 }
 
+/** A sheet comes as lines of cells between tabs. */
+function sheetTable(text) {
+  const table = document.createElement("table");
+  table.className = "preview-sheet";
+  for (const line of text.split("\n")) {
+    const row = table.insertRow();
+    for (const value of line.split("\t")) {
+      const cell = row.insertCell();
+      cell.textContent = value;
+      cell.classList.toggle("number", /^-?[\d.,]+%?$/.test(value));
+    }
+  }
+  return table;
+}
+
 /**
  * Frontend preview renderers keyed by backend `file_type`.
  * Asset media: content === "asset" → convertFileSrc(path).
@@ -294,6 +310,8 @@ const PREVIEW_RENDERERS = {
   },
   office(el, _item, preview) {
     if (!preview.content) return appendPreviewEmpty(el, "无法提取文档内容");
+    const [, sheet] = preview.content.match(/^📊[^\n]*\n\n(.*)$/su) || [];
+    if (sheet && sheet !== "（没有内容）") return void el.appendChild(sheetTable(sheet));
     const pre = document.createElement("pre");
     pre.className = "preview-office";
     pre.textContent = preview.content;
@@ -326,13 +344,15 @@ const PREVIEW_RENDERERS = {
     if (!ul.childElementCount) return appendPreviewEmpty(el, "空文件夹");
     el.appendChild(ul);
   },
-  binary(el) {
-    appendPreviewEmpty(el, "不可直接预览");
+  binary(el, _item, preview) {
+    appendPreviewEmpty(el, preview.content || "不可直接预览");
   },
 };
 
 function renderPreviewBody(previewContent, item, preview) {
   clearChildren(previewContent);
+  // Filled again at once, it would stay where the last file was scrolled to.
+  previewContent.scrollTop = 0;
   const renderer =
     PREVIEW_RENDERERS[preview.file_type] || PREVIEW_RENDERERS.binary;
   try {
@@ -367,7 +387,11 @@ async function showPreview(item) {
 
   const requestedPath = item.data.path;
   // Same path already rendered — skip redundant work
-  if (activePreviewPath === requestedPath && previewPanel.classList.contains("active")) {
+  if (
+    activePreviewPath === requestedPath &&
+    activePreviewModified === item.data.modified &&
+    previewPanel.classList.contains("active")
+  ) {
     return;
   }
 
@@ -379,10 +403,9 @@ async function showPreview(item) {
 
   const applyPreview = (preview) => {
     if (requestId !== previewRequestId) return;
+    // No selection: the user typed on, and the old rows are still there.
     const selected = state.filteredItems[state.selectedIndex];
-    if (!selected || !selected.data || selected.data.path !== requestedPath) {
-      return;
-    }
+    if (selected && selected.data?.path !== requestedPath) return;
     const metaParts = [];
     if (preview.size > 0) metaParts.push(formatFileSize(preview.size));
     if (preview.modified) metaParts.push(formatDate(preview.modified));
@@ -392,6 +415,7 @@ async function showPreview(item) {
     previewMeta.textContent = metaParts.join(" · ") || "";
     renderPreviewBody(previewContent, item, preview);
     activePreviewPath = requestedPath;
+    activePreviewModified = item.data.modified;
   };
 
   const cached = previewCache.get(requestedPath);
@@ -420,6 +444,13 @@ async function showPreview(item) {
     appendPreviewEmpty(previewContent, typeof e === "string" ? e : "无法加载预览");
     activePreviewPath = null;
   }
+}
+
+/** The query changed: like the old rows, the preview stays until the new ones
+ *  are there. Closing it meanwhile would make the list jump at every letter. */
+export function holdPreview() {
+  clearTimeout(previewDebounceTimeout);
+  pausePreview();
 }
 
 export function hidePreview() {

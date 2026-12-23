@@ -10,7 +10,6 @@
     --font-mono: "Cascadia Code", "Fira Code", "Consolas", monospace;
 
     /* Dark theme (default) */
-    --bg-primary: rgba(18, 18, 24, 0.45);
     --text-primary: rgba(255, 255, 255, 0.92);
     --text-secondary: rgba(255, 255, 255, 0.84);
     --text-dim: rgba(255, 255, 255, 0.7);
@@ -28,7 +27,6 @@
 }
 
 [data-theme="light"] {
-    --bg-primary: rgba(240, 240, 245, 0.45);
     --text-primary: rgba(0, 0, 0, 0.88);
     --text-secondary: rgba(0, 0, 0, 0.76);
     --text-dim: rgba(0, 0, 0, 0.64);
@@ -75,7 +73,7 @@ body {
     position: relative;
     width: 100%;
     height: 100%;
-    border-radius: var(--corner-radius, 30px);
+    border-radius: var(--corner-radius, 15px);
     overflow: hidden;
     background: transparent;
     color: var(--text-primary);
@@ -85,6 +83,14 @@ body {
     isolation: isolate;
     display: flex;
     flex-direction: column;
+    /* Only the preview is there to be copied. A selection that leaves it, or
+       Ctrl+A in it, would take the rows and the footer along. */
+    user-select: none;
+}
+
+.preview-content,
+.settings-error {
+    user-select: text;
 }
 
 #bg-canvas {
@@ -484,6 +490,30 @@ body {
     max-height: 260px;
 }
 
+.preview-content:has(.preview-sheet) {
+    overflow-x: auto;
+}
+
+.preview-content .preview-sheet {
+    border-collapse: collapse;
+    font-size: 11px;
+    line-height: 1.5;
+    white-space: nowrap;
+}
+
+.preview-content .preview-sheet td {
+    max-width: 180px;
+    padding: 2px 8px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    border: 1px solid var(--border-light);
+}
+
+.preview-content .preview-sheet .number {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+}
+
 /* Archive listing (7z / zip / tar) */
 .preview-content pre.preview-archive {
     font-family: var(--font-sans);
@@ -829,14 +859,14 @@ body {
        container in a separate compositing layer (the container has
        transform/isolation/will-change), so backdrop-filter cannot reach it and
        leaves the background fully visible. A solid fill reliably hides it.
-       The radius is intentionally a few px LARGER than the glass corner so the
-       fill's corners tuck inside the shader-rendered rounded shape — this is
-       what prevents the square corners from leaking out. */
+       The radius is a little LARGER than the one that fits the glass
+       (pageCorner in glass.js), so that the fill's corners stay inside the
+       shader-rendered shape. */
     background: var(--modal-bg);
     display: flex;
     align-items: center;
     justify-content: center;
-    border-radius: calc(var(--corner-radius, 30px) + 6px);
+    border-radius: calc(var(--corner-radius, 15px) + 1px);
     overflow: hidden;
     transform: translate3d(0, 0, 0);
     opacity: 0;

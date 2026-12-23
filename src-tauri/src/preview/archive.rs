@@ -5,7 +5,7 @@
 //! in a .tar.gz.
 
 use super::{read_error, GONE};
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -62,53 +62,32 @@ fn format_listing(
             out.push_str(&format!("{} {}  ({})\n", icon, name, format_size(*size)));
         }
     }
-    if total > entries.len() || !total_is_exact {
-        let more = total.saturating_sub(entries.len());
-        if more > 0 {
-            out.push_str(&format!("\n… 另有 {} 项未显示", more));
-        } else if !total_is_exact {
-            out.push_str("\n… 条目过多，仅展示部分");
-        }
+    if total > entries.len() {
+        let more = total - entries.len();
+        out.push_str(&format!("\n… 另有 {} 项未显示", more));
     }
     out.trim_end().to_string()
 }
 
-/// ZIP / JAR / APK / EPUB / (etc.) listing via the `zip` crate.
+/// ZIP / JAR / APK / EPUB / (etc.). Not with the `zip` crate, which reads the
+/// whole table of contents before it lists the first entry, and looks for one
+/// through all of a file that has none: a half-copied one of many GB, or a RAR
+/// that is only called .zip.
 pub fn preview_zip(path: &Path) -> Result<String, String> {
-    let meta = std::fs::metadata(path).map_err(|e| read_error(&e, GONE))?;
-    let archive_bytes = meta.len();
-    let file = std::fs::File::open(path).map_err(|e| read_error(&e, GONE))?;
-    // ZipArchive reads the end-of-central-directory; it does not load all payloads.
-    let mut archive = zip::ZipArchive::new(file).map_err(|_| DAMAGED)?;
-
-    let total = archive.len();
-    let mut entries: Vec<(bool, String, u64)> = Vec::new();
-    // Prefer a stable sample: first MAX_ENTRIES_LIST entries by index, then sort for display
-    let take_n = total.min(MAX_ENTRIES_LIST);
-    for i in 0..take_n {
-        // Raw: only the entry's header, so encrypted archives and compression
-        // methods we cannot unpack are listed too.
-        let Ok(f) = archive.by_index_raw(i) else {
-            continue;
-        };
-        // Zip files made by Chinese Windows name their entries in GBK, which
-        // the zip crate takes for an old DOS code page.
-        let name = super::decode_text(f.name_raw(), false).unwrap_or_else(|| f.name().to_string());
-        let name = name.replace('\\', "/");
-        let is_dir = f.is_dir() || name.ends_with('/');
-        let size = f.size();
-        let display = name.trim_end_matches('/').to_string();
-        if display.is_empty() {
-            continue;
+    let mut file = std::fs::File::open(path).map_err(|e| read_error(&e, GONE))?;
+    let archive_bytes = file.metadata().map_or(0, |m| m.len());
+    let (table, total) = zip_table(&mut file, archive_bytes).ok_or(DAMAGED)?;
+    let mut entries = Vec::new();
+    if total > 0 {
+        file.seek(SeekFrom::Start(table)).map_err(|_| DAMAGED)?;
+        let mut table = BufReader::new(file);
+        entries.extend((0..total.min(MAX_ENTRIES_LIST)).map_while(|_| zip_entry(&mut table)));
+        if entries.is_empty() {
+            return Err(DAMAGED.to_string());
         }
-        entries.push((is_dir, display, size));
     }
-
-    entries.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
-    });
-
+    entries.retain(|(_, name, _)| !name.is_empty());
+    sort_entries(&mut entries);
     Ok(format_listing(
         "ZIP 压缩包",
         archive_bytes,
@@ -116,6 +95,109 @@ pub fn preview_zip(path: &Path) -> Result<String, String> {
         true,
         &entries,
     ))
+}
+
+const ZIP_ENTRY: &[u8] = b"PK\x01\x02";
+
+/// Little-endian, as all numbers in a zip; None beyond the end.
+fn number(bytes: &[u8], at: usize, len: usize) -> Option<u64> {
+    let bytes = bytes.get(at..at + len)?;
+    Some(bytes.iter().rev().fold(0, |n, &b| n << 8 | u64::from(b)))
+}
+
+/// Where the table of contents starts and how many entries it has. The note
+/// that says so ends the file, but for a comment of at most 64 KB.
+fn zip_table(file: &mut std::fs::File, size: u64) -> Option<(u64, usize)> {
+    const END: usize = 22;
+    /// From 4 GB or 65535 entries on, a larger note and a pointer to it stand
+    /// before that one.
+    const LOCATOR: usize = 20;
+    const LARGE_END: u64 = 56;
+    let mut read = |at: u64, len: u64| {
+        let mut bytes = Vec::new();
+        file.seek(SeekFrom::Start(at)).ok()?;
+        file.by_ref().take(len).read_to_end(&mut bytes).ok()?;
+        Some(bytes)
+    };
+    let tail_at = size.saturating_sub((LOCATOR + END + 0xFFFF) as u64);
+    let tail = read(tail_at, size - tail_at)?;
+    let end = (0..=tail.len().checked_sub(END)?).rev().find(|&at| {
+        tail[at..].starts_with(b"PK\x05\x06")
+            && number(&tail, at + 20, 2).is_some_and(|n| at + END + n as usize <= tail.len())
+    })?;
+    let mut total = number(&tail, end + 10, 2)?;
+    let mut table_size = number(&tail, end + 12, 4)?;
+    let mut table = number(&tail, end + 16, 4)?;
+    let mut table_end = tail_at + end as u64;
+    let locator = end.checked_sub(LOCATOR).map(|at| &tail[at..]);
+    if let Some(locator) = locator.filter(|l| l.starts_with(b"PK\x06\x07")) {
+        let just_before = table_end.checked_sub(LOCATOR as u64 + LARGE_END);
+        for at in [number(locator, 8, 8), just_before].into_iter().flatten() {
+            let large = read(at, LARGE_END)?;
+            if large.starts_with(b"PK\x06\x06") {
+                total = number(&large, 32, 8)?;
+                table_size = number(&large, 40, 8)?;
+                table = number(&large, 48, 8)?;
+                table_end = at;
+                break;
+            }
+        }
+    }
+    if total == 0 {
+        return Some((0, 0));
+    }
+    // Something may stand before the first file, and all positions be too
+    // small by its length; or in a split archive count from another part.
+    let before_end = table_end.checked_sub(table_size);
+    let mut starts = [Some(table), before_end].into_iter().flatten();
+    let start = starts.find(|&at| read(at, 4).is_some_and(|start| start == ZIP_ENTRY))?;
+    Some((start, total.try_into().ok()?))
+}
+
+/// The next entry of the table of contents: folder or not, name and size.
+fn zip_entry(table: &mut impl Read) -> Option<(bool, String, u64)> {
+    let mut start = [0; 46];
+    table.read_exact(&mut start).ok()?;
+    if !start.starts_with(ZIP_ENTRY) {
+        return None;
+    }
+    let mut field = |at| {
+        let mut bytes = vec![0; number(&start, at, 2)? as usize];
+        table.read_exact(&mut bytes).ok()?;
+        Some(bytes)
+    };
+    let (mut name, notes, _comment) = (field(28)?, field(30)?, field(32)?);
+    let mut size = number(&start, 24, 4)?;
+    let mut notes = notes.as_slice();
+    while let (Some(kind), Some(len)) = (number(notes, 0, 2), number(notes, 2, 2)) {
+        let (note, rest) = notes.split_at((4 + len as usize).min(notes.len()));
+        notes = rest;
+        match kind {
+            // 4 GB and more.
+            1 if size == 0xFFFF_FFFF => size = number(note, 4, 8).unwrap_or(size),
+            // The name in UTF-8, unless somebody has changed the other since.
+            0x7075 if note.len() > 9 => {
+                let mut crc = flate2::Crc::new();
+                crc.update(&name);
+                if number(note, 5, 4) == Some(crc.sum().into()) {
+                    name = note[9..].to_vec();
+                }
+            }
+            _ => {}
+        }
+    }
+    // Zip files made by Chinese Windows name their entries in GBK.
+    let name = super::decode_text(&name, false)
+        .unwrap_or_else(|| String::from_utf8_lossy(&name).into_owned())
+        .replace('\\', "/");
+    let display = name.trim_end_matches('/').to_string();
+    Some((name.ends_with('/'), display, size))
+}
+
+/// Folders first, then by name.
+fn sort_entries(entries: &mut [(bool, String, u64)]) {
+    // Cached: a 7z can have hundreds of thousands.
+    entries.sort_by_cached_key(|(is_dir, name, _)| (!is_dir, name.to_lowercase()));
 }
 
 /// 7z archive listing via sevenz-rust2 (header/metadata only, no member extract).
@@ -148,10 +230,7 @@ pub fn preview_7z(path: &Path) -> Result<String, String> {
         .filter(|(_, name, _)| !name.is_empty())
         .collect();
 
-    entries.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
-    });
+    sort_entries(&mut entries);
     let shown: Vec<_> = entries.into_iter().take(MAX_ENTRIES_LIST).collect();
 
     Ok(format_listing(
@@ -182,6 +261,12 @@ struct Scan {
     entries: Vec<(bool, String, u64)>,
     total: usize,
     complete: bool,
+    /// It ends in the middle, like one that was not downloaded to the end.
+    cut: bool,
+    /// Only one part of an archive in several files.
+    part: bool,
+    /// Where the last header of a RAR starts.
+    header_at: u64,
 }
 
 impl Scan {
@@ -191,6 +276,9 @@ impl Scan {
             entries: Vec::new(),
             total: 0,
             complete: true,
+            cut: false,
+            part: false,
+            header_at: 0,
         }
     }
 
@@ -202,6 +290,22 @@ impl Scan {
         }
     }
 
+    /// The listing, and why there is more than that if there is.
+    fn text(mut self, label: &str, archive_bytes: u64) -> String {
+        let rest = if self.cut {
+            "… 文件不完整，后面的内容读不到"
+        } else if self.part {
+            "… 这是分卷，其余内容在别的分卷里"
+        } else if !self.complete && self.total == self.entries.len() {
+            "… 条目过多，仅展示部分"
+        } else {
+            ""
+        };
+        self.complete &= !self.cut && !self.part;
+        let text = self.listing(label, archive_bytes) + "\n\n" + rest;
+        text.trim_end().to_string()
+    }
+
     /// False once the time is up; what follows stays uncounted.
     fn go_on(&mut self) -> bool {
         self.complete = Instant::now() < self.until;
@@ -209,10 +313,7 @@ impl Scan {
     }
 
     fn listing(mut self, label: &str, archive_bytes: u64) -> String {
-        self.entries.sort_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
-        });
+        sort_entries(&mut self.entries);
         format_listing(
             label,
             archive_bytes,
@@ -228,12 +329,14 @@ pub fn preview_tar(path: &Path) -> Result<String, String> {
     let file = std::fs::File::open(path).map_err(|e| read_error(&e, GONE))?;
     let size = file.metadata().map_or(0, |m| m.len());
     let scan = scan_tar(BufReader::new(file), |file, n, _| {
+        // It can also go to where the file has long ended.
         file.seek_relative(n as i64).is_ok()
+            && std::io::Seek::stream_position(file).is_ok_and(|at| at <= size)
     });
     if scan.total == 0 {
         return Err(DAMAGED.to_string());
     }
-    Ok(scan.listing("TAR 压缩包", size))
+    Ok(scan.text("TAR 压缩包", size))
 }
 
 /// .tar.gz / .tgz list like a .tar; any other .gz is one packed file.
@@ -256,11 +359,11 @@ pub fn list_tar_gz_or_hint(path: &Path, size: u64) -> String {
     if scan.total == 0 {
         return preview_gzip_hint(path, size);
     }
-    scan.listing("TAR.GZ 压缩包", size)
+    scan.text("TAR.GZ 压缩包", size)
 }
 
 /// Walk the headers of a tar. `skip` steps over that many bytes, and may stop
-/// early when the time is up.
+/// early when the time is up. False if there are not so many.
 fn scan_tar<R: Read>(mut tar: R, skip: impl Fn(&mut R, u64, Instant) -> bool) -> Scan {
     /// Room for the longest path and then some; larger notes are skipped.
     const MAX_NOTE: u64 = 64 * 1024;
@@ -270,8 +373,18 @@ fn scan_tar<R: Read>(mut tar: R, skip: impl Fn(&mut R, u64, Instant) -> bool) ->
     let (mut long_name, mut long_size) = (None, None);
 
     while scan.go_on() {
+        let mut start = Vec::with_capacity(header.len());
+        let read = tar.by_ref().take(512).read_to_end(&mut start);
+        match (read, start.try_into()) {
+            (Ok(_), Ok(whole)) => header = whole,
+            // Some just end, but not within a header.
+            (read, _) => {
+                scan.cut = !matches!(read, Ok(0));
+                break;
+            }
+        }
         // Anything but a header, an end marker (zeros) included, ends the list.
-        if tar.read_exact(&mut header).is_err() || !is_tar_header(&header) {
+        if !is_tar_header(&header) {
             break;
         }
         let size = long_size
@@ -283,6 +396,7 @@ fn scan_tar<R: Read>(mut tar: R, skip: impl Fn(&mut R, u64, Instant) -> bool) ->
             kind @ (b'L' | b'x') if size <= MAX_NOTE => {
                 let mut note = vec![0; (size + padding) as usize];
                 if tar.read_exact(&mut note).is_err() {
+                    scan.cut = true;
                     break;
                 }
                 note.truncate(size as usize);
@@ -318,6 +432,7 @@ fn scan_tar<R: Read>(mut tar: R, skip: impl Fn(&mut R, u64, Instant) -> bool) ->
             }
         }
         if !skip(&mut tar, size.saturating_add(padding), scan.until) {
+            scan.cut = true;
             break;
         }
     }
@@ -382,9 +497,11 @@ pub fn preview_rar(path: &Path) -> Result<String, String> {
         }
         _ => return Err(DAMAGED.to_string()),
     };
+    // Old ones just end, but not within a header or before a file does.
+    scan.cut = matches!(found, Err(RarStop::End)) && scan.header_at != size;
     match found {
         // A damaged end still leaves the names before it.
-        Ok(()) | Err(RarStop::End) => Ok(scan.listing("RAR 压缩包", size)),
+        Ok(()) | Err(RarStop::End) => Ok(scan.text("RAR 压缩包", size)),
         Err(RarStop::Locked) => Err("这个 RAR 的文件名也加密了，要输入密码才能看到".to_string()),
     }
 }
@@ -407,6 +524,7 @@ fn scan_rar4(rar: &mut BufReader<std::fs::File>, scan: &mut Scan) -> Result<(), 
     const FILE: u8 = 0x74;
     const END: u8 = 0x7B;
     while scan.go_on() {
+        scan.header_at = std::io::Seek::stream_position(rar)?;
         // Checksum, kind, flags, size of this header.
         let mut start = [0; 7];
         rar.read_exact(&mut start)?;
@@ -425,6 +543,7 @@ fn scan_rar4(rar: &mut BufReader<std::fs::File>, scan: &mut Scan) -> Result<(), 
         };
         match start[2] {
             MAIN if flags & 0x80 != 0 => return Err(RarStop::Locked),
+            MAIN => scan.part = flags & 1 != 0,
             END => break,
             FILE => {
                 let (mut size, mut name_at) = (number(4, 4).ok_or(RarStop::End)?, 25);
@@ -486,15 +605,17 @@ fn rar4_name(field: &[u8], flags: u16) -> String {
 }
 
 fn scan_rar5(rar: &mut BufReader<std::fs::File>, scan: &mut Scan) -> Result<(), RarStop> {
+    const MAIN: u64 = 1;
     const FILE: u64 = 2;
     const ENCRYPTED: u64 = 4;
     const END: u64 = 5;
     const MAX_HEADER: u64 = 2 * 1024 * 1024;
     while scan.go_on() {
+        scan.header_at = std::io::Seek::stream_position(rar)?;
         rar.seek_relative(4)?; // checksum
         let len = rar_number(rar)?;
         if len > MAX_HEADER {
-            break;
+            return Err(RarStop::End);
         }
         let mut header = vec![0; len as usize];
         rar.read_exact(&mut header)?;
@@ -511,6 +632,7 @@ fn scan_rar5(rar: &mut BufReader<std::fs::File>, scan: &mut Scan) -> Result<(), 
         };
         match kind {
             ENCRYPTED => return Err(RarStop::Locked),
+            MAIN => scan.part = rar_number(&mut header)? & 1 != 0,
             END => break,
             FILE => {
                 let about = rar_number(&mut header)?;
@@ -595,6 +717,66 @@ mod tests {
     fn encrypted_zips_list_their_files() {
         let text = listing("locked", &zip_with(b"secret.txt", 1));
         assert!(text.ends_with("📄 secret.txt  (1 B)"), "{text}");
+    }
+
+    #[test]
+    fn zips_are_listed_wherever_their_table_is() {
+        let zip = zip_with(b"a.txt", 0);
+        let (files, end) = zip.split_at(zip.len() - 22);
+        let table = u64::from_le_bytes([end[16], end[17], end[18], end[19], 0, 0, 0, 0]);
+        let listed = |label: &str, zip: &[u8]| {
+            let text = listing(label, zip);
+            assert!(text.contains("共 1 项"), "{label}: {text}");
+            assert!(text.ends_with("📄 a.txt  (1 B)"), "{label}: {text}");
+        };
+        // Behind something else, and before a comment.
+        let mut comment = zip.clone();
+        *comment.last_chunk_mut().unwrap() = 300u16.to_le_bytes();
+        comment.extend([b'c'; 300]);
+        listed("behind", &[&[7; 1000][..], &comment].concat());
+
+        // As large ones say it: the real numbers stand before the usual note.
+        let mut large = b"PK\x06\x06\x2C\0\0\0\0\0\0\0\x2D\0\x2D\0\0\0\0\0\0\0\0\0".to_vec();
+        for n in [1, 1, files.len() as u64 - table, table] {
+            large.extend(n.to_le_bytes());
+        }
+        large.extend(b"PK\x06\x07\0\0\0\0");
+        large.extend((files.len() as u64).to_le_bytes());
+        large.extend(b"\x01\0\0\0PK\x05\x06\0\0\0\0");
+        large.extend([0xFF; 12]);
+        large.extend([0; 2]);
+        let large = [files, &large].concat();
+        listed("large", &large);
+        listed("large-behind", &[&[7; 1000][..], &large].concat());
+
+        let empty = listing("empty", &[&b"PK\x05\x06"[..], &[0; 18]].concat());
+        assert!(empty.contains("共 0 项"), "{empty}");
+        // The end of it never came.
+        let cut = preview_of("cut", preview_zip, files).unwrap_err();
+        assert_eq!(cut, DAMAGED);
+    }
+
+    #[test]
+    fn zips_name_files_and_sizes_in_their_notes() {
+        let mut crc = flate2::Crc::new();
+        crc.update(b"____.bin");
+        let name = "说明.bin".as_bytes();
+        let mut notes = b"\x01\0\x08\0".to_vec();
+        notes.extend((5u64 << 30).to_le_bytes());
+        notes.extend(b"\x75\x70");
+        notes.extend((name.len() as u16 + 5).to_le_bytes());
+        notes.push(1);
+        notes.extend(crc.sum().to_le_bytes());
+        notes.extend(name);
+        let mut entry = b"PK\x01\x02".to_vec();
+        entry.resize(46, 0);
+        entry[24..28].fill(0xFF);
+        entry[28] = 8;
+        entry[30] = notes.len() as u8;
+        entry.extend(b"____.bin");
+        entry.extend(notes);
+        let found = zip_entry(&mut entry.as_slice()).unwrap();
+        assert_eq!(found, (false, "说明.bin".to_string(), 5 << 30));
     }
 
     #[test]
@@ -741,6 +923,49 @@ mod tests {
         .concat();
         let error = preview_of("rar4-locked", preview_rar, &locked).unwrap_err();
         assert!(error.contains("密码"), "{error}");
+    }
+
+    #[test]
+    fn archives_that_go_on_say_so() {
+        let half = "文件不完整";
+        // 5 files of one block, each behind its header, then the end marker.
+        let mut tar: Vec<u8> = (0..5)
+            .flat_map(|i| tar_entry(format!("{i}.txt").as_bytes(), b'0', b"text"))
+            .collect();
+        tar.resize(tar.len() + 1024, 0);
+        let text = preview_of("tar-whole", preview_tar, &tar).unwrap();
+        assert!(text.contains("共 5 项") && !text.contains(half), "{text}");
+        // Within a header, and within a file.
+        for (cut, files) in [(3 * 1024 + 100, 3), (4 * 1024 + 700, 5)] {
+            let text = preview_of("tar-half", preview_tar, &tar[..cut]).unwrap();
+            assert!(text.contains(&format!("至少 {files} 项")), "{text}");
+            assert!(text.contains(half), "{text}");
+        }
+
+        let magic = b"Rar!\x1a\x07\x00";
+        let rar = |part: u16| {
+            let main = rar4_block(0x73, part, &[0; 6]);
+            let file = rar4_file(0, b"a.txt", &[7; 100], 100);
+            [&magic[..], &main, &file, &file].concat()
+        };
+        let text = |rar: &[u8]| preview_of("rar4-half", preview_rar, rar).unwrap();
+        // Old ones have no end marker.
+        let whole = text(&rar(0));
+        assert!(
+            whole.contains("共 2 项") && !whole.contains(half),
+            "{whole}"
+        );
+        let len = rar(0).len();
+        for (cut, files) in [(len - 1, 2), (len - 110, 1)] {
+            let text = text(&rar(0)[..cut]);
+            assert!(text.contains(&format!("至少 {files} 项")), "{text}");
+            assert!(text.contains(half), "{text}");
+        }
+        let part = text(&rar(1));
+        assert!(
+            part.contains("至少 2 项") && part.contains("分卷"),
+            "{part}"
+        );
     }
 
     #[test]

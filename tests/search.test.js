@@ -25,8 +25,9 @@ async function launcher(t, { delayScan = false, shortcut = {}, status = "已成�
     assert.deepEqual(errors, []);
   });
   await page.route("**/*", (route) => {
-    const { pathname } = new URL(route.request().url());
-    if (!/^\/(?:index\.html|styles\.css|(?:js\/)?[\w-]+\.js)$/.test(pathname)) {
+    const { hostname, pathname } = new URL(route.request().url());
+    // The browser's own PDF viewer has scripts, too.
+    if (hostname !== "launcher.test" || !/^\/(?:index\.html|styles\.css|(?:js\/)?[\w-]+\.js)$/.test(pathname)) {
       return route.abort();
     }
     return route.fulfill({ path: fileURLToPath(new URL("../src" + pathname, import.meta.url)) });
@@ -84,7 +85,10 @@ async function launcher(t, { delayScan = false, shortcut = {}, status = "已成�
     window.__TAURI__ = {
       core: { invoke, convertFileSrc: (path) => iconFiles[path] ?? null },
       window: { getCurrentWindow: () => ({ hide: () => invoke("hide") }) },
-      event: { listen: async (name, cb) => { listeners[name] = cb; } },
+      event: { listen: async (name, cb) => {
+        const other = listeners[name];
+        listeners[name] = other ? (event) => { other(event); cb(event); } : cb;
+      } },
     };
   }, [delayScan, shortcut]);
   // The first page also waits for Edge itself, which takes long on a busy machine.
@@ -135,6 +139,40 @@ test("the browser menu only opens where there is text to copy or paste", async (
   assert.equal(await opens("#search-input"), true);
 });
 
+test("copying from the preview takes nothing else along", async (t) => {
+  for (const by of ["keyboard", "mouse"]) {
+    const { page, input, resolve } = await launcher(t);
+    await input.fill("C:\\");
+    await page.clock.runFor(180);
+    await resolve([file("a.txt")]);
+    await page.clock.runFor(80);
+    const text = page.locator(".preview-text");
+    const menuOpens = () => text.evaluate((element) => element.dispatchEvent(
+      new MouseEvent("contextmenu", { bubbles: true, cancelable: true }),
+    ));
+    await text.click();
+    assert.equal(await menuOpens(), false, "nothing to copy: only reload and print");
+    if (by === "keyboard") {
+      await page.keyboard.press("Control+a");
+      assert.equal(await menuOpens(), true);
+    } else {
+      // Up and out of the preview, as easily happens in its first line.
+      const from = await text.boundingBox();
+      const row = await page.locator(".result-title").boundingBox();
+      await page.mouse.move(from.x + 60, from.y + 14);
+      await page.mouse.down();
+      await page.mouse.move(from.x + 10, from.y + 14, { steps: 5 });
+      await page.mouse.move(row.x + 2, row.y + 2, { steps: 5 });
+      await page.mouse.up();
+    }
+    await page.keyboard.press("Control+c");
+    await input.fill("");
+    await page.keyboard.press("Control+v");
+    const copied = (await input.inputValue()).trim();
+    assert.ok(copied && "Text of C:\\a.txt".includes(copied), copied);
+  }
+});
+
 test("Enter on a matching app bypasses the inline scan", async (t) => {
   const { page, input, calls } = await launcher(t);
   await input.fill("wx");
@@ -160,6 +198,18 @@ test("pasted paths and addresses are understood", async (t) => {
   assert.deepEqual(await listed('"C:\\My Files\\a b.txt"'), ["C:\\My Files\\", "a b.txt"]);
   assert.deepEqual(await listed("%appdata%"), ["C:\\Users\\me\\AppData\\Roaming\\", ""]);
   assert.deepEqual(await listed("%APPDATA%\\Code"), ["C:\\Users\\me\\AppData\\Roaming\\", "Code"]);
+  // With what comes along when a path is copied: blanks, an invisible mark from
+  // the security properties, and the link that a browser makes of it.
+  for (const copied of [
+    "D:\\资料\\a b.pdf  ",
+    "\u202aD:\\资料\\a b.pdf",
+    '"D:\\资料\\a b.pdf" ',
+    "file:///D:/%E8%B5%84%E6%96%99/a%20b.pdf#page=2",
+  ]) {
+    assert.deepEqual(await listed(copied), ["D:\\资料\\", "a b.pdf"], copied);
+  }
+  assert.deepEqual(await listed("file:///D:/100%.txt"), ["D:\\", "100%.txt"]);
+  assert.deepEqual(await listed("%appdata% "), ["C:\\Users\\me\\AppData\\Roaming\\", ""]);
 
   await input.fill("https://example.org/a?b=1");
   assert.deepEqual(await titles(), ["打开 https://example.org/a?b=1"]);
@@ -175,6 +225,43 @@ test("pasted paths and addresses are understood", async (t) => {
   await page.clock.runFor(180);
   await resolve([]);
   assert.deepEqual(await titles(), ["在百度搜索“notes.md”"]);
+});
+
+test("the address of a router or a local server opens, without https", async (t) => {
+  const { page, input, titles, calls, resolve } = await launcher(t);
+  const typed = async (query) => {
+    await input.fill(query);
+    await page.clock.runFor(180);
+    await resolve([]);
+    return (await titles())[0];
+  };
+  for (const address of ["192.168.1.1", "10.0.0.1:8080/admin", "localhost:3000"]) {
+    assert.equal(await typed(address), `打开 ${address}`);
+    await input.press("Enter");
+    assert.equal((await calls("open_search")).at(-1).url, `http://${address}`);
+  }
+  for (const other of ["1.2.3", "1.2.3.4.5", "300.1.1.1", "localhosts"]) {
+    assert.equal(await typed(other), `在百度搜索“${other}”`);
+  }
+});
+
+test("the link in a copied text opens, and the text can be searched for", async (t) => {
+  const { input, titles, calls } = await launcher(t);
+  for (const [text, link] of [
+    ["https://pan.baidu.com/s/1a-b?pwd=abcd 提取码: abcd", "https://pan.baidu.com/s/1a-b?pwd=abcd"],
+    ["链接：https://pan.baidu.com/s/1a，提取码：abcd", "https://pan.baidu.com/s/1a"],
+    ["【标题-哔哩哔哩】 https://b23.tv/abc", "https://b23.tv/abc"],
+    ["看这里 https://example.org/a.html。", "https://example.org/a.html"],
+  ]) {
+    await input.fill(text);
+    assert.deepEqual(await titles(), [`打开 ${link}`, `在百度搜索“${text}”`]);
+    await input.press("Enter");
+    assert.equal((await calls("open_search")).at(-1).url, link);
+  }
+  assert.equal((await calls("search_files")).length, 0);
+  // A search prefix still searches.
+  await input.fill("g https://example.org/a");
+  assert.deepEqual(await titles(), ["在 Google 搜索“https://example.org/a”"]);
 });
 
 test("an address is opened, not searched for, and its row says so", async (t) => {
@@ -205,6 +292,29 @@ test("a folder that cannot be listed is opened by its real path", async (t) => {
     await input.press("Enter");
   }
   assert.deepEqual((await calls("open_folder")).map((c) => c.path), Array(2).fill("C:\\Users\\me\\AppData\\Roaming\\"));
+});
+
+test("a drive that was not ready is looked at again at the next summon", async (t) => {
+  const { page, input, titles, resolve } = await launcher(t);
+  const hideAndSummon = () => page.evaluate(() => {
+    document.hasFocus = () => false;
+    window.dispatchEvent(new Event("blur"));
+    delete document.hasFocus;
+    window.dispatchEvent(new Event("focus"));
+  });
+  await page.evaluate(() => { window.failures = { list_directory: "没有这个文件夹" }; });
+  await input.fill("E:\\");
+  await page.clock.runFor(180);
+  const failed = page.locator(".result-title", { hasText: "打开文件夹“E:\\”" });
+  await failed.waitFor();
+  await hideAndSummon();
+  assert.deepEqual(await titles(), ["打开文件夹“E:\\”"]);
+  await page.evaluate(() => { window.failures = {}; });
+  await hideAndSummon();
+  await page.waitForFunction(() => pending.length === 1);
+  await resolve([file("photo.jpg")]);
+  await failed.waitFor({ state: "detached" });
+  assert.deepEqual(await titles(), ["photo.jpg"]);
 });
 
 test("a new query cancels a pending Enter even during debounce", async (t) => {
@@ -333,6 +443,9 @@ test("system commands are found by what people call them", async (t) => {
     await input.fill(query);
     assert.deepEqual(await titles(), [title], query);
   }
+  // What starts so comes before what only contains it ("lock screen").
+  await input.fill("> re");
+  assert.deepEqual(await titles(), ["重启计算机", "锁定屏幕"]);
   // Without the ">" the whole word is needed.
   await input.fill("sleep");
   assert.equal(await page.locator(".result-item", { hasText: "睡眠" }).count(), 0);
@@ -357,6 +470,23 @@ test("system commands are found by what people call them", async (t) => {
   await input.press("Enter");
   await input.press("Enter");
   assert.deepEqual(await calls("execute_sys_command"), [{ cmd: "execute_sys_command", command: "shutdown" }]);
+});
+
+test("an app that an update moved stays on the home page", async (t) => {
+  const { page } = await launcher(t);
+  const names = () => page.locator(".recent-name").allTextContents();
+  await page.evaluate(() => {
+    const app = (name, path) => ({ name, path, target: path });
+    listeners["recent-apps"]({ payload: ["Blender 4.2.lnk"] });
+    listeners["apps-updated"]({ payload: [app("画图", "Paint.lnk"), app("Blender 4.2", "Blender 4.2.lnk")] });
+  });
+  assert.deepEqual(await names(), ["Blender 4.2"]);
+  await page.evaluate(() => {
+    const app = (name, path) => ({ name, path, target: path });
+    listeners["recent-apps"]({ payload: ["Blender 4.5.lnk"] });
+    listeners["apps-updated"]({ payload: [app("画图", "Paint.lnk"), app("Blender 4.5", "Blender 4.5.lnk")] });
+  });
+  assert.deepEqual(await names(), ["Blender 4.5"]);
 });
 
 test("directory filtering keeps the drive root and ignores unrelated app refreshes", async (t) => {
@@ -399,6 +529,37 @@ test("a screen reader is not made to read every file it passes", async (t) => {
   assert.equal(await input.getAttribute("aria-activedescendant"), "result-option-0");
   assert.equal(await page.locator("[aria-live] #preview-content").count(), 0);
   assert.equal(await page.getByRole("region", { name: "预览" }).count(), 1);
+});
+
+test("typing on closes neither the list nor the preview", async (t) => {
+  const { page, input, calls, resolve } = await launcher(t);
+  const rows = page.locator(".result-item");
+  const openPreview = page.locator("#preview-panel.active");
+  await input.fill("f rep");
+  await page.clock.runFor(180);
+  await resolve([file("report.pdf")]);
+  await page.clock.runFor(80);
+  await resolve([1, 2, 3]);
+  await page.locator("#preview-content iframe").waitFor({ state: "attached" });
+  await page.evaluate(() => { window.frame = document.querySelector("iframe"); });
+
+  await input.fill("f repo");
+  await page.clock.runFor(180);
+  assert.equal(await rows.count(), 1);
+  assert.equal(await openPreview.count(), 1);
+  await resolve([file("report.pdf")]);
+  await page.clock.runFor(80);
+  assert.equal(await page.evaluate(() => frame === document.querySelector("iframe")), true);
+  assert.equal((await calls("read_preview_bytes")).length, 1);
+
+  // A search that takes long says so.
+  await input.fill("f report");
+  await page.clock.runFor(600);
+  assert.equal(await page.locator(".results-empty").textContent(), "正在搜索…");
+  assert.equal(await openPreview.count(), 0);
+  await resolve([]);
+  await input.fill("");
+  assert.equal(await rows.count(), 0);
 });
 
 test("a delayed PDF cannot replace the next file's preview", async (t) => {
@@ -466,6 +627,40 @@ test("a playing preview stops when the launcher hides; an unplayable one says so
   await input.press("ArrowDown");
   await page.clock.runFor(100);
   await page.locator("#preview-content", { hasText: "无法在这里播放" }).waitFor();
+});
+
+test("a preview begins at the top, wherever the last one was scrolled to", async (t) => {
+  const { page, input, resolve } = await launcher(t);
+  await page.evaluate(() => {
+    const preview = (name) => ({
+      file_type: "folder", size: 0, modified: 1,
+      content: Array.from({ length: 30 }, (_, i) => `📄 ${name}${i}.txt`).join("\n"),
+    });
+    window.previews = { "C:\\a": preview("a"), "C:\\b": preview("b") };
+  });
+  await input.fill("f x");
+  await page.clock.runFor(180);
+  await resolve(["a", "b"].map((name) => ({ ...file(name), is_dir: true, size: 0, modified: 1 })));
+  const first = page.locator("#preview-content li").first();
+  const shows = async (name) => {
+    await page.clock.runFor(80);
+    await first.filter({ hasText: `${name}0.txt` }).waitFor();
+  };
+  const scroll = (to) => page.evaluate((to) => {
+    const content = document.getElementById("preview-content");
+    if (to) content.scrollTop = to;
+    return content.scrollTop;
+  }, to);
+  await shows("a");
+  assert.ok(await scroll(100) > 0);
+  await input.press("ArrowDown");
+  await shows("b");
+  assert.equal(await scroll(), 0);
+  // One that was read before is there again at once.
+  assert.ok(await scroll(100) > 0);
+  await input.press("ArrowUp");
+  await shows("a");
+  assert.equal(await scroll(), 0);
 });
 
 test("the preview says why there is none", async (t) => {
@@ -630,6 +825,54 @@ test("hiding stops the reading of deeper folders; the next summon goes on", asyn
   assert.deepEqual(await titles(), ["report.txt", "report 2.txt"]);
 });
 
+test("on a slow disk a file search says that it goes on, and the first files come early", async (t) => {
+  const { page, input, titles, calls, resolve } = await launcher(t);
+  const asked = async () => {
+    await page.waitForFunction(() => pending.length === 1);
+    const { after, wait } = (await calls("search_files")).at(-1);
+    return { after, wait };
+  };
+  await input.fill("f report");
+  await page.clock.runFor(180);
+  await resolve({ files: [], complete: false, stage: "nothing" });
+  assert.deepEqual(await asked(), { after: "nothing", wait: undefined });
+  await page.locator(".results-empty", { hasText: "正在搜索…" }).waitFor();
+  await resolve({ files: [file("my report.txt")], complete: false, stage: "early" });
+  await page.locator(".result-item").waitFor();
+  assert.deepEqual(await asked(), { after: "early", wait: undefined });
+  await resolve({ files: [file("report.txt"), file("my report.txt")], complete: false, stage: "near" });
+  assert.deepEqual(await asked(), { after: undefined, wait: true });
+  assert.deepEqual(await titles(), ["report.txt", "my report.txt"]);
+  await resolve({ files: [file("report.txt")], complete: true, stage: "done" });
+  await page.locator(".result-item").nth(1).waitFor({ state: "detached" });
+
+  await input.fill("f absent");
+  await page.clock.runFor(180);
+  await resolve({ files: [], complete: false, stage: "nothing" });
+  assert.deepEqual(await asked(), { after: "nothing", wait: undefined });
+  await resolve({ files: [], complete: true, stage: "done" });
+  await page.locator(".results-empty", { hasText: "无搜索匹配项" }).waitFor();
+});
+
+test("a file search left while it goes on does not say so for ever", async (t) => {
+  const { page, input, resolve } = await launcher(t);
+  await input.fill("f absent");
+  await page.clock.runFor(180);
+  await resolve({ files: [], complete: false, stage: "nothing" });
+  await page.locator(".results-empty", { hasText: "正在搜索…" }).waitFor();
+  await page.waitForFunction(() => pending.length === 1);
+  await page.evaluate(() => {
+    document.hasFocus = () => false;
+    window.dispatchEvent(new Event("blur"));
+    delete document.hasFocus;
+    window.dispatchEvent(new Event("focus"));
+  });
+  await page.waitForFunction(() => pending.length === 2);
+  await resolve({ files: [], complete: true, stage: "done" });
+  await resolve({ files: [], complete: true, stage: "done" });
+  await page.locator(".results-empty", { hasText: "无搜索匹配项" }).waitFor();
+});
+
 test("a second query can finish before a cancelled disk request", async (t) => {
   const { input, page, titles, resolve } = await launcher(t);
   await input.fill("f old");
@@ -673,6 +916,57 @@ test("the home page says that apps are still loading, not that there are none", 
   await page.locator(".recent-empty").filter({ hasText: "无可用应用" }).waitFor();
 });
 
+test("Enter before the first app list waits for the app instead of searching the web", async (t) => {
+  const { page, input, calls, resolve } = await launcher(t, { delayScan: true });
+  const enter = async () => {
+    await input.fill("slow");
+    await input.press("Enter");
+    await resolve([]); // No app is known yet,
+    await page.waitForFunction(() => pending.length === 1);
+    await resolve([]); // and no file has the name.
+    await page.locator(".result-title", { hasText: "在百度搜索" }).waitFor();
+  };
+  // Left and opened again, the launcher no longer acts on it.
+  await enter();
+  await input.press("Escape");
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await input.fill("");
+  await page.evaluate(() => { pending.length = 0; });
+  await enter();
+  assert.deepEqual(await calls("open_search"), []);
+  await page.evaluate(() => finishScan([]));
+  await page.waitForFunction(() => pending.length === 1);
+  await resolve([{ name: "Slow", path: "Slow.lnk", target: "Slow.exe" }]);
+  await page.waitForFunction(() => calls.some((c) => c.cmd === "launch_app"));
+  assert.deepEqual((await calls("launch_app")).map((c) => c.path), ["Slow.lnk"]);
+  assert.deepEqual(await calls("open_search"), []);
+});
+
+test("Enter is not lost when a new app list arrives while it waits", async (t) => {
+  const { page, input, calls, resolve } = await launcher(t);
+  const enter = async () => {
+    await input.fill("slow");
+    await input.press("Enter");
+    await resolve([]);
+    await page.waitForFunction(() => pending.length === 1);
+    await page.evaluate(() => listeners["apps-updated"]({ payload: [] }));
+    await page.waitForFunction(() => pending.length === 2);
+  };
+  // Typing on still takes it back.
+  await enter();
+  await input.fill("wx");
+  await resolve([]);
+  await resolve([{ name: "Slow", path: "Slow.lnk", target: "Slow.exe" }]);
+  await page.clock.runFor(100);
+  assert.deepEqual(await calls("launch_app"), []);
+
+  await enter();
+  await resolve([]); // The file search of the first try.
+  await resolve([{ name: "Slow", path: "Slow.lnk", target: "Slow.exe" }]);
+  await page.waitForFunction(() => calls.some((c) => c.cmd === "launch_app"));
+  assert.deepEqual((await calls("launch_app")).map((c) => c.path), ["Slow.lnk"]);
+});
+
 test("clear the search while files are loading without restoring results", async (t) => {
   const { input, page, calls, resolve, titles } = await launcher(t);
   await input.fill("wx");
@@ -684,6 +978,66 @@ test("clear the search while files are loading without restoring results", async
   assert.deepEqual(await titles(), []);
   assert.deepEqual(await calls("get_file_preview"), []);
   assert.equal(await page.locator("#welcome-screen").isVisible(), true);
+});
+
+// A file list whose first preview holds a frame with the keyboard, as a PDF
+// has after a click.
+async function keyboardInPdf({ page, input, resolve }) {
+  await input.fill("C:\\");
+  await page.clock.runFor(180);
+  await resolve([file("notes.txt"), file("more.txt")]);
+  await page.clock.runFor(80);
+  await page.getByText("Text of C:\\notes.txt").waitFor();
+  await page.evaluate(() => new Promise((done) => {
+    const frame = document.createElement("iframe");
+    frame.srcdoc = "PDF";
+    frame.onload = done;
+    document.getElementById("preview-content").replaceChildren(frame);
+  }));
+  await page.locator("#preview-content iframe").click();
+  assert.equal(await page.evaluate(() => document.activeElement.tagName), "IFRAME");
+}
+
+test("a click on a result takes the keyboard back from a PDF", async (t) => {
+  const { page, input, calls, resolve } = await launcher(t);
+  await keyboardInPdf({ page, input, resolve });
+  await page.locator(".result-item").nth(1).click();
+  await page.keyboard.press("Enter");
+  assert.deepEqual((await calls("open_file")).map((c) => c.path), ["C:\\more.txt"]);
+});
+
+test("a launcher left from inside a PDF is ready to type in at the next summon", async (t) => {
+  const { page, input, calls, resolve } = await launcher(t);
+  await page.clock.runFor(1000);
+  await keyboardInPdf({ page, input, resolve });
+  await page.evaluate(() => {
+    document.hasFocus = () => false;
+    listeners["tauri://blur"]({});
+  });
+  await page.clock.runFor(500);
+  assert.equal((await calls("hide")).length, 1);
+  assert.equal(await page.evaluate(() => document.activeElement.id), "search-input");
+});
+
+test("Space in a player is for the player, letters still search", async (t) => {
+  const { page, input, resolve } = await launcher(t);
+  await input.fill("f a");
+  await page.clock.runFor(180);
+  await resolve([file("a.txt")]);
+  await page.clock.runFor(80);
+  await page.getByText("Text of C:\\a.txt").waitFor();
+  await page.evaluate(() => {
+    const player = document.createElement("audio");
+    player.controls = true;
+    document.getElementById("preview-content").replaceChildren(player);
+    player.focus();
+  });
+  assert.equal(await page.evaluate(() => document.activeElement.tagName), "AUDIO");
+  await page.keyboard.press("Space");
+  assert.equal(await page.evaluate(() => document.activeElement.tagName), "AUDIO");
+  assert.equal(await input.inputValue(), "f a");
+  await page.keyboard.type("b");
+  assert.equal(await input.inputValue(), "f ab");
 });
 
 test("files from deeper folders join the list until the user chooses", async (t) => {
@@ -796,6 +1150,48 @@ test("refining a path keeps the rows until the new listing patches them", async 
   assert.equal(await page.evaluate(() => rows[0] === document.querySelector(".result-item")), true);
 });
 
+test("files that came or went while the launcher was hidden", async (t) => {
+  const { page, input, titles, calls, resolve } = await launcher(t);
+  const hideAndSummon = () => page.evaluate(() => {
+    document.hasFocus = () => false;
+    window.dispatchEvent(new Event("blur"));
+    delete document.hasFocus;
+    window.dispatchEvent(new Event("focus"));
+  });
+  await input.fill("notes");
+  await page.clock.runFor(180);
+  await resolve([file("a notes.txt"), file("b notes.txt")]);
+  await input.press("ArrowDown");
+  await hideAndSummon();
+  // The old list can be used meanwhile, and the selected file stays selected.
+  assert.deepEqual((await titles()).slice(0, 2), ["a notes.txt", "b notes.txt"]);
+  await resolve([file("a new notes.txt"), file("a notes.txt"), file("b notes.txt")]);
+  await page.locator(".result-title", { hasText: "a new notes.txt" }).waitFor();
+  assert.equal(await page.locator(".result-item.selected .result-title").textContent(), "b notes.txt");
+
+  // Without the selected file, the first is selected as in a new search.
+  await hideAndSummon();
+  await resolve([file("a new notes.txt"), file("a notes.txt")]);
+  await page.locator(".result-title", { hasText: "b notes.txt" }).waitFor({ state: "detached" });
+  assert.equal(await page.locator(".result-item.selected .result-title").textContent(), "a new notes.txt");
+
+  // Left again before the answer, nothing is lost, and a late answer from a
+  // stopped search is not shown.
+  await hideAndSummon();
+  await page.waitForFunction(() => pending.length === 1);
+  await hideAndSummon();
+  await page.waitForFunction(() => pending.length === 2);
+  await resolve([]);
+  assert.deepEqual((await titles()).slice(0, 2), ["a new notes.txt", "a notes.txt"]);
+  await resolve([file("a new notes.txt"), file("a notes.txt")]);
+
+  // Apps alone need no look at the disk.
+  await input.fill("w");
+  const asked = (await calls("search_files")).length;
+  await hideAndSummon();
+  assert.equal((await calls("search_files")).length, asked);
+});
+
 test("a folder with too many files says how many are missing", async (t) => {
   const { page, input, titles, calls, resolve } = await launcher(t);
   await input.fill("C:\\Big\\");
@@ -809,7 +1205,7 @@ test("a folder with too many files says how many are missing", async (t) => {
   assert.deepEqual(await calls("open_folder"), [{ cmd: "open_folder", path: "C:\\Big\\" }]);
 });
 
-test("hiding keeps a finished list, so summoning again repaints and asks for nothing", async (t) => {
+test("hiding keeps a finished list; summoning again repaints nothing if no file changed", async (t) => {
   const { page, input, calls, resolve } = await launcher(t);
   await input.fill("wx");
   await page.clock.runFor(180);
@@ -829,9 +1225,12 @@ test("hiding keeps a finished list, so summoning again repaints and asks for not
     delete document.hasFocus;
     window.dispatchEvent(new Event("focus"));
   });
+  await page.waitForFunction(() => pending.length === 2);
+  await resolve([]);
+  await resolve([file("wx.txt")]);
   assert.equal(await page.evaluate(() => mutations), 0);
   assert.equal((await calls("search_apps")).length, 1);
-  assert.equal((await calls("search_files")).length, 1);
+  assert.equal((await calls("search_files")).length, 3);
   await input.press("ArrowDown");
   await input.press("Enter");
   assert.equal((await calls("launch_app"))[0].path, "微信助手.lnk");
@@ -1150,6 +1549,33 @@ test("switches, sliders and the open tab show in a Windows contrast theme", asyn
   );
 });
 
+test("the columns of a sheet are in line", async (t) => {
+  const { page, input, resolve } = await launcher(t);
+  await page.evaluate(() => {
+    const preview = (content) => ({ file_type: "office", size: 0, modified: 1, content });
+    window.previews = {
+      "C:\\a.xlsx": preview("📊 Excel 工作表预览\n\n项目\t单价\n酒店\t260\n\t-1,200.5\n市内交通\t一人四十"),
+      "C:\\b.docx": preview("甲方：\t张三\n第二行"),
+    };
+  });
+  await input.fill("f x");
+  await page.clock.runFor(180);
+  await resolve([file("a.xlsx"), file("b.docx")]);
+  await page.clock.runFor(80);
+  const sheet = page.locator("#preview-content .preview-sheet");
+  await sheet.waitFor();
+  const cells = await sheet.evaluate((table) => [...table.rows].map((row) =>
+    [...row.cells].map((cell) => [cell.textContent, cell.getBoundingClientRect().left, getComputedStyle(cell).textAlign])));
+  assert.deepEqual(cells.map((row) => row.map(([text]) => text)),
+    [["项目", "单价"], ["酒店", "260"], ["", "-1,200.5"], ["市内交通", "一人四十"]]);
+  assert.equal(new Set(cells.map(([, second]) => second[1])).size, 1);
+  assert.deepEqual(cells.map(([, second]) => second[2] === "right"), [false, true, true, false]);
+  await input.press("ArrowDown");
+  await page.clock.runFor(80);
+  // A document stays text, also with tabs in it.
+  await page.locator("#preview-content .preview-office", { hasText: "第二行" }).waitFor();
+});
+
 test("the theme previews at once and cancelling restores it", async (t) => {
   const { page } = await launcher(t);
   const theme = () => page.locator("html").getAttribute("data-theme");
@@ -1230,6 +1656,33 @@ test("settings that cannot be applied stay open and say why", async (t) => {
   await page.locator("#settings-save").click();
   await page.getByText("保存失败：无法更改开机自启动：拒绝访问").waitFor();
   assert.deepEqual(await calls("hide"), []);
+});
+
+test("extra folders can be pasted as Explorer copies them", async (t) => {
+  const { page, calls } = await launcher(t);
+  for (const [typed, folders] of [
+    ["D:\\Tools; E:\\Games", ["D:\\Tools", "E:\\Games"]],
+    ['"D:\\My Tools"', ["D:\\My Tools"]],
+    ['"D:\\Tools" "E:\\Games"', ["D:\\Tools", "E:\\Games"]],
+    ["D:\\Tools；E:\\甲；乙", ["D:\\Tools", "E:\\甲；乙"]],
+  ]) {
+    await page.locator("#settings-toggle").click();
+    await page.locator("#custom-dirs-input").fill(typed);
+    await page.locator("#settings-save").click();
+    assert.deepEqual((await calls("update_settings")).at(-1).settings.custom_app_dirs, folders);
+  }
+});
+
+test("Tab never leaves the settings for the launcher behind them", async (t) => {
+  const { page } = await launcher(t);
+  await page.locator("#settings-toggle").click();
+  for (const tab of ["general", "glass", "layout"]) {
+    await page.locator(`#tab-btn-${tab}`).click();
+    await page.keyboard.press("Shift+Tab");
+    assert.equal(await page.evaluate(() => document.activeElement.id), "settings-save");
+    await page.keyboard.press("Tab");
+    assert.equal(await page.evaluate(() => document.activeElement.id), `tab-btn-${tab}`);
+  }
 });
 
 test("saving changes nothing that was not changed", async (t) => {

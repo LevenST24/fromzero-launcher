@@ -114,22 +114,33 @@ function bindCoreUiEvents() {
     if (settingsOverlay?.classList.contains("active")) return;
     if (!event.target.closest("button, input, .preview-content")) {
       event.preventDefault();
+      // It may be in the preview, where a PDF keeps every key to itself.
+      searchInput?.focus();
     }
   });
-  window.addEventListener("blur", () => {
+  const leave = () => {
     // Focusing the embedded PDF can blur the top-level window too.
     if (document.hasFocus()) return;
     suspendSearch();
     pausePreview();
     clearHomeSelection();
-  });
+  };
+  window.addEventListener("blur", leave);
+  // The page hears nothing when the PDF loses the focus to another program.
+  listen("tauri://blur", leave).catch((e) =>
+    console.warn("[FromZero] No window blur events:", e),
+  );
   window.addEventListener("pagehide", cancelSearch);
-  // The browser's own menu (back, reload, print) is only of use where there
-  // is text to copy or paste.
+  // The browser's own menu is only of use where there is something to copy or
+  // paste, and on a player. On plain text it offers to reload or print the page.
   window.addEventListener("contextmenu", (event) => {
-    const field = event.target instanceof Element &&
-      event.target.closest('input[type="text"], .preview-content');
-    if (!field) event.preventDefault();
+    const { target } = event;
+    const useful = target instanceof Element &&
+      (target.closest(
+        'input[type="text"], .preview-content :is(img, audio, video)',
+      ) ||
+        (target.closest(".preview-content") && !getSelection().isCollapsed));
+    if (!useful) event.preventDefault();
   });
   // Names and paths that are cut off show whole in a tooltip.
   const mayBeCut =
@@ -189,6 +200,10 @@ async function registerTauriListeners() {
   if (!listen) return;
 
   const subscriptions = [
+    // Some have another path since an update. Their list of apps comes next.
+    listen("recent-apps", (event) => {
+      state.settings.recent_apps = event.payload;
+    }),
     listen("apps-updated", (event) => {
       const newApps = Array.isArray(event.payload) ? event.payload : [];
       console.log(
@@ -254,6 +269,7 @@ async function loadApps() {
     console.error("[FromZero] Scan error:", error);
     state.appsLoaded = true;
     renderRecentApps();
+    refreshAppSearch();
     if (footerStatus)
       footerStatus.textContent = `${APP_VERSION} · 应用列表加载失败，请退出后重新打开`;
   }
@@ -278,10 +294,12 @@ async function handleGlobalKeys(e) {
   // Typing always searches, also after a click into the preview or with Tab on
   // a button. The key itself lands in the box, as the focus moves before that.
   const button = e.target instanceof HTMLButtonElement;
+  // Space presses a button, and starts and stops a recording or a video.
+  const spaceIsTheirs = button || e.target instanceof HTMLMediaElement;
   const plain = !e.ctrlKey && !e.altKey && !e.metaKey;
   const edits = plain
     ? e.key.length === 1
-      ? !(button && e.key === " ")
+      ? !(spaceIsTheirs && e.key === " ")
       : e.key === "Backspace" || e.key === "Delete"
     : e.ctrlKey && !e.altKey && e.key.toLowerCase() === "v";
   // So do the arrow keys on a button: Enter would press that button instead of
@@ -396,12 +414,7 @@ window.addEventListener("DOMContentLoaded", async () => {
     // is listening.
     await registerTauriListeners();
 
-    // Start the live glass capture as early as possible — it depends only on
-    // glassSettings (already loaded), NOT on the app list. Previously this ran
-    // at the very end of init, AFTER `await scan_apps` (a multi-second
-    // PowerShell Start-Menu scan), so the window showed the plain Acrylic
-    // fallback for several seconds before the glass kicked in. Kick it off now
-    // and let the app scan proceed in the background.
+    // Before the app list: the glass only depends on glassSettings.
     if (document.hasFocus()) {
       handleWindowFocus().catch((e) =>
         console.warn("[FromZero] Early glass start failed:", e),
@@ -414,9 +427,6 @@ window.addEventListener("DOMContentLoaded", async () => {
     void loadApps();
 
     console.log("[FromZero] ✓ Frontend initialization complete");
-    // Glass capture was already started earlier (right after settings load), so
-    // it is not kicked off again here — the pumpToken guard would dedupe it
-    // anyway, but starting once keeps the path clean.
   } catch (error) {
     console.error("[FromZero] Initialization error:", error);
     if (footerStatus)

@@ -1084,7 +1084,7 @@ dependencies = [
 
 [[package]]
 name = "fromzero-launcher"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "flate2",
  "open",
@@ -1100,7 +1100,6 @@ dependencies = [
  "tauri-plugin-single-instance",
  "tokio",
  "webview2-com",
- "winapi",
  "windows",
  "windows-capture",
  "zip",

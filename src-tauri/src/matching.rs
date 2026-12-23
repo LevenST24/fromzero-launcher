@@ -1,5 +1,6 @@
 //! How well a typed query fits an app's name.
 
+use crate::nicknames;
 use pinyin::{Pinyin, ToPinyin, ToPinyinMulti};
 
 /// The letters, digits and signs that input methods also type in full width,
@@ -17,6 +18,8 @@ fn half_width(text: &str) -> String {
 pub struct Query {
     text: String,
     words: Vec<Vec<char>>,
+    /// If it is a nickname: what the program that is meant is called.
+    meant: &'static [&'static str],
 }
 
 impl Query {
@@ -27,7 +30,8 @@ impl Query {
             .filter(|word| !word.is_empty())
             .map(|word| word.chars().collect())
             .collect();
-        Self { text, words }
+        let meant = nicknames::meant_by(&text);
+        Self { text, words, meant }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -192,7 +196,7 @@ impl AppKeys {
 
     /// 0 if the query does not fit; otherwise more for a closer fit: the exact
     /// name, its start, the exact program, initials from the first word on, a
-    /// later word, letters inside a word. How often an app is used
+    /// later word, a nickname, letters inside a word. How often an app is used
     /// (`usage::MAX_BONUS`) can move it past the next ones, but nothing passes
     /// the exact name.
     pub fn score(&self, query: &Query) -> u32 {
@@ -200,6 +204,13 @@ impl AppKeys {
         self.name_score(query)
             .max(self.program_score(&query.text))
             .max(other)
+            .max(self.nickname_score(query))
+    }
+
+    fn nickname_score(&self, query: &Query) -> u32 {
+        let other = self.other.as_ref();
+        let other = other.map_or(0, |keys| keys.nickname_score(query));
+        nicknames::score(&self.name, query.meant).max(other)
     }
 
     /// "cmd" and "calc" on a Chinese Windows, where the names are 命令提示符
@@ -212,12 +223,35 @@ impl AppKeys {
         }
     }
 
+    /// Whether one letter was typed, and it is the first of the name's usual
+    /// pinyin: w fits 微信 as well as Word.
+    fn starts_with_letter(&self, text: &str) -> bool {
+        let mut typed = text.chars();
+        let (Some(letter), None) = (typed.next(), typed.next()) else {
+            return false;
+        };
+        self.units.first().is_some_and(|unit| {
+            let mut usual = unit.spellings.iter().take(USUAL_SPELLINGS);
+            usual.any(|spelling| spelling[0] == letter)
+        })
+    }
+
+    /// Whether the query goes on to the end of the name, but for a version: "yx"
+    /// is all of 运行 and only half of 印象笔记. Decides between equal scores.
+    pub fn is_typed_out(&self, query: &Query) -> bool {
+        let version = |unit: &Unit| unit.spellings[0].iter().all(char::is_ascii_digit);
+        typed_span(&self.units, &query.words, usize::MAX).is_some_and(|(start, end)| {
+            // The start of a single word says nothing: "obs" is not Obsidian.
+            end - start > 1 && self.units[end..].iter().all(version)
+        })
+    }
+
     fn name_score(&self, query: &Query) -> u32 {
         let text = query.text.as_str();
         if self.name == text {
             return 100;
         }
-        if self.name.starts_with(text) {
+        if self.name.starts_with(text) || self.starts_with_letter(text) {
             return 80;
         }
         let mut contained = self.name.match_indices(text).peekable();
@@ -249,19 +283,70 @@ impl AppKeys {
     }
 }
 
+/// Whether `word` could be typed somewhere in a file's name, which is in
+/// lowercase. A yes still has to be checked, a no is final: `units` and `typed`
+/// take over ten times as long, and a full drive has very many Chinese names.
+fn may_be_typed(word: &[char], name: &str) -> bool {
+    // Bit n stands for "the first n letters are used up".
+    let word = &word[..word.len().min(63)];
+    let whole = 1u64 << word.len();
+    let next = |used: u64, letters: &[char]| {
+        let fits = word.iter().enumerate();
+        let fits = fits.filter(|&(n, c)| used >> n & 1 != 0 && letters.contains(c));
+        fits.fold(0, |next, (n, _)| next | 2 << n)
+    };
+    // After the unit before; within this one, after all its letters so far; and
+    // after any number of them.
+    let (mut before, mut within, mut any) = (0, 0, 0);
+    let mut last = ' ';
+    for c in name.chars() {
+        let same_word = c.is_ascii_alphanumeric()
+            && last.is_ascii_alphanumeric()
+            && c.is_ascii_digit() == last.is_ascii_digit();
+        if !same_word {
+            if last.is_ascii_alphanumeric() || last.to_pinyin().is_some() {
+                before = any;
+            }
+            // Every unit can be the first one.
+            (within, any) = (before | 1, 0);
+        }
+        last = c;
+        if c.is_ascii() {
+            within = next(within, &[c]);
+            any |= within;
+        }
+        for reading in c.to_pinyin_multi().into_iter().flatten() {
+            let mut used = within;
+            for letter in reading.plain().chars() {
+                used = match letter {
+                    'ü' => next(used, &['v', 'u']),
+                    _ => next(used, &[letter]),
+                };
+                any |= used;
+            }
+        }
+        if any & whole != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 /// The unit at which the first query word starts, if every word can be
 /// typed in order. Only a space in the query may skip units ("visual code").
 fn typed(units: &[Unit], words: &[Vec<char>], readings: usize) -> Option<usize> {
+    typed_span(units, words, readings).map(|(start, _)| start)
+}
+
+/// The same, with the first unit left over after the last word.
+fn typed_span(units: &[Unit], words: &[Vec<char>], readings: usize) -> Option<(usize, usize)> {
     let (first, rest) = words.split_first()?;
-    (0..units.len()).find(|&start| {
-        let Some(mut from) = typed_from(first, units, start, readings) else {
-            return false;
-        };
-        rest.iter().all(|word| {
-            let end = (from..units.len()).find_map(|i| typed_from(word, units, i, readings));
-            from = end.unwrap_or(from);
-            end.is_some()
-        })
+    (0..units.len()).find_map(|start| {
+        let mut end = typed_from(first, units, start, readings)?;
+        for word in rest {
+            end = (end..units.len()).find_map(|i| typed_from(word, units, i, readings))?;
+        }
+        Some((start, end))
     })
 }
 
@@ -348,6 +433,9 @@ impl FileQuery {
         if !stem.chars().any(|c| c.to_pinyin().is_some()) {
             return None;
         }
+        if !letters.words.iter().all(|word| may_be_typed(word, stem)) {
+            return None;
+        }
         let units = units(stem);
         let first = typed(&units, &letters.words, usize::MAX)?;
         Some(if first == 0 { 5 } else { 6 })
@@ -374,6 +462,50 @@ mod tests {
     }
 
     #[test]
+    fn a_name_is_only_ruled_out_if_it_cannot_be_typed() {
+        // Numbers that look random, the same each time.
+        let mut seed = 1u64;
+        let mut below = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 33) as usize % n
+        };
+        let parts: Vec<char> = "微旅略女乐重行银〇虐é한жー２０09abuvwx-_. ("
+            .chars()
+            .collect();
+        let mut fitting = 0;
+        for _ in 0..40_000 {
+            let name: String = (0..1 + below(7))
+                .map(|_| match below(5) {
+                    0 => char::from_u32(0x4e00 + below(0x5000) as u32).unwrap(),
+                    _ => parts[below(parts.len())],
+                })
+                .collect();
+            // Typed from the spellings of some neighbours.
+            let units = units(&name);
+            let from = below(units.len().max(1));
+            let mut word = Vec::new();
+            for unit in units.iter().skip(from).take(1 + below(3)) {
+                let spelling = &unit.spellings[below(unit.spellings.len())];
+                word.extend(&spelling[..1 + below(spelling.len())]);
+            }
+            word.retain(char::is_ascii_alphanumeric);
+            if below(8) == 0 {
+                word.push('u');
+            }
+            if !word.is_empty() && typed(&units, &[word.clone()], usize::MAX).is_some() {
+                fitting += 1;
+                assert!(may_be_typed(&word, &name), "{word:?} {name}");
+            }
+        }
+        assert!(fitting > 10_000, "{fitting}");
+        let word: Vec<char> = "bg".chars().collect();
+        assert!(!may_be_typed(&word, "实验报表.docx"));
+        // Longer than any name.
+        assert!(!may_be_typed(&['a'; 200], "啊"));
+        assert!(may_be_typed(&['a'; 200], &"啊".repeat(200)));
+    }
+
+    #[test]
     fn pinyin_by_initials_syllables_or_both() {
         for query in ["wx", "wei", "weix", "weixin", "wxin", "wei xin"] {
             assert_eq!(score(query, "微信"), 72, "{query}");
@@ -381,6 +513,39 @@ mod tests {
         assert_eq!(score("xin", "微信"), 40);
         assert_eq!(score("ixin", "微信"), 20);
         assert_eq!(score("网易 音乐", "网易云音乐"), 72);
+    }
+
+    #[test]
+    fn one_letter_fits_the_first_character_as_well_as_the_first_letter() {
+        assert_eq!(score("w", "微信"), 80);
+        assert_eq!(score("w", "WPS Office"), 80);
+        assert_eq!(score("x", "微信"), 40);
+        // 重 is mostly zhong.
+        assert!(score("z", "重庆出行") > score("c", "重庆出行"));
+        assert!(score("c++", "词典") < 80);
+    }
+
+    #[test]
+    fn a_name_typed_out_to_its_end() {
+        let out = |query: &str, name: &str| AppKeys::new(name, "").is_typed_out(&Query::new(query));
+        for (query, name) in [
+            ("yx", "运行"),
+            ("wei xin", "微信"),
+            ("yinhang", "厦门银行"),
+            ("as", "Android Studio"),
+            ("ws", "WebStorm 2024.3"),
+        ] {
+            assert!(out(query, name), "{query} {name}");
+        }
+        for (query, name) in [
+            ("yx", "印象笔记"),
+            ("as", "AMD Software: Adrenalin Edition"),
+            ("obs", "Obsidian"),
+            ("yx", "微信"),
+            ("", "微信"),
+        ] {
+            assert!(!out(query, name), "{query} {name}");
+        }
     }
 
     #[test]
@@ -471,11 +636,12 @@ mod tests {
         ] {
             assert_eq!(score(query, "Visual Studio Code"), 72, "{query}");
         }
-        assert_eq!(score("ppt", "PowerPoint"), 0);
         assert_eq!(score("gh", "GitHub Desktop"), 72);
         assert_eq!(score("7z", "7-Zip File Manager"), 72);
         assert_eq!(score("vp", "VLCPlayer"), 72);
-        assert_eq!(score("ps", "Adobe Photoshop"), 0);
+        // Nicknames, not letters of the name.
+        assert_eq!(score("ppt", "PowerPoint"), 65);
+        assert_eq!(score("ps", "Adobe Photoshop"), 62);
         // Words keep their order, and letters inside a word are no initials.
         assert_eq!(score("code vs", "Visual Studio Code"), 0);
         assert_eq!(score("sud", "Visual Studio Code"), 0);

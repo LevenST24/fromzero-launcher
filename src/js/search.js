@@ -18,7 +18,7 @@ import {
   createIconTile,
   createLineIcon,
 } from "./icons.js";
-import { getFileIcon, triggerPreview, hidePreview } from "./preview.js";
+import { getFileIcon, triggerPreview, holdPreview, hidePreview } from "./preview.js";
 
 // System commands. `words` are what people call them; the exact word also finds
 // the command without the ">".
@@ -231,6 +231,7 @@ export function createIconElement(iconPath, cssClass) {
 const APP_LIMIT = 7;
 const SLIDING_ROWS = 20; // More than fit in the window.
 const FILE_DELAY_MS = 180;
+const SLOW_SCAN_MS = 600;
 let activeSearch = null;
 let pendingCancellation = null;
 
@@ -252,22 +253,23 @@ export function cancelSearch() {
   searchInput?.removeAttribute("aria-activedescendant");
   if (previous.scanning) stopScan();
   resultsList?.removeAttribute("aria-busy");
-  hidePreview();
+  holdPreview();
 }
 
 // Hiding keeps a finished list exactly as it is, so summoning the launcher
-// again repaints nothing and asks the backend for nothing. Unfinished work
+// again repaints nothing; its files are then looked up again. Unfinished work
 // stops (no disk scan while hidden) and focus reruns it. System commands are
 // never marked done: a half-confirmed shutdown must not survive hiding.
 export function suspendSearch() {
+  if (activeSearch) activeSearch.keys = {}; // An Enter still waiting is off.
   const asked = state.filteredItems.some((item) => item.confirmed);
   if (!activeSearch?.done || asked) return cancelSearch();
-  // The rows stay, only the reading of deeper folders stops until then.
+  // The rows stay, only the reading of folders stops until then.
   if (activeSearch.scanning) {
     activeSearch.scanning = null;
-    activeSearch.unread = true;
     stopScan();
   }
+  activeSearch.left = true;
 }
 
 export function resumeSearch() {
@@ -275,18 +277,22 @@ export function resumeSearch() {
   clearProblem();
   if (!activeSearch && !state.isComposing && searchInput?.value.trim()) {
     handleSearch();
-  } else if (activeSearch?.unread) {
-    activeSearch.unread = false;
-    void loadRemainingFiles(activeSearch);
+  } else if (activeSearch?.left) {
+    activeSearch.left = false;
+    if (activeSearch.showFiles) void refreshFiles(activeSearch);
   }
 }
 
+let appsArrived;
+const appsKnown = new Promise((resolve) => { appsArrived = resolve; });
+
 export function refreshAppSearch() {
+  appsArrived();
   if (!activeSearch?.includeApps || activeSearch.userSelected || state.isComposing) {
     return;
   }
   // While hidden, drop the outdated list instead; focus reruns the query.
-  if (document.hasFocus()) handleSearch();
+  if (document.hasFocus()) handleSearch({ keys: activeSearch.keys });
   else cancelSearch();
 }
 
@@ -312,17 +318,26 @@ function webPage(url) {
     icon: iconRef("web"),
     badge: "网址",
     address: true, // Opened, not searched for.
-    data: /^https?:/i.test(url) ? url : `https://${url}`,
+    data: /^https?:/i.test(url) ? url : `${LOCAL.test(url) ? "http" : "https"}://${url}`,
   };
 }
 
 // An address without http://. Only common endings: "notes.md" is a file.
 const DOMAIN =
-  /^[\p{L}\d-]+(?:\.[\p{L}\d-]+)*\.(?:com|cn|net|org|io|dev|ai|app|top|cc|tv|me|edu|gov|xyz)(?::\d+)?(?:[/?#]\S*)?$/iu;
+  /^[\p{L}\d-]+(?:\.[\p{L}\d-]+)*\.(?:com|cn|net|org|io|dev|ai|app|top|cc|tv|me|edu|gov|xyz|info|site|jp|kr|tw|hk|uk|be|gg|moe)(?::\d+)?(?:[/?#]\S*)?$/iu;
+
+// A router, or a server on this computer: these have no certificate for https.
+const LOCAL =
+  /^(?:localhost|(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.|(?![.\d]))){4}(?<!\.))(?::\d+)?(?:[/?#]\S*)?$/i;
+
+// An address inside a text, as video sites and net disks have it copied:
+// "【标题】 https://b23.tv/abc", "https://pan.baidu.com/s/1a 提取码: abcd".
+const LINK = /https?:\/\/[^\s<>"“”‘’，。；：、！？（）【】《》]*[^\s<>"“”‘’，。；：、！？（）【】《》.,;!?']/i;
 
 function appendFallback(query) {
   if (state.filteredItems.length >= APP_LIMIT) return;
-  if (DOMAIN.test(query.trim())) state.filteredItems.push(webPage(query.trim()));
+  const address = query.trim();
+  if (DOMAIN.test(address) || LOCAL.test(address)) state.filteredItems.push(webPage(address));
   const url = "https://baidu.com/s?wd=" + encodeURIComponent(query);
   state.filteredItems.push({
     type: "web",
@@ -343,8 +358,9 @@ async function loadFiles(search) {
   let files = [];
   let complete = true;
   let more = 0;
+  let stage;
   try {
-    ({ files, complete = true, more = 0 } = await invoke(command, args));
+    ({ files, complete = true, more = 0, stage } = await invoke(command, args));
     if (activeSearch !== search) return;
     if (command === "list_directory") state.currentDirPath = args.path;
   } catch (error) {
@@ -361,7 +377,8 @@ async function loadFiles(search) {
         badge: "错误",
         data: path,
       }];
-      search.done = true;
+      // Never done, so that the next summon looks again: the drive may have
+      // been plugged in or unlocked meanwhile.
       renderResults({ reveal: true });
       return;
     }
@@ -374,29 +391,29 @@ async function loadFiles(search) {
   // rows are new. Without app rows this is the query's first render.
   const apps = state.filteredItems.slice();
   const limit = includeApps ? 15 : command === "search_files" ? 20 : Infinity;
-  const showFiles = (files) => {
+  const showFiles = (files, more = 0) => {
     // The shortcut of an app that is listed already is the same thing again.
     const listed = new Set(apps.map((app) => app.data.path?.toLowerCase()));
     const others = files.filter((file) => !listed.has(file.path.toLowerCase()));
     state.filteredItems = [...apps, ...others.slice(0, limit).map(fileResult)];
     if (includeApps) appendFallback(query);
+    if (more) {
+      state.filteredItems.push({
+        type: "folder",
+        title: `还有 ${more} 项没有列出`,
+        subtitle: args.path,
+        icon: iconRef("folder"),
+        badge: "更多",
+        data: args.path,
+      });
+    }
   };
-  showFiles(files);
-  if (more) {
-    state.filteredItems.push({
-      type: "folder",
-      title: `还有 ${more} 项没有列出`,
-      subtitle: args.path,
-      icon: iconRef("folder"),
-      badge: "更多",
-      data: args.path,
-    });
-  }
+  showFiles(files, more);
   search.done = true;
-  renderResults({ reveal: !apps.length });
+  renderResults({ reveal: !apps.length, empty: complete ? undefined : "正在搜索…" });
   if (!apps.length && files.length) triggerPreview(state.filteredItems[0]);
   search.showFiles = showFiles;
-  if (!complete) void loadRemainingFiles(search);
+  if (!complete) void loadRemainingFiles(search, stage);
 }
 
 // Null if it failed, or was stopped because the user left or typed on.
@@ -415,10 +432,12 @@ async function scanAgain(search, args) {
   }
 }
 
-// Folders further down were still being read. Their files join the list,
-// unless the user has begun to choose from it.
-async function loadRemainingFiles(search) {
-  const found = await scanAgain(search, { ...search.args, wait: true });
+// Folders were still being read. Their files join the list, unless the user has
+// begun to choose from it: at the end, and on a slow disk also in between, once
+// the first file is found and once the folders further up have all been read.
+async function loadRemainingFiles(search, stage) {
+  const next = ["nothing", "early"].includes(stage) ? { after: stage } : { wait: true };
+  const found = await scanAgain(search, { ...search.args, ...next });
   if (!found || search.userSelected) return;
   const before = state.filteredItems[state.selectedIndex];
   if (before?.confirmed) return;
@@ -429,6 +448,34 @@ async function loadRemainingFiles(search) {
   renderResults();
   const selected = state.filteredItems[state.selectedIndex];
   if (["file", "dir"].includes(selected?.type)) triggerPreview(selected);
+  if (found.complete === false) void loadRemainingFiles(search, found.stage);
+}
+
+const pathOf = (item) => item?.data?.path ?? item?.data;
+
+// Files may have come, gone or changed while the launcher was hidden. The old
+// list stays, also in use, until the new one is complete.
+async function refreshFiles(search) {
+  const { command, args } = search;
+  const start = state.selectedIndex;
+  const found = await scanAgain(search, command === "search_files" ? { ...args, wait: true } : args);
+  // Once the user has begun to choose, no row may move under the mouse.
+  if (!found || state.selectedIndex !== start) return;
+  const before = state.filteredItems;
+  const selected = before[start];
+  if (selected?.confirmed) return;
+  search.showFiles(found.files, found.more);
+  const now = state.filteredItems;
+  const same = now.length === before.length &&
+    now.every((item, i) => pathOf(item) === pathOf(before[i]));
+  const kept = now.findIndex((item) => pathOf(item) === pathOf(selected));
+  state.selectedIndex = Math.max(kept, 0);
+  // An empty list may still say that the search goes on.
+  if (!same || !now.length) renderResults();
+  const next = now[state.selectedIndex];
+  if (kept >= 0 && next?.data?.modified === selected?.data?.modified) return;
+  hidePreview();
+  if (["file", "dir"].includes(next?.type)) triggerPreview(next);
 }
 
 function scheduleFiles(search, command, args, defer) {
@@ -442,11 +489,14 @@ function scheduleFiles(search, command, args, defer) {
   resultsList?.setAttribute("aria-busy", "true");
   // Rows on screen stay until the results replace them (inert meanwhile), so
   // refining a query does not blank the list. An explicit `f` search can take
-  // seconds, so it says so instead of showing another query's files.
+  // seconds; then it says so instead of showing another query's files.
   const slowScan = command === "search_files" && !args.isInline;
-  if (!state.filteredItems.length && (slowScan || !hasRows())) {
+  const waiting = () => {
+    if (activeSearch !== search || search.done || state.filteredItems.length) return;
     renderResults({ empty: "正在搜索…" });
-  }
+  };
+  if (!hasRows()) waiting();
+  else if (slowScan) setTimeout(waiting, SLOW_SCAN_MS);
   if (defer) {
     search.timer = setTimeout(search.runFiles, FILE_DELAY_MS);
   } else {
@@ -455,24 +505,37 @@ function scheduleFiles(search, command, args, defer) {
 }
 
 // Enter on an app never waits for disk. With no visible target, flush the
-// debounce or join the existing request. Never act on a replacement query.
+// debounce or join the existing request. Never act on a replacement query:
+// `keys` is the same object only while the user has neither typed nor left.
 export async function prepareSelection(key) {
   const search = activeSearch;
   if (!search) return false;
+  const { keys } = search;
+  const blind = key === "Enter" && !state.filteredItems.length;
   await search.ready;
-  if (search !== activeSearch) return false;
-  const beyondApps = key === "ArrowDown" &&
-    state.selectedIndex === state.filteredItems.length - 1;
-  if (search.runFiles && (!state.filteredItems.length || beyondApps)) {
-    // A following Enter must respect the preceding arrow key, even if the
-    // destination row is still loading.
-    search.navigation = search.runFiles();
+  if (search === activeSearch) {
+    const beyondApps = key === "ArrowDown" &&
+      state.selectedIndex === state.filteredItems.length - 1;
+    if (search.runFiles && (!state.filteredItems.length || beyondApps)) {
+      // A following Enter must respect the preceding arrow key, even if the
+      // destination row is still loading.
+      search.navigation = search.runFiles();
+    }
+    if (search.navigation) await search.navigation;
+    // Right after the first start the apps are not known yet. An Enter pressed
+    // before there was a row to see means the app, not a search on the web.
+    if (blind && search.includeApps && !state.appsLoaded && state.filteredItems[0]?.type !== "app") {
+      await appsKnown;
+      if (search.userSelected) return false;
+    }
   }
-  if (search.navigation) await search.navigation;
-  return search === activeSearch && search.query === searchInput.value;
+  if (activeSearch?.keys !== keys) return false;
+  // A new app list came meanwhile, and the same query was asked again.
+  if (search !== activeSearch) return prepareSelection(key);
+  return search.query === searchInput.value;
 }
 
-export function handleSearch({ deferFiles = false } = {}) {
+export function handleSearch({ deferFiles = false, keys = {} } = {}) {
   if (!searchInput) return;
   const query = searchInput.value;
   // Some IMEs emit both compositionend and a final input for the same text.
@@ -490,6 +553,7 @@ export function handleSearch({ deferFiles = false } = {}) {
   clearHomeSelection();
   setIndicator("search");
   if (empty) {
+    hidePreview();
     if (resultsList) clearChildren(resultsList);
     lastRenderedSelectedIndex = -1;
     updateHints();
@@ -498,7 +562,7 @@ export function handleSearch({ deferFiles = false } = {}) {
   // The old rows stay until the new results patch them in place, so typing
   // neither blanks the list nor replays its entrance animation. They are
   // inert meanwhile: filteredItems is empty.
-  const search = { query };
+  const search = { query, keys }; // `keys`: see prepareSelection
   activeSearch = search;
   search.ready = startSearch(search, deferFiles);
   return search.ready;
@@ -531,10 +595,22 @@ async function appsNamed(query) {
   }
 }
 
+// file:///C:/a%20b.pdf, as browsers show a file of this computer.
+function filePath(link) {
+  const path = link.replace(/^file:\/{2,3}([^?#]*).*$/i, "$1");
+  try {
+    return path === link ? link : decodeURIComponent(path);
+  } catch {
+    return path; // A % that stands for itself.
+  }
+}
+
 // The path in the query, if it is one: also in quotes, as Explorer copies it,
-// or starting with a variable, as in %appdata%.
+// or starting with a variable, as in %appdata%. Copied from a file's security
+// properties it begins with an invisible U+202A; no name ends with a blank.
 async function typedPath(query) {
-  let path = query.trimStart().replace(/^"([^"]*)"?\s*$/, "$1");
+  const text = query.replace(/^[\s\u200e\u202a]+|[\s\u202c]+$/g, "");
+  let path = filePath(text.replace(/^"([^"]*)"?$/, "$1").trimEnd());
   if (/^%[^%]+%/.test(path)) {
     try {
       const folder = await invoke("expand_variables", { text: path });
@@ -551,7 +627,13 @@ async function startSearch(search, deferFiles) {
   if (query.startsWith(">")) {
     setIndicator("command");
     const subQuery = query.slice(1).trim().toLowerCase();
-    state.filteredItems = commandResults((word) => word.includes(subQuery));
+    // First those with a word that starts so: "re" is restart, not lock screen.
+    const found = commandResults((word) => word.includes(subQuery));
+    const starting = commandResults((word) => word.startsWith(subQuery)).map((item) => item.data);
+    state.filteredItems = [
+      ...found.filter((item) => starting.includes(item.data)),
+      ...found.filter((item) => !starting.includes(item.data)),
+    ];
     renderResults({ reveal: true });
     return; // never done: see suspendSearch
   }
@@ -610,6 +692,17 @@ async function startSearch(search, deferFiles) {
       badge: "网页",
       data: url,
     }];
+    search.done = true;
+    renderResults({ reveal: true });
+    return;
+  }
+
+  // No file or app has a name like that. The text can still be searched for.
+  const link = query.match(LINK);
+  if (link) {
+    setIndicator("web");
+    state.filteredItems = [webPage(link[0])];
+    appendFallback(query);
     search.done = true;
     renderResults({ reveal: true });
     return;
@@ -740,6 +833,7 @@ function renderResults({ reveal = false, empty = "无搜索匹配项" } = {}) {
   if (!resultsList) return;
   updateHints();
   const items = state.filteredItems;
+  if (!["file", "dir"].includes(items[state.selectedIndex]?.type)) hidePreview();
   const first = resultsList.firstElementChild;
   if (!items.length) {
     lastRenderedSelectedIndex = -1;
