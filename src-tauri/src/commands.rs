@@ -434,9 +434,8 @@ pub async fn open_folder(path: String) -> Result<(), String> {
         return Err("安全限制: 不允许访问网络或共享(UNC)路径。".to_string());
     }
     tokio::task::spawn_blocking(move || {
-        let path_buf = path_buf
-            .canonicalize()
-            .map_err(|e| crate::preview::read_error(&e, "没有这个文件夹"))?;
+        let path_buf =
+            real_path(&path_buf).map_err(|e| crate::preview::read_error(&e, "没有这个文件夹"))?;
         if !is_safe_path(&path_buf) {
             return Err("安全限制: 路径解析后指向网络、共享或设备路径。".to_string());
         }
@@ -874,6 +873,33 @@ fn clean_path_str(path: String) -> String {
     }
 }
 
+/// Where a path leads: no `..`, no links.
+pub fn real_path(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    path.canonicalize()
+        .or_else(|error| path_as_written(path, error))
+}
+
+/// RAM disks such as those of ImDisk and OSFMount do not tell Windows' mount
+/// manager about their letter. Windows can read every file there, but fails to
+/// say where it is. The `error` stays for anything else: files that are gone,
+/// drives on the network, and `..` or "a.exe.", which stand for another name.
+fn path_as_written(
+    path: &std::path::Path,
+    error: std::io::Error,
+) -> std::io::Result<std::path::PathBuf> {
+    use std::path::Component;
+    let plain = path.components().all(|part| match part {
+        Component::Normal(name) => !name.to_string_lossy().ends_with(['.', ' ']),
+        Component::ParentDir | Component::CurDir => false,
+        _ => true,
+    });
+    if plain && indexer::on_local_drive(path) && path.exists() {
+        Ok(path.components().collect())
+    } else {
+        Err(error)
+    }
+}
+
 /// Read each entry once, before building paths or formatting result metadata.
 /// None for what Explorer does not show either.
 pub fn visible_entry(entry: &std::fs::DirEntry) -> Option<(String, std::fs::Metadata)> {
@@ -1037,9 +1063,8 @@ fn list_directory_sync(
         return Err("安全限制: 不允许访问网络或共享(UNC)路径。".to_string());
     }
     // Canonicalize to resolve .. and symlinks for security
-    let dir_path = dir_path
-        .canonicalize()
-        .map_err(|e| crate::preview::read_error(&e, "没有这个文件夹"))?;
+    let dir_path =
+        real_path(&dir_path).map_err(|e| crate::preview::read_error(&e, "没有这个文件夹"))?;
     if !is_safe_path(&dir_path) {
         return Err("安全限制: 路径解析后指向网络、共享或设备路径。".to_string());
     }
@@ -1281,8 +1306,7 @@ pub async fn open_file(app: AppHandle, path: String, confirmed: bool) -> Result<
         if !is_safe_path(&file_path) {
             return Err("安全限制: 不允许访问网络或共享(UNC)路径。".to_string());
         }
-        let file_path = file_path
-            .canonicalize()
+        let file_path = real_path(&file_path)
             .map_err(|e| crate::preview::read_error(&e, crate::preview::GONE))?;
         if !is_safe_path(&file_path) {
             return Err("安全限制: 路径解析后指向网络、共享或设备路径。".to_string());
@@ -1438,6 +1462,24 @@ pub async fn set_capture_fps(app: AppHandle, fps: u32) -> Result<(), String> {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn a_drive_that_windows_cannot_name_is_used_as_written() {
+        let error = || std::io::Error::from_raw_os_error(1);
+        let dir = TestDir::new("written");
+        let file = dir.0.join("记录.txt");
+        std::fs::write(&file, b"x").unwrap();
+        assert_eq!(path_as_written(&file, error()).unwrap(), file);
+        let folder = path_as_written(&dir.0.join(""), error()).unwrap();
+        assert_eq!(folder.as_os_str(), dir.0.as_os_str());
+        // What is not there stays an error, the first one.
+        for other in ["gone.txt", "../记录.txt", "记录.txt."] {
+            let other = path_as_written(&dir.0.join(other), error()).unwrap_err();
+            assert_eq!(other.raw_os_error(), Some(1));
+        }
+        assert!(real_path(&dir.0.join("gone.txt")).is_err());
+        assert_eq!(real_path(&file).unwrap(), file.canonicalize().unwrap());
+    }
 
     #[test]
     fn test_is_safe_path_allows_normal() {

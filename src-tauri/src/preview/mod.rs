@@ -351,7 +351,7 @@ pub fn resolve_preview_path(raw: &str, is_safe: &dyn Fn(&Path) -> bool) -> Resul
     if !is_safe(&path) {
         return Err("安全限制: 不允许访问网络或共享(UNC)路径。".to_string());
     }
-    let path = path.canonicalize().map_err(|e| read_error(&e, GONE))?;
+    let path = crate::commands::real_path(&path).map_err(|e| read_error(&e, GONE))?;
     if !is_safe(&path) {
         return Err("安全限制: 路径解析后指向网络、共享或设备路径。".to_string());
     }
