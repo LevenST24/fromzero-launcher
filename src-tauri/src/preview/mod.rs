@@ -369,7 +369,7 @@ pub fn resolve_preview_path(raw: &str, is_safe: &dyn Fn(&Path) -> bool) -> Resul
     if !is_safe(&path) {
         return Err(NOT_LOCAL.to_string());
     }
-    let path = path.canonicalize().map_err(|e| read_error(&e, GONE))?;
+    let path = crate::commands::real_path(&path).map_err(|e| read_error(&e, GONE))?;
     if !is_safe(&path) {
         return Err(NOT_LOCAL.to_string());
     }

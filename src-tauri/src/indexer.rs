@@ -641,6 +641,30 @@ pub fn secondary_drives(_include_removable: bool) -> Vec<String> {
     Vec::new()
 }
 
+/// Whether a path is on a drive of this computer, not on another one's.
+#[cfg(target_os = "windows")]
+pub fn on_local_drive(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    const UNKNOWN: u32 = 0;
+    const NO_ROOT: u32 = 1;
+    const REMOTE: u32 = 4;
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return false;
+    };
+    let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = prefix.kind() else {
+        return false;
+    };
+    let root = [letter, b':', b'\\', 0];
+    // SAFETY: `root` ends with a zero.
+    let kind = unsafe { winapi::um::fileapi::GetDriveTypeA(root.as_ptr().cast()) };
+    ![UNKNOWN, NO_ROOT, REMOTE].contains(&kind)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn on_local_drive(_path: &Path) -> bool {
+    true
+}
+
 /// Mutable state shared across one full discovery scan: accumulated apps, a
 /// path-dedup set, the icon cache dir, and a hard work budget (visited-entry
 /// count + wall-clock deadline) so an exe-less tree — e.g. a huge media cache —
