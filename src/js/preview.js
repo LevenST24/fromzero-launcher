@@ -12,6 +12,7 @@ const previewCache = new Map();
 const PREVIEW_CACHE_MAX = 48;
 /** Skip re-fetch if same path is already showing */
 let activePreviewPath = null;
+let activePreviewModified = 0;
 let previewDebounceTimeout = null;
 let pdfFetch = null;
 
@@ -373,7 +374,11 @@ async function showPreview(item) {
 
   const requestedPath = item.data.path;
   // Same path already rendered — skip redundant work
-  if (activePreviewPath === requestedPath && previewPanel.classList.contains("active")) {
+  if (
+    activePreviewPath === requestedPath &&
+    activePreviewModified === item.data.modified &&
+    previewPanel.classList.contains("active")
+  ) {
     return;
   }
 
@@ -385,10 +390,9 @@ async function showPreview(item) {
 
   const applyPreview = (preview) => {
     if (requestId !== previewRequestId) return;
+    // No selection: the user typed on, and the old rows are still there.
     const selected = state.filteredItems[state.selectedIndex];
-    if (!selected || !selected.data || selected.data.path !== requestedPath) {
-      return;
-    }
+    if (selected && selected.data?.path !== requestedPath) return;
     const metaParts = [];
     if (preview.size > 0) metaParts.push(formatFileSize(preview.size));
     if (preview.modified) metaParts.push(formatDate(preview.modified));
@@ -398,6 +402,7 @@ async function showPreview(item) {
     previewMeta.textContent = metaParts.join(" · ") || "";
     renderPreviewBody(previewContent, item, preview);
     activePreviewPath = requestedPath;
+    activePreviewModified = item.data.modified;
   };
 
   const cached = previewCache.get(requestedPath);
@@ -426,6 +431,13 @@ async function showPreview(item) {
     appendPreviewEmpty(previewContent, typeof e === "string" ? e : "无法加载预览");
     activePreviewPath = null;
   }
+}
+
+/** The query changed: like the old rows, the preview stays until the new ones
+ *  are there. Closing it meanwhile would make the list jump at every letter. */
+export function holdPreview() {
+  clearTimeout(previewDebounceTimeout);
+  pausePreview();
 }
 
 export function hidePreview() {
