@@ -215,6 +215,15 @@ fn preview_text_file(path: &Path, size: u64, modified: u64) -> FilePreview {
     ok("text", body, size, modified)
 }
 
+/// Whether a file of an unknown kind was read as text and not by chance: no
+/// control characters and nothing that could not be decoded.
+fn looks_like_text(content: &str) -> bool {
+    !content.is_empty()
+        && !content
+            .chars()
+            .any(|c| c == '\u{FFFD}' || c.is_control() && !"\t\r\n\u{C}".contains(c))
+}
+
 fn extract_or_err(
     label: &str,
     result: Result<String, String>,
@@ -300,7 +309,16 @@ pub fn build_preview(
             size,
             modified,
         ),
-        PreviewKind::Binary => ok(label, String::new(), size, modified),
+        PreviewKind::Binary => {
+            // Subtitles, lyrics, source code, a LICENSE…: far more kinds of
+            // text files exist than `classify` can list.
+            let preview = preview_text_file(path, size, modified);
+            if ext != "rtf" && looks_like_text(&preview.content) {
+                preview
+            } else {
+                ok(label, String::new(), size, modified)
+            }
+        }
     };
 
     Ok(preview)
@@ -381,6 +399,27 @@ mod tests {
         assert_eq!(decode_text(&gbk[..7], true).unwrap(), "安装说");
         // Neither UTF-8 nor GBK: shown as before.
         assert_eq!(decode_text(b"caf\xE9", false).unwrap(), "caf\u{FFFD}");
+    }
+
+    #[test]
+    fn unknown_files_are_shown_if_they_are_text() {
+        let preview = |name: &str, bytes: &[u8]| {
+            let path = std::env::temp_dir().join(format!("fz-{}-{name}", std::process::id()));
+            std::fs::write(&path, bytes).unwrap();
+            let preview = build_preview(&path, &|_| false).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            (preview.file_type, preview.content)
+        };
+        let text = |content: &str| ("text".to_string(), content.to_string());
+        let nothing = ("binary".to_string(), String::new());
+        let subtitles = "1\n00:00:01,000 --> 00:00:02,000\n你好";
+        assert_eq!(preview("a.srt", subtitles.as_bytes()), text(subtitles));
+        assert_eq!(preview("LICENSE", b"MIT"), text("MIT"));
+        assert_eq!(preview("a.dat", b"MZ\x90\0\x03"), nothing);
+        assert_eq!(preview("b.dat", b"\x01\x02abc"), nothing);
+        assert_eq!(preview("c.dat", b"ab\xFF\xFF\x80c"), nothing);
+        assert_eq!(preview("empty", b""), nothing);
+        assert_eq!(preview("a.rtf", b"{\\rtf1 x}"), nothing);
     }
 
     #[test]
