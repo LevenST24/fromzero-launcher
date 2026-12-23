@@ -907,6 +907,45 @@ test("a click into the PDF is no blur; leaving the launcher from there hides it"
   assert.equal((await calls("hide")).length, 1);
 });
 
+test("a press on an app's icon that moves a little still opens the app", async (t) => {
+  const { page, calls } = await launcher(t);
+  await page.evaluate(() => {
+    iconFiles["a.png"] = document.createElement("canvas").toDataURL();
+    listeners["apps-updated"]({
+      payload: [{ name: "App", path: "a.lnk", target: "a.exe", icon_path: "a.png" }],
+    });
+  });
+  await page.waitForFunction(() => document.querySelector("img.recent-icon")?.naturalWidth > 0);
+  const box = await page.locator("img.recent-icon").boundingBox();
+  await page.mouse.move(box.x + 12, box.y + 20);
+  await page.mouse.down();
+  await page.mouse.move(box.x + 24, box.y + 24, { steps: 6 });
+  await page.mouse.up();
+  assert.equal((await calls("launch_app"))[0]?.path, "a.lnk");
+});
+
+test("a name that is cut off shows whole in a tooltip", async (t) => {
+  const { page, input, resolve } = await launcher(t);
+  const long = "很长的名字".repeat(12);
+  const tooltip = async (selector) => {
+    await page.locator(selector).hover();
+    return page.locator(selector).getAttribute("title");
+  };
+  await page.evaluate((long) => listeners["apps-updated"]({
+    payload: ["App", long].map((name) => ({ name, path: name + ".lnk", target: "a.exe" })),
+  }), long);
+  assert.equal(await tooltip("#recent-card-0 .recent-name"), null);
+  assert.equal(await tooltip("#recent-card-1 .recent-name"), long);
+  await input.fill("C:\\");
+  await page.clock.runFor(180);
+  await resolve([file(long + ".txt"), file("b.txt")]);
+  assert.equal(await tooltip("#result-option-1 .result-title"), null);
+  assert.equal(await tooltip("#result-option-0 .result-title"), long + ".txt");
+  assert.equal(await tooltip("#result-option-0 .result-subtitle"), "C:\\" + long + ".txt");
+  await page.clock.runFor(80);
+  assert.equal(await tooltip("#preview-header"), long + ".txt");
+});
+
 test("a late icon replaces the placeholder in a kept row and on the home page", async (t) => {
   const { page, input } = await launcher(t);
   const placeholder = (selector) => page.locator(selector).and(page.locator('[data-kind="app"]'));
