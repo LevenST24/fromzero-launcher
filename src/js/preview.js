@@ -334,6 +334,8 @@ const PREVIEW_RENDERERS = {
 
 function renderPreviewBody(previewContent, item, preview) {
   clearChildren(previewContent);
+  // Filled again at once, it would stay where the last file was scrolled to.
+  previewContent.scrollTop = 0;
   const renderer =
     PREVIEW_RENDERERS[preview.file_type] || PREVIEW_RENDERERS.binary;
   try {
