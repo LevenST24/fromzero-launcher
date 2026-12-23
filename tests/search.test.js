@@ -918,6 +918,19 @@ test("dragging a slider leaves only its own row over the launcher", async (t) =>
   assert.equal(await page.locator(".peek").count(), 0);
 });
 
+test("the notice goes once the program that held the hotkey is closed", async (t) => {
+  const wanted = "Ctrl+Alt+Space";
+  const { page } = await launcher(t, {
+    shortcut: { wanted, active: "Ctrl+Shift+Space" },
+    status: "Ctrl+Alt+Space 被占用，请用 Ctrl+Shift+Space",
+  });
+  await page.evaluate((wanted) => {
+    window.shortcut = { wanted, active: wanted };
+    return listeners["shortcut-works"]({});
+  }, wanted);
+  assert.match(await page.locator("#footer-status").textContent(), /共 \d+ 个应用$/);
+});
+
 test("a taken hotkey is named in the footer and in settings until it works", async (t) => {
   const wanted = "Ctrl+Alt+Space";
   const { page } = await launcher(t, {
