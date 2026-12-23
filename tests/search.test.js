@@ -222,6 +222,35 @@ test("IME composition, short queries and web prefixes avoid file scans", async (
   assert.deepEqual(await calls("search_files"), []);
 });
 
+test("Chinese punctuation works in commands, paths and addresses", async (t) => {
+  const { page, input, titles, calls } = await launcher(t);
+  const typed = async (text) => {
+    await input.fill("");
+    await page.keyboard.insertText(text);
+    return input.inputValue();
+  };
+  assert.equal(await typed("》关机"), ">关机");
+  assert.deepEqual(await titles(), ["关闭计算机"]);
+  assert.equal(await typed("C："), "C:");
+  await page.keyboard.insertText("、");
+  assert.equal(await input.inputValue(), "C:\\");
+  await page.keyboard.insertText("第一、二章");
+  await page.clock.runFor(180);
+  assert.deepEqual(
+    (await calls("list_directory")).at(-1),
+    { cmd: "list_directory", path: "C:\\", searchTerm: "第一、二章" },
+  );
+  assert.equal(await typed("baidu。com"), "baidu.com");
+  assert.equal(await typed("你好。world"), "你好。world");
+
+  // The caret stays where it was.
+  await input.fill("关机");
+  await input.press("Home");
+  await page.keyboard.insertText("》");
+  await page.keyboard.insertText(" ");
+  assert.equal(await input.inputValue(), "> 关机");
+});
+
 test("an app named like a search prefix comes before the web and file results", async (t) => {
   const { page, input, calls, titles, resolve } = await launcher(t);
   await input.fill("G  Hub");
