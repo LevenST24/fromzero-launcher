@@ -6,7 +6,7 @@
 //! as far as the screen has room.
 
 use std::sync::Mutex;
-use tauri::{LogicalSize, Manager, WebviewWindow};
+use tauri::{LogicalSize, Manager, PhysicalSize, WebviewWindow};
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller3;
 use windows::core::Interface;
 use windows::UI::ViewManagement::UISettings;
@@ -44,32 +44,46 @@ fn text_size(window: &WebviewWindow) -> Option<f64> {
     ((drawn / screen / text - 1.0).abs() < 0.02).then_some(text)
 }
 
-/// Fit the window to the text size. Called while it is still hidden.
+/// Fit the window to the text size and the screen's scale. Called while it is
+/// still hidden.
 pub fn follow(window: &WebviewWindow) {
     let config = window.app_handle().config();
     let (Some(base), Ok(Some(screen))) = (config.app.windows.first(), window.current_monitor())
     else {
         return;
     };
-    let Some(text) = text_size(window) else {
+    if let Some(text) = text_size(window) {
+        let room = screen
+            .work_area()
+            .size
+            .to_logical::<f64>(screen.scale_factor());
+        let scale = fitting(text, (base.width, base.height), (room.width, room.height));
+        let mut applied = APPLIED.lock().unwrap_or_else(|e| e.into_inner());
+        if *applied != (text, scale) {
+            *applied = (text, scale);
+            drop(applied);
+            // Where the screen has no room for the whole text size, the page
+            // gives way.
+            let _ = window.set_zoom(scale / text);
+        }
+    }
+    let scale = f64::from(page_scale());
+    let size = LogicalSize::new(base.width * scale, base.height * scale);
+    // The screen's scale may have changed. With "show window contents while
+    // dragging" off, as "adjust for best performance" leaves it, tao
+    // does not resize the window then, and the page is cut off.
+    let (Ok(now), Ok(factor)) = (window.inner_size(), window.scale_factor()) else {
         return;
     };
-    let room = screen
-        .work_area()
-        .size
-        .to_logical::<f64>(screen.scale_factor());
-    let scale = fitting(text, (base.width, base.height), (room.width, room.height));
-    {
-        let mut applied = APPLIED.lock().unwrap_or_else(|e| e.into_inner());
-        if *applied == (text, scale) {
-            return;
-        }
-        *applied = (text, scale);
+    if !same_size(now, size.to_physical(factor)) {
+        let _ = window.set_size(size);
+        let _ = window.center();
     }
-    let _ = window.set_size(LogicalSize::new(base.width * scale, base.height * scale));
-    // Where the screen has no room for the whole text size, the page gives way.
-    let _ = window.set_zoom(scale / text);
-    let _ = window.center();
+}
+
+/// Up to rounding, as a change of the scale rounds too.
+fn same_size(a: PhysicalSize<u32>, b: PhysicalSize<u32>) -> bool {
+    a.width.abs_diff(b.width) <= 2 && a.height.abs_diff(b.height) <= 2
 }
 
 fn fitting(text: f64, base: (f64, f64), room: (f64, f64)) -> f64 {
@@ -78,7 +92,7 @@ fn fitting(text: f64, base: (f64, f64), room: (f64, f64)) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::fitting;
+    use super::*;
 
     #[test]
     fn the_window_grows_with_the_text_as_far_as_the_screen_allows() {
@@ -87,5 +101,13 @@ mod tests {
         assert_eq!(fitting(1.5, window, (1920.0, 1040.0)), 1.5);
         assert_eq!(fitting(2.25, window, (1280.0, 675.0)), 1.5);
         assert_eq!(fitting(2.0, window, (600.0, 400.0)), 1.0);
+    }
+
+    #[test]
+    fn a_window_of_another_scale_is_noticed() {
+        let window = LogicalSize::new(640.0, 450.0);
+        assert!(same_size(window.to_physical(1.25), (800, 562).into()));
+        assert!(!same_size(window.to_physical(1.25), (640, 450).into()));
+        assert!(!same_size(window.to_physical(1.0), (800, 563).into()));
     }
 }
