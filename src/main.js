@@ -28,6 +28,7 @@ import {
   createIconElement,
   updateSelectionVisual,
   executeItemAction,
+  fileOf,
   showInExplorer,
   isHome,
   handleHomeKey,
@@ -261,11 +262,7 @@ async function handleGlobalKeys(e) {
     }
   } else if (e.key === "Enter") {
     const selected = state.filteredItems[state.selectedIndex];
-    if (
-      e.shiftKey &&
-      selected &&
-      (selected.type === "file" || selected.type === "dir")
-    ) {
+    if (e.shiftKey && selected && fileOf(selected)) {
       await showInExplorer(selected);
       return;
     }
