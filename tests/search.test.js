@@ -590,6 +590,31 @@ test("the theme previews at once and cancelling restores it", async (t) => {
   assert.equal(await theme(), "dark");
 });
 
+test("recorded hotkeys have the names Windows registers", async (t) => {
+  const { page } = await launcher(t);
+  await page.locator("#settings-toggle").click();
+  const shown = page.locator("#shortcut-display");
+  const record = async (init) => {
+    await page.locator("#record-btn").click();
+    await page.evaluate((init) => {
+      document.body.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init }));
+    }, init);
+    return shown.textContent();
+  };
+  const alt = { altKey: true };
+  assert.equal(await record({ key: "@", code: "Digit2", ctrlKey: true, shiftKey: true }), "Ctrl+Shift+2");
+  assert.equal(await record({ key: "?", code: "Slash", shiftKey: true, ...alt }), "Alt+Shift+/");
+  assert.equal(await record({ key: "+", code: "NumpadAdd", ...alt }), "Alt+NumAdd");
+  assert.equal(await record({ key: "Process", code: "KeyQ", ...alt }), "Alt+Q");
+  assert.equal(await record({ key: "a", code: "KeyQ", ...alt }), "Alt+A");
+  assert.equal(await record({ key: " ", code: "Space", ...alt }), "Alt+Space");
+  assert.equal(await record({ key: "F9", code: "F9" }), "F9");
+  // A key that cannot be used says so, and giving up brings the old one back.
+  assert.equal(await record({ key: "x", code: "KeyX" }), "需含 Ctrl/Alt/Win");
+  await page.locator("#record-btn").click();
+  assert.equal(await shown.textContent(), "F9");
+});
+
 test("the system theme follows Windows until another one is chosen", async (t) => {
   const { page, calls } = await launcher(t);
   const theme = () => page.locator("html").getAttribute("data-theme");
