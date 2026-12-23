@@ -1,7 +1,8 @@
 name: Release
 
 # Push a tag like v0.3.0 to build the Windows exe + installers and publish
-# them as a GitHub release (notes taken from RELEASE_NOTES.md).
+# them as a GitHub release. The tests run first, and nothing is published if
+# they fail. The notes are that version's own section of RELEASE_NOTES.md.
 on:
   push:
     tags: ["v*"]
@@ -10,7 +11,11 @@ permissions:
   contents: write
 
 jobs:
+  tests:
+    uses: ./.github/workflows/tests.yml
+
   release:
+    needs: tests
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -28,6 +33,11 @@ jobs:
 
       - run: npm ci
 
+      # Before the long build: a tag without notes stops here.
+      - name: Release notes
+        shell: pwsh
+        run: node scripts/release-notes.mjs "${{ github.ref_name }}" notes.md
+
       - name: Build (exe + installers)
         run: npx tauri build
 
@@ -44,5 +54,5 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           name: FromZero Launcher ${{ github.ref_name }}
-          body_path: RELEASE_NOTES.md
+          body_path: notes.md
           files: out/*
