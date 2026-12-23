@@ -68,7 +68,7 @@ async function launcher(t, { delayScan = false, shortcut = {}, status = "已成�
       if (cmd === "open_file") return window.answers?.shift() ?? true;
       if (["search_files", "list_directory", "read_preview_bytes"].includes(cmd)) {
         const answer = await new Promise((resolve) => pending.push(resolve));
-        const whole = cmd === "search_files" && Array.isArray(answer);
+        const whole = cmd !== "read_preview_bytes" && Array.isArray(answer);
         return whole ? { files: answer, complete: true } : answer;
       }
       if (cmd === "get_file_preview") {
@@ -635,6 +635,19 @@ test("refining a path keeps the rows until the new listing patches them", async 
   await resolve([dir("Windows")]);
   assert.deepEqual(await titles(), ["Windows"]);
   assert.equal(await page.evaluate(() => rows[0] === document.querySelector(".result-item")), true);
+});
+
+test("a folder with too many files says how many are missing", async (t) => {
+  const { page, input, titles, calls, resolve } = await launcher(t);
+  await input.fill("C:\\Big\\");
+  await page.clock.runFor(180);
+  const files = Array.from({ length: 200 }, (_, i) => file(`${i}.txt`));
+  await resolve({ files, more: 4312 });
+  const shown = await titles();
+  assert.equal(shown.length, 201);
+  assert.deepEqual(shown.slice(-2), ["199.txt", "还有 4312 项没有列出"]);
+  await page.locator(".result-item").last().dispatchEvent("dblclick");
+  assert.deepEqual(await calls("open_folder"), [{ cmd: "open_folder", path: "C:\\Big\\" }]);
 });
 
 test("hiding keeps a finished list, so summoning again repaints and asks for nothing", async (t) => {

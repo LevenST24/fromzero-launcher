@@ -227,6 +227,7 @@ export function createIconElement(iconPath, cssClass) {
 }
 
 const APP_LIMIT = 7;
+const SLIDING_ROWS = 20; // More than fit in the window.
 const FILE_DELAY_MS = 180;
 let activeSearch = null;
 let pendingCancellation = null;
@@ -326,12 +327,9 @@ async function loadFiles(search) {
   search.scanning = true;
   let files = [];
   let complete = true;
+  let more = 0;
   try {
-    if (command === "search_files") {
-      ({ files, complete } = await invoke(command, args));
-    } else {
-      files = await invoke(command, args);
-    }
+    ({ files, complete = true, more = 0 } = await invoke(command, args));
     if (activeSearch !== search) return;
     if (command === "list_directory") state.currentDirPath = args.path;
   } catch (error) {
@@ -358,12 +356,22 @@ async function loadFiles(search) {
   // The app rows (and the user's selection) stay as they are; only the file
   // rows are new. Without app rows this is the query's first render.
   const apps = state.filteredItems.slice();
-  const limit = includeApps ? 15 : command === "search_files" ? 20 : 50;
+  const limit = includeApps ? 15 : command === "search_files" ? 20 : Infinity;
   const showFiles = (files) => {
     state.filteredItems = [...apps, ...files.slice(0, limit).map(fileResult)];
     if (includeApps) appendFallback(query);
   };
   showFiles(files);
+  if (more) {
+    state.filteredItems.push({
+      type: "folder",
+      title: `还有 ${more} 项没有列出`,
+      subtitle: args.path,
+      icon: iconRef("folder"),
+      badge: "更多",
+      data: args.path,
+    });
+  }
   search.done = true;
   renderResults({ reveal: !apps.length });
   if (!apps.length && files.length) triggerPreview(state.filteredItems[0]);
@@ -727,7 +735,7 @@ function renderResults({ reveal = false, empty = "无搜索匹配项" } = {}) {
   items.forEach((item, index) => {
     let row = rows[index];
     if (index >= kept) {
-      row = createRow(index, !hadRows);
+      row = createRow(index, !hadRows && index < SLIDING_ROWS);
       fragment.appendChild(row);
     }
     fillRow(row, item, index);

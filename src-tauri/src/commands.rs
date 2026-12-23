@@ -998,12 +998,22 @@ pub fn expand_variables(text: String) -> String {
     out + rest
 }
 
+/// More than anyone scrolls through; the page says how many are left out.
+const MAX_LISTED: usize = 200;
+
+/// The first files of a folder, and how many `more` there are.
+#[derive(serde::Serialize, Default)]
+pub struct Listing {
+    files: Vec<FileItem>,
+    more: usize,
+}
+
 #[tauri::command]
 pub async fn list_directory(
     path: String,
     search_term: String,
     state: State<'_, AppState>,
-) -> Result<Vec<FileItem>, String> {
+) -> Result<Listing, String> {
     let token = SearchToken::new(&state.search_epoch);
     tokio::task::spawn_blocking(move || list_directory_sync(&path, &search_term, &token))
         .await
@@ -1014,9 +1024,9 @@ fn list_directory_sync(
     path: &str,
     search_term: &str,
     token: &SearchToken,
-) -> Result<Vec<FileItem>, String> {
+) -> Result<Listing, String> {
     if token.cancelled() {
-        return Ok(Vec::new());
+        return Ok(Listing::default());
     }
     let dir_path = std::path::PathBuf::from(path);
     if !is_safe_path(&dir_path) {
@@ -1053,11 +1063,11 @@ fn list_directory_sync(
     let search_lower = search_term.to_lowercase();
     // Keep only the first page, even in directories with thousands of entries.
     // Position is the stable tie-breaker for names differing only in case.
-    let limit = 50 - items.len();
     let mut page = BTreeMap::new();
+    let mut more = 0;
     for (position, entry) in entries.flatten().enumerate() {
         if token.cancelled() {
-            return Ok(Vec::new());
+            return Ok(Listing::default());
         }
         let Some((name, metadata)) = visible_or_typed(&entry, &search_lower) else {
             continue;
@@ -1073,7 +1083,8 @@ fn list_directory_sync(
             2 - u8::from(lower.starts_with(&search_lower))
         };
         let key = (rank, !metadata.is_dir(), lower, position);
-        if page.len() == limit {
+        if page.len() == MAX_LISTED {
+            more += 1;
             if page.last_key_value().is_some_and(|(last, _)| key >= *last) {
                 continue;
             }
@@ -1082,7 +1093,7 @@ fn list_directory_sync(
         page.insert(key, file_item_from_meta(name, entry.path(), &metadata));
     }
     items.extend(page.into_values());
-    Ok(items)
+    Ok(Listing { files: items, more })
 }
 
 /// Files whose name fits the query, best first. `complete` is false while the
@@ -1727,31 +1738,35 @@ mod tests {
     }
 
     #[test]
-    fn directory_page_keeps_best_fifty_and_filters_parent() {
+    fn directory_page_keeps_the_first_names_counts_the_rest_and_filters_parent() {
         let dir = TestDir::new("page");
         let path = dir.0.to_str().unwrap();
-        for i in (0..80).rev() {
-            std::fs::write(dir.0.join(format!("Doc{i:02}.TXT")), b"x").unwrap();
+        for i in (0..230).rev() {
+            std::fs::write(dir.0.join(format!("Doc{i:03}.TXT")), b"x").unwrap();
         }
         std::fs::create_dir(dir.0.join("zDoc")).unwrap();
         std::fs::create_dir(dir.0.join("node_modules")).unwrap();
         let token = SearchToken::new(&Arc::default());
-        let page = list_directory_sync(path, "", &token).unwrap();
-        assert_eq!(page.len(), 50);
+        let Listing { files: page, more } = list_directory_sync(path, "", &token).unwrap();
+        assert_eq!((page.len(), more), (201, 32));
         assert_eq!(page[0].name, "..");
         // Search skips it, but it is there.
         assert_eq!(page[1].name, "node_modules");
         assert_eq!(page[2].name, "zDoc");
-        assert_eq!(page[49].name, "Doc46.TXT");
-        let filtered = list_directory_sync(path, "DOC", &token).unwrap();
-        assert_eq!(filtered.len(), 50);
+        assert_eq!(page[200].name, "Doc197.TXT");
+        let Listing {
+            files: filtered,
+            more,
+        } = list_directory_sync(path, "DOC", &token).unwrap();
+        assert_eq!((filtered.len(), more), (200, 31));
         // What starts with the typed text comes before a folder that only
         // contains it.
-        assert_eq!(filtered[0].name, "Doc00.TXT");
-        assert_eq!(filtered[49].name, "Doc49.TXT");
-        assert_eq!(filtered[49].extension, "txt");
-        let exact = list_directory_sync(path, "doc48.txt", &token).unwrap();
-        assert_eq!(exact[0].name, "Doc48.TXT");
+        assert_eq!(filtered[0].name, "Doc000.TXT");
+        assert_eq!(filtered[199].name, "Doc199.TXT");
+        assert_eq!(filtered[199].extension, "txt");
+        let exact = list_directory_sync(path, "doc228.txt", &token).unwrap();
+        assert_eq!((exact.files.len(), exact.more), (1, 0));
+        assert_eq!(exact.files[0].name, "Doc228.TXT");
         std::fs::create_dir(dir.0.join(".hidden")).unwrap();
         #[cfg(target_os = "windows")]
         std::process::Command::new("attrib")
@@ -1760,7 +1775,7 @@ mod tests {
             .status()
             .unwrap();
         let names = |term: &str| -> Vec<String> {
-            let items = list_directory_sync(path, term, &token).unwrap();
+            let items = list_directory_sync(path, term, &token).unwrap().files;
             items.into_iter().map(|item| item.name).collect()
         };
         assert!(!names("").contains(&".hidden".to_string()));
@@ -1768,6 +1783,7 @@ mod tests {
         assert_eq!(names(".HID"), [".hidden"]);
         assert!(list_directory_sync(path, "missing", &token)
             .unwrap()
+            .files
             .is_empty());
     }
 
@@ -1781,9 +1797,10 @@ mod tests {
         std::fs::write(dir.0.join("当前.TXT"), b"a").unwrap();
         assert!(list_directory_sync(dir.0.to_str().unwrap(), "", &old)
             .unwrap()
+            .files
             .is_empty());
         let listed = list_directory_sync(dir.0.to_str().unwrap(), "当前", &current).unwrap();
-        assert_eq!(listed[0].name, "当前.TXT");
+        assert_eq!(listed.files[0].name, "当前.TXT");
     }
 
     #[cfg(target_os = "windows")]
@@ -1802,7 +1819,9 @@ mod tests {
             .unwrap();
         assert!(created.status.success(), "{created:?}");
         let token = SearchToken::new(&Arc::default());
-        let listed = list_directory_sync(dir.0.to_str().unwrap(), "link", &token).unwrap();
+        let listed = list_directory_sync(dir.0.to_str().unwrap(), "link", &token)
+            .unwrap()
+            .files;
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].name, "link");
         let preview =
