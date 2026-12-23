@@ -1,5 +1,7 @@
 use crate::indexer::{self, AppItem};
+use crate::matching::{AppKeys, Query};
 use crate::settings::{self, Settings};
+use crate::usage::{self, Usage};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,20 +14,26 @@ use tauri::{AppHandle, Emitter, Manager, State};
 #[derive(Default)]
 pub struct AppIndex {
     items: Arc<[AppItem]>,
-    names: Vec<String>,
+    keys: Vec<AppKeys>,
 }
 
 impl AppIndex {
     fn new(apps: &[AppItem]) -> Self {
         Self {
             items: Arc::from(apps),
-            names: apps.iter().map(|app| app.name.to_lowercase()).collect(),
+            keys: apps.iter().map(|app| AppKeys::new(&app.name)).collect(),
         }
     }
 
-    fn search(&self, query: &str, limit: Option<usize>) -> Vec<AppItem> {
+    /// `bonus` ranks an app that is often used above a slightly better match.
+    fn search(
+        &self,
+        query: &str,
+        limit: Option<usize>,
+        bonus: impl Fn(&str) -> u32,
+    ) -> Vec<AppItem> {
         let limit = limit.unwrap_or(self.items.len()).min(self.items.len());
-        let query = query.trim().to_lowercase();
+        let query = Query::new(query);
         if query.is_empty() || limit == 0 {
             return self.items[..limit].to_vec();
         }
@@ -33,12 +41,12 @@ impl AppIndex {
         // Keep only the best visible rows. The original position breaks ties
         // between shortcuts with identical display names, as in a stable sort.
         let mut best = BinaryHeap::new();
-        for (i, (app, name)) in self.items.iter().zip(&self.names).enumerate() {
-            let score = score_app(&query, name, &app.pinyin_initials, &app.pinyin_full);
+        for (i, (app, keys)) in self.items.iter().zip(&self.keys).enumerate() {
+            let score = keys.score(&query);
             if score == 0 {
                 continue;
             }
-            let key = (Reverse(score), name.as_str(), i);
+            let key = (Reverse(score + bonus(&app.path)), keys.name.as_str(), i);
             if best.len() < limit {
                 best.push(key);
             } else if let Some(mut worst) = best.peek_mut() {
@@ -56,6 +64,7 @@ impl AppIndex {
 
 pub struct AppState {
     pub apps: Mutex<AppIndex>,
+    pub usage: Mutex<Usage>,
     pub refresh_lock: Mutex<()>,
     pub scanned: Mutex<Option<LastScan>>,
     pub search_epoch: Arc<AtomicU64>,
@@ -169,6 +178,14 @@ pub fn bump_recent_app(
     state: State<'_, AppState>,
     path: String,
 ) -> Result<Settings, String> {
+    {
+        let mut usage = state.usage.lock().unwrap_or_else(|e| e.into_inner());
+        usage.record(&path, usage::now());
+        if let Err(e) = usage.save(&app_handle) {
+            eprintln!("[FromZero] Failed to save app usage: {e}");
+        }
+    }
+
     let _guard = state.settings_lock.lock().map_err(|e| e.to_string())?;
     let mut settings = settings::load_settings(&app_handle);
 
@@ -308,37 +325,16 @@ pub async fn scan_apps(app_handle: AppHandle) -> Result<Vec<AppItem>, String> {
     .map_err(|e| format!("App scan thread failed: {e}"))
 }
 
-/// Score an app name against a query string. Returns 0 for no match.
-/// Scoring: perfect=100, prefix=80, contains=60, pinyin_initials_prefix=50,
-/// pinyin_initials_contains=40, pinyin_full_prefix=30, pinyin_full_contains=20
-fn score_app(query_lower: &str, name_lower: &str, initials_lower: &str, full_lower: &str) -> u32 {
-    if name_lower == query_lower {
-        100
-    } else if name_lower.starts_with(query_lower) {
-        80
-    } else if name_lower.contains(query_lower) {
-        60
-    } else if initials_lower.starts_with(query_lower) {
-        50
-    } else if initials_lower.contains(query_lower) {
-        40
-    } else if full_lower.starts_with(query_lower) {
-        30
-    } else if full_lower.contains(query_lower) {
-        20
-    } else {
-        0
-    }
-}
-
 #[tauri::command]
 pub fn search_apps(
     query: String,
     limit: Option<usize>,
     state: State<'_, AppState>,
 ) -> Vec<AppItem> {
+    let usage = state.usage.lock().unwrap_or_else(|e| e.into_inner());
+    let now = usage::now();
     match state.apps.lock() {
-        Ok(index) => index.search(&query, limit),
+        Ok(index) => index.search(&query, limit, |path| usage.bonus(path, now)),
         Err(e) => {
             eprintln!("[FromZero] Apps lock poisoned: {}", e);
             Vec::new()
@@ -1433,34 +1429,29 @@ mod tests {
         ]
         .iter()
         .enumerate()
-        .map(|(i, &name)| {
-            let (pinyin_initials, pinyin_full) = indexer::get_pinyin(name);
-            AppItem {
-                name: name.into(),
-                path: i.to_string(),
-                target: String::new(),
-                icon_path: String::new(),
-                pinyin_initials,
-                pinyin_full,
-            }
+        .map(|(i, &name)| AppItem {
+            name: name.into(),
+            path: i.to_string(),
+            target: String::new(),
+            icon_path: String::new(),
         })
         .collect();
         let index = AppIndex::new(&apps);
         for query in [" WX ", "微", "weix", "ixin", "chr", "not-found", ""] {
-            let q = query.trim().to_lowercase();
+            let q = Query::new(query);
             let mut expected: Vec<_> = apps
                 .iter()
                 .filter_map(|app| {
                     let name = app.name.to_lowercase();
-                    let score = score_app(&q, &name, &app.pinyin_initials, &app.pinyin_full);
-                    (score > 0).then_some((Reverse(score), name, &app.path))
+                    let score = AppKeys::new(&app.name).score(&q);
+                    (q.is_empty() || score > 0).then_some((Reverse(score), name, &app.path))
                 })
                 .collect();
             if !q.is_empty() {
                 expected.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
             }
             for limit in [Some(0), Some(1), Some(7), Some(100), None] {
-                let actual = index.search(query, limit);
+                let actual = index.search(query, limit, |_| 0);
                 assert_eq!(
                     actual.iter().map(|app| &app.path).collect::<Vec<_>>(),
                     expected
@@ -1472,6 +1463,45 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn apps_in_use_move_up_but_never_past_the_exact_name() {
+        let apps: Vec<_> = ["Calculator", "Google Chrome", "C", "Discord"]
+            .iter()
+            .map(|name| AppItem {
+                name: name.to_string(),
+                path: name.to_string(),
+                target: String::new(),
+                icon_path: String::new(),
+            })
+            .collect();
+        let index = AppIndex::new(&apps);
+        let mut usage = Usage::default();
+        let search = |usage: &Usage| -> Vec<String> {
+            let found = index.search("c", None, |path| usage.bonus(path, 0));
+            found.into_iter().map(|app| app.name).collect()
+        };
+        assert_eq!(
+            search(&usage),
+            ["C", "Calculator", "Google Chrome", "Discord"]
+        );
+        for _ in 0..3 {
+            usage.record("Google Chrome", 0);
+        }
+        assert_eq!(
+            search(&usage),
+            ["C", "Google Chrome", "Calculator", "Discord"]
+        );
+        for _ in 0..100 {
+            usage.record("Google Chrome", 0);
+            usage.record("Discord", 0);
+        }
+        // "Discord" only has a c inside a word.
+        assert_eq!(
+            search(&usage),
+            ["C", "Google Chrome", "Calculator", "Discord"]
+        );
     }
 
     struct TestDir(std::path::PathBuf);
@@ -1589,53 +1619,5 @@ mod tests {
         search_recursive(&dir.0, "match", &mut results, 3, &token);
         assert_eq!(results.len(), 1);
         assert!(Path::new(&results[0].path).ends_with("real/Match.txt"));
-    }
-
-    #[test]
-    fn test_score_app_perfect_match() {
-        assert_eq!(score_app("chrome", "chrome", "chrome", "chrome"), 100);
-    }
-
-    #[test]
-    fn test_score_app_prefix_match() {
-        assert_eq!(score_app("ch", "chrome", "chrome", "chrome"), 80);
-    }
-
-    #[test]
-    fn test_score_app_contains_match() {
-        assert_eq!(score_app("rom", "chrome", "chrome", "chrome"), 60);
-    }
-
-    #[test]
-    fn test_score_app_pinyin_initials_prefix() {
-        // "wx" matches "微信" via pinyin initials "wx"
-        assert_eq!(score_app("wx", "微信", "wx", "weixin"), 50);
-    }
-
-    #[test]
-    fn test_score_app_pinyin_initials_contains() {
-        assert_eq!(score_app("x", "微信", "wx", "weixin"), 40);
-    }
-
-    #[test]
-    fn test_score_app_pinyin_full_prefix() {
-        assert_eq!(score_app("weix", "微信", "wx", "weixin"), 30);
-    }
-
-    #[test]
-    fn test_score_app_pinyin_full_contains() {
-        assert_eq!(score_app("ixin", "微信", "wx", "weixin"), 20);
-    }
-
-    #[test]
-    fn test_score_app_no_match() {
-        assert_eq!(score_app("xyz", "微信", "wx", "weixin"), 0);
-    }
-
-    #[test]
-    fn test_score_app_caller_handles_case() {
-        // The caller lowercases the query before passing; score_app expects lowercase input
-        let query_lower = "chrome".to_lowercase();
-        assert_eq!(score_app(&query_lower, "chrome", "chrome", "chrome"), 100);
     }
 }

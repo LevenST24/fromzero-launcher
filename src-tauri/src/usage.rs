@@ -1,0 +1,110 @@
+//! How often each app is opened, so that search can put the usual ones first.
+
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+use tauri::{AppHandle, Manager};
+
+const DAY: f64 = 24.0 * 60.0 * 60.0;
+/// One launch counts half as much after this time.
+const HALF_LIFE: f64 = 30.0 * DAY;
+/// Less than the gap between a name that starts with the query and the exact
+/// name, see `matching::AppKeys::score`.
+pub const MAX_BONUS: u32 = 19;
+
+#[derive(Serialize, Deserialize, Clone, Copy)]
+struct Launches {
+    /// Launches up to `last`, older ones counting less.
+    count: f64,
+    /// Seconds since 1970.
+    last: u64,
+}
+
+impl Launches {
+    fn count_at(&self, now: u64) -> f64 {
+        self.count * 0.5f64.powf(now.saturating_sub(self.last) as f64 / HALF_LIFE)
+    }
+}
+
+/// App path -> launches.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Usage(HashMap<String, Launches>);
+
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+impl Usage {
+    pub fn record(&mut self, path: &str, now: u64) {
+        let count = self.0.get(path).map_or(0.0, |l| l.count_at(now)) + 1.0;
+        self.0
+            .insert(path.to_string(), Launches { count, last: now });
+        // One launch is forgotten after about four months.
+        self.0.retain(|_, l| l.count_at(now) >= 0.05);
+    }
+
+    /// Points on top of the match score: 6 after one launch, 12 after three.
+    pub fn bonus(&self, path: &str, now: u64) -> u32 {
+        let count = self.0.get(path).map_or(0.0, |l| l.count_at(now));
+        ((6.0 * (1.0 + count).log2()).round() as u32).min(MAX_BONUS)
+    }
+
+    fn file(app: &AppHandle) -> Option<PathBuf> {
+        Some(app.path().app_config_dir().ok()?.join("app_usage.json"))
+    }
+
+    pub fn load(app: &AppHandle) -> Self {
+        Self::file(app)
+            .and_then(|path| fs::read(path).ok())
+            .and_then(|json| serde_json::from_slice(&json).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, app: &AppHandle) -> Result<(), String> {
+        let path = Self::file(app).ok_or("no config folder")?;
+        let tmp = path.with_extension("json.tmp");
+        let json = serde_json::to_vec(self).map_err(|e| e.to_string())?;
+        fs::write(&tmp, json)
+            .and_then(|()| fs::rename(&tmp, &path))
+            .map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launches_add_up_and_fade() {
+        let month = HALF_LIFE as u64;
+        let mut usage = Usage::default();
+        assert_eq!(usage.bonus("a", 0), 0);
+        usage.record("a", 0);
+        assert_eq!(usage.bonus("a", 0), 6);
+        usage.record("a", 0);
+        usage.record("a", 0);
+        assert_eq!(usage.bonus("a", 0), 12);
+        assert_eq!(usage.bonus("a", month), 8);
+        for _ in 0..50 {
+            usage.record("b", month);
+        }
+        assert_eq!(usage.bonus("b", month), MAX_BONUS);
+        usage.record("b", 12 * month);
+        assert_eq!(usage.0.len(), 1, "a is forgotten");
+    }
+
+    #[test]
+    fn the_file_round_trips() {
+        let mut usage = Usage::default();
+        usage.record("C:\\a.lnk", 5);
+        let json = serde_json::to_string(&usage).unwrap();
+        assert_eq!(json, r#"{"C:\\a.lnk":{"count":1.0,"last":5}}"#);
+        let read: Usage = serde_json::from_str(&json).unwrap();
+        assert_eq!(read.bonus("C:\\a.lnk", 5), 6);
+    }
+}

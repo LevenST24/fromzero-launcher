@@ -1,0 +1,274 @@
+//! How well a typed query fits an app's name.
+
+use pinyin::{ToPinyin, ToPinyinMulti};
+
+/// What the user typed: as text, and split into words of letters and digits.
+pub struct Query {
+    text: String,
+    words: Vec<Vec<char>>,
+}
+
+impl Query {
+    pub fn new(query: &str) -> Self {
+        let text = query.trim().to_lowercase();
+        let words = text
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .map(|word| word.chars().collect())
+            .collect();
+        Self { text, words }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+}
+
+/// A part of a name that can be typed by its first letters: an English word,
+/// a number, or one Chinese character.
+struct Unit {
+    /// Lowercase spellings. Of a Chinese character: itself, its usual pinyin,
+    /// then its other readings (乐: le, yue).
+    spellings: Vec<Vec<char>>,
+}
+
+const USUAL_SPELLINGS: usize = 2;
+
+impl Unit {
+    fn word(chars: &[char]) -> Self {
+        let lower = chars.iter().flat_map(|c| c.to_lowercase()).collect();
+        Self {
+            spellings: vec![lower],
+        }
+    }
+
+    fn character(c: char) -> Self {
+        let mut spellings = vec![vec![c]];
+        let usual = c.to_pinyin();
+        let others = c.to_pinyin_multi().into_iter().flatten();
+        for reading in usual.into_iter().chain(others) {
+            let reading = reading.plain().chars().collect();
+            if !spellings.contains(&reading) {
+                spellings.push(reading);
+            }
+        }
+        Self { spellings }
+    }
+}
+
+/// Splits "Visual Studio Code", "GitHub", "7-Zip" and "QQ音乐" where a reader
+/// would.
+fn units(name: &str) -> Vec<Unit> {
+    let chars: Vec<char> = name.chars().collect();
+    let mut units = Vec::new();
+    let mut start = 0;
+    for i in 0..chars.len() {
+        let c = chars[i];
+        if !c.is_alphanumeric() {
+            start = i + 1;
+            continue;
+        }
+        if !c.is_ascii() && (c.to_pinyin().is_some() || !c.is_lowercase() && !c.is_uppercase()) {
+            units.push(Unit::character(c));
+            start = i + 1;
+            continue;
+        }
+        let ends = chars.get(i + 1).map_or(true, |&next| {
+            !next.is_alphanumeric()
+                || next.is_ascii() != c.is_ascii()
+                || next.is_ascii_digit() != c.is_ascii_digit()
+                || next.is_uppercase()
+                    && (!c.is_uppercase()
+                        // The P of "VLCPlayer" starts a word.
+                        || chars.get(i + 2).is_some_and(|after| after.is_lowercase()))
+        });
+        if ends {
+            units.push(Unit::word(&chars[start..=i]));
+            start = i + 1;
+        }
+    }
+    units
+}
+
+/// The units that `word` uses up when typed from unit `from` on, taking at
+/// least one letter of each: "vsc", "vscode" and "viscode" all fit Visual
+/// Studio Code. Returns the first unit left over.
+fn typed_from(word: &[char], units: &[Unit], from: usize, readings: usize) -> Option<usize> {
+    // Which numbers of letters can be used up so far.
+    let mut used = vec![false; word.len() + 1];
+    used[0] = true;
+    for (i, unit) in units.iter().enumerate().skip(from) {
+        let mut next = vec![false; word.len() + 1];
+        for start in (0..word.len()).filter(|&n| used[n]) {
+            for spelling in unit.spellings.iter().take(readings) {
+                let same = word[start..]
+                    .iter()
+                    .zip(spelling)
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                next[start + 1..=start + same].fill(true);
+            }
+        }
+        if next[word.len()] {
+            return Some(i + 1);
+        }
+        if !next.contains(&true) {
+            return None;
+        }
+        used = next;
+    }
+    None
+}
+
+/// The search keys of one app, made once per app list.
+pub struct AppKeys {
+    /// Lowercase.
+    pub name: String,
+    /// The usual pinyin of the whole name.
+    pinyin: String,
+    units: Vec<Unit>,
+}
+
+impl AppKeys {
+    pub fn new(name: &str) -> Self {
+        let mut pinyin = String::new();
+        for c in name.chars() {
+            match c.to_pinyin() {
+                Some(reading) => pinyin.push_str(reading.plain()),
+                None => pinyin.extend(c.to_lowercase()),
+            }
+        }
+        Self {
+            name: name.to_lowercase(),
+            pinyin,
+            units: units(name),
+        }
+    }
+
+    /// 0 if the query does not fit; otherwise more for a closer fit. Steps are
+    /// wide enough for how often an app is used (`usage::MAX_BONUS`) to move
+    /// it past the next one, but nothing passes the exact name.
+    pub fn score(&self, query: &Query) -> u32 {
+        let text = query.text.as_str();
+        if self.name == text {
+            return 100;
+        }
+        if self.name.starts_with(text) {
+            return 80;
+        }
+        let mut contained = self.name.match_indices(text).peekable();
+        if contained.peek().is_some() {
+            let word_start = contained.any(|(at, _)| {
+                self.name[..at]
+                    .chars()
+                    .next_back()
+                    .map_or(true, |before| !before.is_ascii_alphanumeric())
+            });
+            return if word_start { 70 } else { 60 };
+        }
+        // The usual readings first: a rare one is a weaker sign.
+        for (readings, penalty) in [(USUAL_SPELLINGS, 0), (usize::MAX, 3)] {
+            if let Some(first) = self.typed(&query.words, readings) {
+                return if first == 0 { 50 } else { 40 } - penalty;
+            }
+        }
+        if self.pinyin.contains(text) {
+            return 20;
+        }
+        0
+    }
+
+    /// The unit at which the first query word starts, if every word can be
+    /// typed in order. Only a space in the query may skip units ("visual code").
+    fn typed(&self, words: &[Vec<char>], readings: usize) -> Option<usize> {
+        let (first, rest) = words.split_first()?;
+        (0..self.units.len()).find(|&start| {
+            let Some(mut from) = typed_from(first, &self.units, start, readings) else {
+                return false;
+            };
+            rest.iter().all(|word| {
+                let end = (from..self.units.len())
+                    .find_map(|i| typed_from(word, &self.units, i, readings));
+                from = end.unwrap_or(from);
+                end.is_some()
+            })
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn score(query: &str, name: &str) -> u32 {
+        AppKeys::new(name).score(&Query::new(query))
+    }
+
+    #[test]
+    fn names_match_exactly_then_from_the_start_then_inside() {
+        assert_eq!(score(" Chrome ", "Chrome"), 100);
+        assert_eq!(score("ch", "Chrome"), 80);
+        assert_eq!(score("chrome", "Google Chrome"), 70);
+        assert_eq!(score("rom", "Chrome"), 60);
+        assert_eq!(score("助手", "微信助手"), 70);
+        assert_eq!(score("notepad++", "Notepad++"), 100);
+        assert_eq!(score("xyz", "微信"), 0);
+    }
+
+    #[test]
+    fn pinyin_by_initials_syllables_or_both() {
+        for query in ["wx", "wei", "weix", "weixin", "wxin", "wei xin"] {
+            assert_eq!(score(query, "微信"), 50, "{query}");
+        }
+        assert_eq!(score("xin", "微信"), 40);
+        assert_eq!(score("ixin", "微信"), 20);
+        assert_eq!(score("网易 音乐", "网易云音乐"), 50);
+    }
+
+    #[test]
+    fn characters_with_several_readings() {
+        for (query, name) in [
+            ("yinyue", "QQ音乐"),
+            ("qqyy", "QQ音乐"),
+            ("wyyyy", "网易云音乐"),
+            ("yinhang", "中国银行"),
+            ("zgyh", "中国银行"),
+            ("chongqing", "重庆出行"),
+        ] {
+            assert!(score(query, name) >= 37, "{query} {name}");
+        }
+        // The usual reading still works, and wins.
+        assert!(score("yinle", "QQ音乐") > score("yinyue", "QQ音乐"));
+    }
+
+    #[test]
+    fn english_initials_and_word_parts() {
+        for query in [
+            "vsc",
+            "vs code",
+            "vscode",
+            "vis stu",
+            "visual code",
+            "v s c",
+        ] {
+            assert_eq!(score(query, "Visual Studio Code"), 50, "{query}");
+        }
+        assert_eq!(score("ppt", "PowerPoint"), 0);
+        assert_eq!(score("gh", "GitHub Desktop"), 50);
+        assert_eq!(score("7z", "7-Zip File Manager"), 50);
+        assert_eq!(score("vp", "VLCPlayer"), 50);
+        assert_eq!(score("ps", "Adobe Photoshop"), 0);
+        // Words keep their order, and letters inside a word are no initials.
+        assert_eq!(score("code vs", "Visual Studio Code"), 0);
+        assert_eq!(score("sud", "Visual Studio Code"), 0);
+    }
+
+    #[test]
+    fn odd_queries_and_names() {
+        assert_eq!(score("++", "微信"), 0);
+        assert_eq!(score("a", ""), 0);
+        assert_eq!(score("ab", "É a b"), 40);
+        let long = "a".repeat(500);
+        assert_eq!(score(&long, "a a a a"), 0);
+    }
+}
