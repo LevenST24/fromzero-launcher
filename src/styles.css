@@ -10,7 +10,6 @@
     --font-mono: "Cascadia Code", "Fira Code", "Consolas", monospace;
 
     /* Dark theme (default) */
-    --bg-primary: rgba(18, 18, 24, 0.45);
     --text-primary: rgba(255, 255, 255, 0.92);
     --text-secondary: rgba(255, 255, 255, 0.84);
     --text-dim: rgba(255, 255, 255, 0.7);
@@ -28,7 +27,6 @@
 }
 
 [data-theme="light"] {
-    --bg-primary: rgba(240, 240, 245, 0.45);
     --text-primary: rgba(0, 0, 0, 0.88);
     --text-secondary: rgba(0, 0, 0, 0.76);
     --text-dim: rgba(0, 0, 0, 0.64);

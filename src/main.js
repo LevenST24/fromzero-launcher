@@ -414,12 +414,7 @@ window.addEventListener("DOMContentLoaded", async () => {
     // is listening.
     await registerTauriListeners();
 
-    // Start the live glass capture as early as possible — it depends only on
-    // glassSettings (already loaded), NOT on the app list. Previously this ran
-    // at the very end of init, AFTER `await scan_apps` (a multi-second
-    // PowerShell Start-Menu scan), so the window showed the plain Acrylic
-    // fallback for several seconds before the glass kicked in. Kick it off now
-    // and let the app scan proceed in the background.
+    // Before the app list: the glass only depends on glassSettings.
     if (document.hasFocus()) {
       handleWindowFocus().catch((e) =>
         console.warn("[FromZero] Early glass start failed:", e),
@@ -432,9 +427,6 @@ window.addEventListener("DOMContentLoaded", async () => {
     void loadApps();
 
     console.log("[FromZero] ✓ Frontend initialization complete");
-    // Glass capture was already started earlier (right after settings load), so
-    // it is not kicked off again here — the pumpToken guard would dedupe it
-    // anyway, but starting once keeps the path clean.
   } catch (error) {
     console.error("[FromZero] Initialization error:", error);
     if (footerStatus)
