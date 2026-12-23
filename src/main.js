@@ -124,12 +124,16 @@ function bindCoreUiEvents() {
     clearHomeSelection();
   });
   window.addEventListener("pagehide", cancelSearch);
-  // The browser's own menu (back, reload, print) is only of use where there
-  // is text to copy or paste.
+  // The browser's own menu is only of use where there is something to copy or
+  // paste, and on a player. On plain text it offers to reload or print the page.
   window.addEventListener("contextmenu", (event) => {
-    const field = event.target instanceof Element &&
-      event.target.closest('input[type="text"], .preview-content');
-    if (!field) event.preventDefault();
+    const { target } = event;
+    const useful = target instanceof Element &&
+      (target.closest(
+        'input[type="text"], .preview-content :is(img, audio, video)',
+      ) ||
+        (target.closest(".preview-content") && !getSelection().isCollapsed));
+    if (!useful) event.preventDefault();
   });
   // Names and paths that are cut off show whole in a tooltip.
   const mayBeCut =

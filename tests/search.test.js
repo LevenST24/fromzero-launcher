@@ -135,6 +135,40 @@ test("the browser menu only opens where there is text to copy or paste", async (
   assert.equal(await opens("#search-input"), true);
 });
 
+test("copying from the preview takes nothing else along", async (t) => {
+  for (const by of ["keyboard", "mouse"]) {
+    const { page, input, resolve } = await launcher(t);
+    await input.fill("C:\\");
+    await page.clock.runFor(180);
+    await resolve([file("a.txt")]);
+    await page.clock.runFor(80);
+    const text = page.locator(".preview-text");
+    const menuOpens = () => text.evaluate((element) => element.dispatchEvent(
+      new MouseEvent("contextmenu", { bubbles: true, cancelable: true }),
+    ));
+    await text.click();
+    assert.equal(await menuOpens(), false, "nothing to copy: only reload and print");
+    if (by === "keyboard") {
+      await page.keyboard.press("Control+a");
+      assert.equal(await menuOpens(), true);
+    } else {
+      // Up and out of the preview, as easily happens in its first line.
+      const from = await text.boundingBox();
+      const row = await page.locator(".result-title").boundingBox();
+      await page.mouse.move(from.x + 60, from.y + 14);
+      await page.mouse.down();
+      await page.mouse.move(from.x + 10, from.y + 14, { steps: 5 });
+      await page.mouse.move(row.x + 2, row.y + 2, { steps: 5 });
+      await page.mouse.up();
+    }
+    await page.keyboard.press("Control+c");
+    await input.fill("");
+    await page.keyboard.press("Control+v");
+    const copied = (await input.inputValue()).trim();
+    assert.ok(copied && "Text of C:\\a.txt".includes(copied), copied);
+  }
+});
+
 test("Enter on a matching app bypasses the inline scan", async (t) => {
   const { page, input, calls } = await launcher(t);
   await input.fill("wx");

@@ -85,6 +85,14 @@ body {
     isolation: isolate;
     display: flex;
     flex-direction: column;
+    /* Only the preview is there to be copied. A selection that leaves it, or
+       Ctrl+A in it, would take the rows and the footer along. */
+    user-select: none;
+}
+
+.preview-content,
+.settings-error {
+    user-select: text;
 }
 
 #bg-canvas {
