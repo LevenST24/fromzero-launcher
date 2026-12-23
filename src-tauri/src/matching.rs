@@ -203,7 +203,7 @@ impl AppKeys {
         }
         // The usual readings first: a rare one is a weaker sign.
         for (readings, penalty) in [(USUAL_SPELLINGS, 0), (usize::MAX, 3)] {
-            if let Some(first) = self.typed(&query.words, readings) {
+            if let Some(first) = typed(&self.units, &query.words, readings) {
                 return if first == 0 { 50 } else { 40 } - penalty;
             }
         }
@@ -212,22 +212,81 @@ impl AppKeys {
         }
         0
     }
+}
 
-    /// The unit at which the first query word starts, if every word can be
-    /// typed in order. Only a space in the query may skip units ("visual code").
-    fn typed(&self, words: &[Vec<char>], readings: usize) -> Option<usize> {
-        let (first, rest) = words.split_first()?;
-        (0..self.units.len()).find(|&start| {
-            let Some(mut from) = typed_from(first, &self.units, start, readings) else {
-                return false;
-            };
-            rest.iter().all(|word| {
-                let end = (from..self.units.len())
-                    .find_map(|i| typed_from(word, &self.units, i, readings));
-                from = end.unwrap_or(from);
-                end.is_some()
-            })
+/// The unit at which the first query word starts, if every word can be
+/// typed in order. Only a space in the query may skip units ("visual code").
+fn typed(units: &[Unit], words: &[Vec<char>], readings: usize) -> Option<usize> {
+    let (first, rest) = words.split_first()?;
+    (0..units.len()).find(|&start| {
+        let Some(mut from) = typed_from(first, units, start, readings) else {
+            return false;
+        };
+        rest.iter().all(|word| {
+            let end = (from..units.len()).find_map(|i| typed_from(word, units, i, readings));
+            from = end.unwrap_or(from);
+            end.is_some()
         })
+    })
+}
+
+/// What the user typed to find a file.
+pub struct FileQuery {
+    text: String,
+    words: Vec<String>,
+    /// To match the pinyin of Chinese names, if it can be pinyin.
+    letters: Option<Query>,
+}
+
+impl FileQuery {
+    pub fn new(query: &str) -> Self {
+        let text = query.trim().to_lowercase();
+        let latin = text.chars().filter(char::is_ascii_alphabetic).count() >= 2 && text.is_ascii();
+        Self {
+            words: text.split_whitespace().map(str::to_string).collect(),
+            letters: latin.then(|| Query::new(&text)),
+            text,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    /// Lower is better: the exact name, names that start with the query, that
+    /// have a word that does, that contain it, that contain all its words, and
+    /// those whose pinyin fits.
+    pub fn rank(&self, name: &str, is_dir: bool) -> Option<u8> {
+        let lower = name.to_lowercase();
+        let text = self.text.as_str();
+        let stem = match lower.rfind('.') {
+            Some(dot) if dot > 0 && !is_dir => &lower[..dot],
+            _ => &lower,
+        };
+        if lower == text || stem == text {
+            return Some(0);
+        }
+        if lower.starts_with(text) {
+            return Some(1);
+        }
+        let mut contained = lower.match_indices(text).peekable();
+        if contained.peek().is_some() {
+            let word_start = contained.any(|(at, _)| {
+                let before = lower[..at].chars().next_back();
+                before.is_some_and(|c| !c.is_ascii_alphanumeric())
+            });
+            return Some(if word_start { 2 } else { 3 });
+        }
+        if self.words.len() > 1 && self.words.iter().all(|word| lower.contains(word)) {
+            return Some(4);
+        }
+        let letters = self.letters.as_ref()?;
+        if !stem.chars().any(|c| c.to_pinyin().is_some()) {
+            return None;
+        }
+        let units = units(stem);
+        let first = typed(&units, &letters.words, usize::MAX)?;
+        Some(if first == 0 { 5 } else { 6 })
     }
 }
 
@@ -274,6 +333,26 @@ mod tests {
         }
         // The usual reading still works, and wins.
         assert!(score("yinle", "QQ音乐") > score("yinyue", "QQ音乐"));
+    }
+
+    #[test]
+    fn file_names_by_words_in_any_order_and_by_pinyin() {
+        let rank = |query: &str, name: &str| FileQuery::new(query).rank(name, false);
+        assert_eq!(rank("Report", "report.docx"), Some(0));
+        assert_eq!(rank("报告", "报告 2025.docx"), Some(1));
+        assert_eq!(rank("2025", "报告 2025.docx"), Some(2));
+        assert_eq!(rank("ort", "report.docx"), Some(3));
+        assert_eq!(rank("2025 报告", "年终报告_2025.docx"), Some(4));
+        assert_eq!(rank("2024 报告", "年终报告_2025.docx"), None);
+        for query in ["baogao", "bg", "baog"] {
+            assert_eq!(rank(query, "报告.docx"), Some(5), "{query}");
+            assert_eq!(rank(query, "年终报告.docx"), Some(6), "{query}");
+        }
+        assert_eq!(rank("yinyue", "我的音乐.txt"), Some(6));
+        // One letter fits too much, and English names have no initials here.
+        assert_eq!(rank("b", "报告.docx"), None);
+        assert_eq!(rank("mr", "my report.txt"), None);
+        assert_eq!(rank("docx", "报告.docx"), Some(2));
     }
 
     #[test]

@@ -321,8 +321,13 @@ async function loadFiles(search) {
   if (activeSearch !== search) return;
   search.scanning = true;
   let files = [];
+  let complete = true;
   try {
-    files = await invoke(command, args);
+    if (command === "search_files") {
+      ({ files, complete } = await invoke(command, args));
+    } else {
+      files = await invoke(command, args);
+    }
     if (activeSearch !== search) return;
     if (command === "list_directory") state.currentDirPath = args.path;
   } catch (error) {
@@ -348,13 +353,42 @@ async function loadFiles(search) {
 
   // The app rows (and the user's selection) stay as they are; only the file
   // rows are new. Without app rows this is the query's first render.
-  const appCount = state.filteredItems.length;
+  const apps = state.filteredItems.slice();
   const limit = includeApps ? 15 : command === "search_files" ? 20 : 50;
-  state.filteredItems.push(...files.slice(0, limit).map(fileResult));
-  if (includeApps) appendFallback(query);
+  const showFiles = (files) => {
+    state.filteredItems = [...apps, ...files.slice(0, limit).map(fileResult)];
+    if (includeApps) appendFallback(query);
+  };
+  showFiles(files);
   search.done = true;
-  renderResults({ reveal: !appCount });
-  if (!appCount && files.length) triggerPreview(state.filteredItems[0]);
+  renderResults({ reveal: !apps.length });
+  if (!apps.length && files.length) triggerPreview(state.filteredItems[0]);
+  if (!complete) void loadRemainingFiles(search, showFiles);
+}
+
+// Folders further down were still being read. Their files join the list,
+// unless the user has begun to choose from it.
+async function loadRemainingFiles(search, showFiles) {
+  let found;
+  search.scanning = true;
+  try {
+    found = await invoke(search.command, { ...search.args, wait: true });
+  } catch (error) {
+    console.warn("[FromZero] File search failed:", error);
+    return;
+  } finally {
+    search.scanning = false;
+  }
+  if (activeSearch !== search || search.userSelected) return;
+  const before = state.filteredItems[state.selectedIndex];
+  if (before?.confirmed) return;
+  showFiles(found.files);
+  // Enter may already be on its way to the web search that was selected.
+  const kept = state.filteredItems.findIndex((item) => item.data === before?.data);
+  state.selectedIndex = Math.max(kept, 0);
+  renderResults();
+  const selected = state.filteredItems[state.selectedIndex];
+  if (["file", "dir"].includes(selected?.type)) triggerPreview(selected);
 }
 
 function scheduleFiles(search, command, args, defer) {

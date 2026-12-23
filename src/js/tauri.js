@@ -38,10 +38,10 @@ if (window.__TAURI__) {
     if (
       cmd === "scan_apps" ||
       cmd === "search_apps" ||
-      cmd === "search_files" ||
       cmd === "list_directory"
     )
       return [];
+    if (cmd === "search_files") return { files: [], complete: true };
     return {};
   };
   getCurrentWindow = () => ({
