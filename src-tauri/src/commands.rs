@@ -939,10 +939,13 @@ fn search_recursive(
 }
 
 #[tauri::command]
-pub async fn get_file_preview(path: String) -> Result<FilePreview, String> {
+pub async fn get_file_preview(app: AppHandle, path: String) -> Result<FilePreview, String> {
     tokio::task::spawn_blocking(move || {
         let file_path = crate::preview::resolve_preview_path(&path, &is_safe_path)?;
-        crate::preview::build_preview(&file_path, &|entry| visible_entry(entry).is_none())
+        let preview =
+            crate::preview::build_preview(&file_path, &|entry| visible_entry(entry).is_none())?;
+        crate::preview::allow_media(&app.asset_protocol_scope(), &file_path, &preview);
+        Ok(preview)
     })
     .await
     .map_err(|e| format!("Preview thread failed: {}", e))?
@@ -950,12 +953,13 @@ pub async fn get_file_preview(path: String) -> Result<FilePreview, String> {
 
 /// Read a small/medium file as raw bytes for WebView-safe preview (PDF blob).
 /// Edge/WebView2 blocks embedding `asset.localhost` PDFs in iframes; the frontend
-/// loads these bytes into a `blob:` URL instead.
+/// loads these bytes into a `blob:` URL instead. Sent as they are: as JSON
+/// every byte would become a number in a text.
 #[tauri::command]
-pub async fn read_preview_bytes(path: String) -> Result<Vec<u8>, String> {
+pub async fn read_preview_bytes(path: String) -> Result<tauri::ipc::Response, String> {
     tokio::task::spawn_blocking(move || {
         let file_path = crate::preview::resolve_preview_path(&path, &is_safe_path)?;
-        crate::preview::read_preview_bytes(&file_path)
+        crate::preview::read_preview_bytes(&file_path).map(tauri::ipc::Response::new)
     })
     .await
     .map_err(|e| format!("Preview bytes thread failed: {}", e))?
