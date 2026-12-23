@@ -90,6 +90,21 @@ fn units(name: &str) -> Vec<Unit> {
     units
 }
 
+/// Where a word starts in a program's name: "WindowsCalculator", "QQMusic",
+/// "cpu-z".
+fn word_starts(program: &str) -> impl Iterator<Item = usize> + '_ {
+    let mut before = ' ';
+    program.char_indices().filter_map(move |(at, c)| {
+        let next = program[at + c.len_utf8()..].chars().next();
+        let start = c.is_alphanumeric()
+            && (!before.is_alphanumeric()
+                || c.is_uppercase()
+                    && (before.is_lowercase() || next.is_some_and(char::is_lowercase)));
+        before = c;
+        start.then_some(at)
+    })
+}
+
 /// The units that `word` uses up when typed from unit `from` on, taking at
 /// least one letter of each: "vsc", "vscode" and "viscode" all fit Visual
 /// Studio Code. Returns the first unit left over.
@@ -127,10 +142,13 @@ pub struct AppKeys {
     /// The usual pinyin of the whole name.
     pinyin: String,
     units: Vec<Unit>,
+    /// What the program itself is called, in lowercase, from each of its words
+    /// on: "windowscalculator" and "calculator".
+    program: Vec<String>,
 }
 
 impl AppKeys {
-    pub fn new(name: &str) -> Self {
+    pub fn new(name: &str, program: &str) -> Self {
         let mut pinyin = String::new();
         for c in name.chars() {
             match c.to_pinyin() {
@@ -142,6 +160,9 @@ impl AppKeys {
             name: name.to_lowercase(),
             pinyin,
             units: units(name),
+            program: word_starts(program)
+                .map(|at| program[at..].to_lowercase())
+                .collect(),
         }
     }
 
@@ -149,6 +170,20 @@ impl AppKeys {
     /// wide enough for how often an app is used (`usage::MAX_BONUS`) to move
     /// it past the next one, but nothing passes the exact name.
     pub fn score(&self, query: &Query) -> u32 {
+        self.name_score(query).max(self.program_score(&query.text))
+    }
+
+    /// "cmd" and "calc" on a Chinese Windows, where the names are 命令提示符
+    /// and 计算器. One letter would find too much.
+    fn program_score(&self, text: &str) -> u32 {
+        match self.program.iter().position(|p| p.starts_with(text)) {
+            Some(0) if self.program[0] == text => 65,
+            Some(_) if text.chars().nth(1).is_some() => 30,
+            _ => 0,
+        }
+    }
+
+    fn name_score(&self, query: &Query) -> u32 {
         let text = query.text.as_str();
         if self.name == text {
             return 100;
@@ -201,7 +236,7 @@ mod tests {
     use super::*;
 
     fn score(query: &str, name: &str) -> u32 {
-        AppKeys::new(name).score(&Query::new(query))
+        AppKeys::new(name, "").score(&Query::new(query))
     }
 
     #[test]
@@ -261,6 +296,25 @@ mod tests {
         // Words keep their order, and letters inside a word are no initials.
         assert_eq!(score("code vs", "Visual Studio Code"), 0);
         assert_eq!(score("sud", "Visual Studio Code"), 0);
+    }
+
+    #[test]
+    fn programs_are_found_by_their_own_name() {
+        let score = |query: &str, name: &str, program: &str| {
+            AppKeys::new(name, program).score(&Query::new(query))
+        };
+        assert_eq!(score("CMD", "命令提示符", "cmd"), 65);
+        assert_eq!(score("calc", "计算器", "WindowsCalculator"), 30);
+        assert_eq!(score("notepad", "记事本", "WindowsNotepad"), 30);
+        assert_eq!(score("wechat", "微信", "WeChat"), 65);
+        assert_eq!(score("music", "QQ音乐", "QQMusic"), 30);
+        assert_eq!(score("winword", "Word", "WINWORD"), 65);
+        // Not from the middle of a word, not by one letter, and a fitting
+        // name counts for more.
+        assert_eq!(score("pad", "记事本", "WindowsNotepad"), 0);
+        assert_eq!(score("c", "计算器", "WindowsCalculator"), 0);
+        assert_eq!(score("note", "Notes", "WindowsNotepad"), 80);
+        assert_eq!(score("x", "Y", ""), 0);
     }
 
     #[test]

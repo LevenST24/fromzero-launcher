@@ -21,7 +21,10 @@ impl AppIndex {
     fn new(apps: &[AppItem]) -> Self {
         Self {
             items: Arc::from(apps),
-            keys: apps.iter().map(|app| AppKeys::new(&app.name)).collect(),
+            keys: apps
+                .iter()
+                .map(|app| AppKeys::new(&app.name, &app.program))
+                .collect(),
         }
     }
 
@@ -1578,6 +1581,7 @@ mod tests {
         .enumerate()
         .map(|(i, &name)| AppItem {
             name: name.into(),
+            program: String::new(),
             path: i.to_string(),
             target: String::new(),
             icon_path: String::new(),
@@ -1590,7 +1594,7 @@ mod tests {
                 .iter()
                 .filter_map(|app| {
                     let name = app.name.to_lowercase();
-                    let score = AppKeys::new(&app.name).score(&q);
+                    let score = AppKeys::new(&app.name, &app.program).score(&q);
                     (q.is_empty() || score > 0).then_some((Reverse(score), name, &app.path))
                 })
                 .collect();
@@ -1618,6 +1622,7 @@ mod tests {
             .iter()
             .map(|name| AppItem {
                 name: name.to_string(),
+                program: String::new(),
                 path: name.to_string(),
                 target: String::new(),
                 icon_path: String::new(),
