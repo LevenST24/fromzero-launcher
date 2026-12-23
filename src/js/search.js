@@ -256,10 +256,11 @@ export function cancelSearch() {
 // never marked done: a half-confirmed shutdown must not survive hiding.
 export function suspendSearch() {
   const asked = state.filteredItems.some((item) => item.confirmed);
-  if (!activeSearch?.done || asked) cancelSearch();
+  if (!activeSearch?.done || activeSearch.scanning || asked) cancelSearch();
 }
 
 export function resumeSearch() {
+  executing = null;
   clearProblem();
   if (!activeSearch && !state.isComposing && searchInput?.value.trim()) {
     handleSearch();
@@ -812,11 +813,14 @@ function clearProblem() {
   problem = null;
 }
 
-let executing = false;
+// The action under way, so that pressing Enter twice opens one thing. It lasts
+// as long as a question of Windows stays open, about an unknown installer for
+// example; summoned again meanwhile, the launcher works as always.
+let executing = null;
 
 export async function executeItemAction(item) {
   if (executing || state.isComposing) return;
-  executing = true;
+  const action = (executing = {});
   const search = activeSearch;
   let launched = null;
   try {
@@ -875,7 +879,7 @@ export async function executeItemAction(item) {
     console.error("[FromZero] Action error:", error);
     showProblem(`${APP_VERSION} · 没能打开：${error}`);
   } finally {
-    executing = false;
+    if (executing === action) executing = null;
     if (launched) void bumpRecentApp(launched);
   }
 }
