@@ -2336,7 +2336,8 @@ impl Gpu {
         }
         let rtv = self.rtv.as_ref().map(|(_, v)| v.clone());
 
-        let scale = (unsafe { GetDpiForWindow(self.hwnd) } as f32 / 96.0).max(0.5);
+        let scale = (unsafe { GetDpiForWindow(self.hwnd) } as f32 / 96.0).max(0.5)
+            * crate::text_size::page_scale();
         let lens = p.lens.map(|v| v * scale);
         let has_lens = lens[2] > 1.0 && lens[3] > 1.0;
         let now = std::time::Instant::now();
