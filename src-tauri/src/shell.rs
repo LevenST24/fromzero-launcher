@@ -39,6 +39,15 @@ fn until_nul(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..len])
 }
 
+/// Lets the program that is opened next come to the front. One that runs already
+/// is only told so by its second start, and Windows would let it flash in the
+/// taskbar instead. Holds until the next key or click.
+pub fn let_next_to_front() {
+    use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
+    // SAFETY: plain call. Refused if the launcher is not in front itself.
+    let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+}
+
 /// Opens a file, folder, shortcut or address like a double click in Explorer
 /// does, in the folder `directory` if given. Returns once it is opened: after
 /// the user has answered, if Windows asks for administrator rights. So not for
@@ -62,6 +71,7 @@ pub fn open(target: &str, directory: Option<&Path>) -> Result<()> {
         nShow: SW_SHOWNORMAL.0,
         ..Default::default()
     };
+    let_next_to_front();
     // SAFETY: the strings are NUL-terminated and outlive the call.
     match unsafe { ShellExecuteExW(&mut info) } {
         // The user said no to Windows' question for administrator rights.
@@ -75,6 +85,7 @@ pub fn show_in_folder(item: &Path) -> Result<()> {
     use windows::Win32::UI::Shell::{SHOpenFolderAndSelectItems, SHParseDisplayName};
 
     let _com = ComApartment::enter();
+    let_next_to_front();
     let name = wide(item);
     let mut id = std::ptr::null_mut();
     // SAFETY: `name` is NUL-terminated; the id is freed once, after its use.
