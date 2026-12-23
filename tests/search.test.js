@@ -958,6 +958,26 @@ test("settings that cannot be applied stay open and say why", async (t) => {
   assert.deepEqual(await calls("hide"), []);
 });
 
+test("saving changes nothing that was not changed", async (t) => {
+  const { page, calls } = await launcher(t);
+  const defaults = await page.evaluate(async () => {
+    const { DEFAULT_GLASS_SETTINGS, GLASS_SETTINGS_KEYS } = await import("/js/glass.js");
+    return Object.fromEntries(Object.entries(DEFAULT_GLASS_SETTINGS)
+      .map(([key, value]) => [GLASS_SETTINGS_KEYS[key], value]));
+  });
+  await page.locator("#settings-toggle").click();
+  await page.locator("#settings-save").click();
+  assert.deepEqual((await calls("update_settings"))[0].settings.glass_settings, defaults);
+  // 恢复默认 gives the same values.
+  await page.locator("#settings-toggle").click();
+  await page.locator("#tab-btn-glass").click();
+  await page.locator("#slider-brightness").press("ArrowRight");
+  await page.clock.runFor(1000);
+  await page.locator("#settings-reset").click();
+  await page.locator("#settings-save").click();
+  assert.deepEqual((await calls("update_settings"))[1].settings.glass_settings, defaults);
+});
+
 test("dragging a slider leaves only its own row over the launcher", async (t) => {
   const { page } = await launcher(t);
   await page.locator("#settings-toggle").click();
