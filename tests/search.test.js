@@ -86,7 +86,8 @@ async function launcher(t, { delayScan = false, shortcut = {}, status = "已成�
       event: { listen: async (name, cb) => { listeners[name] = cb; } },
     };
   }, [delayScan, shortcut]);
-  await page.goto("https://launcher.test/index.html");
+  // The first page also waits for Edge itself, which takes long on a busy machine.
+  await page.goto("https://launcher.test/index.html", { timeout: 30_000 });
   if (delayScan) {
     await page.waitForFunction(() => typeof window.finishScan === "function");
   } else {
