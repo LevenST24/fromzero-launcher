@@ -25,6 +25,7 @@ mod usage;
 mod walk;
 
 use crate::commands::AppState;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem};
@@ -57,6 +58,10 @@ static TRAY_CLICKS: Mutex<TrayClicks> = Mutex::new(TrayClicks {
     focus_lost: None,
     double: false,
 });
+
+/// The user started the launcher again before its window was there: right after
+/// login, WebView2 can take seconds. The start at login shows it then.
+static ASKED_FOR: AtomicBool = AtomicBool::new(false);
 
 fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let handle = app.handle();
@@ -165,11 +170,12 @@ pub fn run() {
         // focuses the existing window instead of stealing the global hotkey
         // (a duplicate instance previously failed registration and silently
         // persisted the fallback shortcut).
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(window) = app.get_webview_window("main") {
-                commands::show_and_focus_window(&window);
-            }
-        }))
+        .plugin(tauri_plugin_single_instance::init(
+            |app, _args, _cwd| match app.get_webview_window("main") {
+                Some(window) => commands::show_and_focus_window(&window),
+                None => ASKED_FOR.store(true, Ordering::Relaxed),
+            },
+        ))
         // The native glass's GPU device is made while Tauri builds the window
         // and its WebView2 (after the single-instance check: a second launch
         // has exited by then).
@@ -395,7 +401,7 @@ pub fn run() {
             let args: Vec<String> = std::env::args().collect();
             let is_autostart = args.iter().any(|arg| arg == "--autostart");
 
-            if !is_autostart {
+            if !is_autostart || ASKED_FOR.load(Ordering::Relaxed) {
                 eprintln!("[FromZero] Showing window...");
                 commands::show_and_focus_window(&window);
             } else {
