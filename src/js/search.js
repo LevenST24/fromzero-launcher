@@ -470,7 +470,8 @@ async function refreshFiles(search) {
     now.every((item, i) => pathOf(item) === pathOf(before[i]));
   const kept = now.findIndex((item) => pathOf(item) === pathOf(selected));
   state.selectedIndex = Math.max(kept, 0);
-  if (!same) renderResults();
+  // An empty list may still say that the search goes on.
+  if (!same || !now.length) renderResults();
   const next = now[state.selectedIndex];
   if (kept >= 0 && next?.data?.modified === selected?.data?.modified) return;
   hidePreview();

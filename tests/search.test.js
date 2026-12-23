@@ -25,8 +25,9 @@ async function launcher(t, { delayScan = false, shortcut = {}, status = "已成�
     assert.deepEqual(errors, []);
   });
   await page.route("**/*", (route) => {
-    const { pathname } = new URL(route.request().url());
-    if (!/^\/(?:index\.html|styles\.css|(?:js\/)?[\w-]+\.js)$/.test(pathname)) {
+    const { hostname, pathname } = new URL(route.request().url());
+    // The browser's own PDF viewer has scripts, too.
+    if (hostname !== "launcher.test" || !/^\/(?:index\.html|styles\.css|(?:js\/)?[\w-]+\.js)$/.test(pathname)) {
       return route.abort();
     }
     return route.fulfill({ path: fileURLToPath(new URL("../src" + pathname, import.meta.url)) });
@@ -849,6 +850,25 @@ test("on a slow disk a file search says that it goes on, and the first files com
   await page.clock.runFor(180);
   await resolve({ files: [], complete: false, stage: "nothing" });
   assert.deepEqual(await asked(), { after: "nothing", wait: undefined });
+  await resolve({ files: [], complete: true, stage: "done" });
+  await page.locator(".results-empty", { hasText: "无搜索匹配项" }).waitFor();
+});
+
+test("a file search left while it goes on does not say so for ever", async (t) => {
+  const { page, input, resolve } = await launcher(t);
+  await input.fill("f absent");
+  await page.clock.runFor(180);
+  await resolve({ files: [], complete: false, stage: "nothing" });
+  await page.locator(".results-empty", { hasText: "正在搜索…" }).waitFor();
+  await page.waitForFunction(() => pending.length === 1);
+  await page.evaluate(() => {
+    document.hasFocus = () => false;
+    window.dispatchEvent(new Event("blur"));
+    delete document.hasFocus;
+    window.dispatchEvent(new Event("focus"));
+  });
+  await page.waitForFunction(() => pending.length === 2);
+  await resolve({ files: [], complete: true, stage: "done" });
   await resolve({ files: [], complete: true, stage: "done" });
   await page.locator(".results-empty", { hasText: "无搜索匹配项" }).waitFor();
 });
