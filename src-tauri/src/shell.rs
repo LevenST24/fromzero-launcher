@@ -39,6 +39,32 @@ fn until_nul(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..len])
 }
 
+/// Opens a file, folder, shortcut or address like a double click in Explorer
+/// does, in the folder `directory` if given. Returns once it is opened: after
+/// the user has answered, if Windows asks for administrator rights. So not for
+/// the UI thread.
+pub fn open(target: &str, directory: Option<&Path>) -> Result<()> {
+    use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW};
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let _com = ComApartment::enter();
+    let target = wide(Path::new(target));
+    let directory = directory.map(wide);
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        // This thread has no message loop and may end right after.
+        fMask: SEE_MASK_NOASYNC,
+        lpFile: PCWSTR(target.as_ptr()),
+        lpDirectory: directory
+            .as_ref()
+            .map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    // SAFETY: the strings are NUL-terminated and outlive the call.
+    unsafe { ShellExecuteExW(&mut info) }
+}
+
 /// Yields CPU, disk and memory to everything else until dropped.
 pub struct BackgroundPriority(bool);
 
@@ -432,6 +458,20 @@ mod tests {
         let (path, arguments) = ShortcutReader::new().unwrap().read(&lnk).unwrap();
         assert_eq!(path.to_lowercase(), target.to_lowercase());
         assert_eq!(arguments, "--a \"b c\"");
+
+        // Shortcuts and folders open; what is not there is an error.
+        // SAFETY: as above.
+        unsafe {
+            let whoami = std::env::var("SystemRoot").unwrap() + "\\System32\\whoami.exe";
+            reader.link.SetPath(&HSTRING::from(&whoami)).unwrap();
+            reader.link.SetArguments(&HSTRING::new()).unwrap();
+            let lnk = dir.join("whoami.lnk");
+            reader
+                .file
+                .Save(&HSTRING::from(lnk.as_path()), true)
+                .unwrap();
+            open(lnk.to_str().unwrap(), None).unwrap();
+        }
 
         std::fs::write(dir.join("broken.lnk"), b"x").unwrap();
         assert!(reader.read(&dir.join("broken.lnk")).is_err());
