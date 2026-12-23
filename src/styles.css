@@ -12,8 +12,8 @@
     /* Dark theme (default) */
     --bg-primary: rgba(18, 18, 24, 0.45);
     --text-primary: rgba(255, 255, 255, 0.92);
-    --text-secondary: rgba(255, 255, 255, 0.55);
-    --text-dim: rgba(255, 255, 255, 0.35);
+    --text-secondary: rgba(255, 255, 255, 0.84);
+    --text-dim: rgba(255, 255, 255, 0.7);
     --accent: #6e9eff;
     --accent-glow: rgba(110, 158, 255, 0.25);
     --border-subtle: rgba(255, 255, 255, 0.08);
@@ -30,8 +30,8 @@
 [data-theme="light"] {
     --bg-primary: rgba(240, 240, 245, 0.45);
     --text-primary: rgba(0, 0, 0, 0.88);
-    --text-secondary: rgba(0, 0, 0, 0.5);
-    --text-dim: rgba(0, 0, 0, 0.3);
+    --text-secondary: rgba(0, 0, 0, 0.76);
+    --text-dim: rgba(0, 0, 0, 0.64);
     --accent: #2a6aff;
     --accent-glow: rgba(42, 106, 255, 0.2);
     --border-subtle: rgba(0, 0, 0, 0.06);
@@ -298,13 +298,13 @@ body {
 }
 
 .search-input::placeholder {
-    color: rgba(255, 255, 255, 0.48);
+    color: rgba(255, 255, 255, 0.64);
     font-size: 13px;
     text-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
 }
 
 [data-theme="light"] .search-input::placeholder {
-    color: rgba(0, 0, 0, 0.38);
+    color: rgba(0, 0, 0, 0.6);
     text-shadow: none;
 }
 
@@ -1273,28 +1273,16 @@ input:checked + .slider:before {
 }
 
 /* The glass face is clear, so whatever is behind it shows through the text
-   area at full detail. Text gets stronger colours and a soft halo of the
-   opposite tone: the halo vanishes where the content behind already
-   contrasts with the text and keeps the text readable where it does not. */
+   area at full detail. Text gets a soft halo of the opposite tone: the halo
+   vanishes where the content behind already contrasts with the text and
+   keeps the text readable where it does not. */
 .launcher-container.liquid-glass-active {
     --text-halo: 0 0 1px rgba(0, 0, 0, 0.3), 0 0 6px rgba(0, 0, 0, 0.45);
-    --text-secondary: rgba(255, 255, 255, 0.84);
-    --text-dim: rgba(255, 255, 255, 0.7);
     text-shadow: var(--text-halo);
 }
 
 [data-theme="light"] .launcher-container.liquid-glass-active {
     --text-halo: 0 0 1px rgba(255, 255, 255, 0.45), 0 0 6px rgba(255, 255, 255, 0.6);
-    --text-secondary: rgba(0, 0, 0, 0.76);
-    --text-dim: rgba(0, 0, 0, 0.64);
-}
-
-.launcher-container.liquid-glass-active .search-input::placeholder {
-    color: rgba(255, 255, 255, 0.64);
-}
-
-[data-theme="light"] .launcher-container.liquid-glass-active .search-input::placeholder {
-    color: rgba(0, 0, 0, 0.52);
 }
 
 /* Form controls (the app cards are buttons) do not inherit text-shadow. */
@@ -1424,4 +1412,14 @@ input:checked + .slider:before {
     font-variant-numeric: tabular-nums;
     text-align: right;
     color: var(--text-secondary);
+}
+
+/* The contrast themes of Windows drop gradients and shadows, which are all
+   that marks the selected result and app card. */
+@media (forced-colors: active) {
+    .result-item.selected,
+    .recent-card.selected {
+        outline: 3px solid Highlight;
+        outline-offset: -3px;
+    }
 }
