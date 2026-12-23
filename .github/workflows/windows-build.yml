@@ -1,83 +1,57 @@
 name: Windows build
+# Upgrades the published v0.4.0 to this branch, one way of installing per job.
 on:
   workflow_dispatch:
+permissions:
+  contents: read
 jobs:
-  tests:
-    uses: ./.github/workflows/tests.yml
-  oldpage:
+  installers:
     runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-        with: { fetch-depth: 0 }
-      - uses: actions/setup-node@v4
-        with: { node-version: 20, cache: npm }
-      - shell: pwsh
-        run: |
-          npm ci
-          git fetch -q origin main
-          git checkout origin/main -- src
-          npm run test:browser
-          exit 0
-  build:
-    runs-on: windows-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        which: [main, scratch-all]
+    timeout-minutes: 40
     env:
       CARGO_PROFILE_RELEASE_LTO: "off"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
       - uses: actions/checkout@v4
-        with: { ref: "${{ matrix.which == 'main' && 'main' || 'claude/scratch-all' }}" }
+      - uses: actions/setup-node@v4
+        with: { node-version: 20, cache: npm }
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with: { workspaces: src-tauri, shared-key: scratch }
       - shell: pwsh
         run: |
+          # A later version than the published one, as it will be.
+          foreach ($f in 'src-tauri/tauri.conf.json', 'src/js/state.js', 'src/index.html') {
+            $t = [IO.File]::ReadAllText("$PWD/$f"); [IO.File]::WriteAllText("$PWD/$f", $t.Replace('0.4.0', '0.5.0'))
+          }
           npm ci
-          npx tauri build --no-bundle
-          New-Item -ItemType Directory -Force out | Out-Null
-          Copy-Item src-tauri/target/release/fromzero-launcher.exe out/
+          npx tauri build
+          if ($LASTEXITCODE) { exit 1 }
+          New-Item -ItemType Directory -Force new | Out-Null
+          Copy-Item src-tauri/target/release/fromzero-launcher.exe new/fromzero-launcher-v0.5.0-portable.exe
+          Copy-Item src-tauri/target/release/bundle/nsis/*.exe, src-tauri/target/release/bundle/msi/*.msi new/
+          Get-ChildItem new
       - uses: actions/upload-artifact@v4
-        with: { name: "exe-${{ matrix.which }}", path: out, retention-days: 1 }
-  probe:
-    needs: build
-    name: "${{ matrix.probe }} ${{ matrix.which }} ${{ matrix.os }}"
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ matrix.min }}
+        with: { name: new, path: new, retention-days: 1 }
+  upgrade:
+    needs: installers
+    runs-on: windows-latest
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { probe: new-apps-early, which: main, os: windows-latest, min: 15 }
-          - { probe: new-apps-early, which: scratch-all, os: windows-latest, min: 15 }
-          - { probe: person-files, which: main, os: windows-latest, min: 20 }
-          - { probe: person-files, which: scratch-all, os: windows-latest, min: 20 }
-          - { probe: person-user, which: main, os: windows-latest, min: 40 }
-          - { probe: person-user, which: scratch-all, os: windows-latest, min: 40 }
-          - { probe: preview-true-kind, which: main, os: windows-latest, min: 12 }
-          - { probe: preview-true-kind, which: scratch-all, os: windows-latest, min: 12 }
-          - { probe: preview-half-archives, which: main, os: windows-latest, min: 12 }
-          - { probe: preview-half-archives, which: scratch-all, os: windows-latest, min: 12 }
-          - { probe: files-soon, which: main, os: windows-latest, min: 25 }
-          - { probe: files-soon, which: scratch-all, os: windows-latest, min: 25 }
-          - { probe: ime, which: scratch-all, os: windows-latest, min: 60 }
-          - { probe: ime, which: scratch-all, os: windows-2022, min: 60 }
-          - { probe: long-use, which: scratch-all, os: windows-latest, min: 60 }
-          - { probe: big-computer, which: main, os: windows-latest, min: 60 }
-          - { probe: big-computer, which: scratch-all, os: windows-latest, min: 60 }
+        way: [nsis, wizard, msi, portable, mixed]
     steps:
       - uses: actions/checkout@v4
-        with: { ref: claude/scratch-all }
       - uses: actions/download-artifact@v4
-        with: { name: "exe-${{ matrix.which }}", path: out }
-      - uses: actions/download-artifact@v4
-        with: { pattern: "exe-*", path: both }
-      - name: Probe
-        shell: pwsh
+        with: { name: new, path: new }
+      - shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          gh release download v0.4.0 --repo $env:GITHUB_REPOSITORY --dir old
+          Get-ChildItem old, new | Format-Table Name, Length
           echo "=====BEGIN"
-          ./probes/${{ matrix.probe }}.ps1
+          ./probes/upgrade.ps1 ${{ matrix.way }}
           echo "=====END"
           exit 0
