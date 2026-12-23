@@ -37,7 +37,7 @@
     --border-subtle: rgba(0, 0, 0, 0.06);
     --border-light: rgba(0, 0, 0, 0.12);
     --hover-bg: rgba(0, 0, 0, 0.06);
-    --danger: #c9302c;
+    --danger: #c22b27;
     --track: rgba(0, 0, 0, 0.16);
     --selected-bg: rgba(42, 106, 255, 0.1);
     --selected-border: rgba(42, 106, 255, 0.25);
@@ -1062,6 +1062,11 @@ body {
     animation: recordPulse 1s ease-in-out infinite;
 }
 
+/* As text the light theme's blue is too pale on the light plate. */
+[data-theme="light"] :is(.tab-btn.active, .record-btn.recording) {
+    color: #2255cc;
+}
+
 @keyframes recordPulse {
     0%,
     100% {
@@ -1166,6 +1171,38 @@ input:checked + .slider:before {
     transform: translate3d(18px, 0, 0);
 }
 
+/* The contrast themes of Windows paint every background in one colour, which
+   hides switches, sliders and the open tab. Only the user's own colours here. */
+@media (forced-colors: active) {
+    .slider,
+    .settings-slider,
+    .tab-btn.active {
+        forced-color-adjust: none;
+        --accent: Highlight;
+        --track: ButtonText;
+    }
+
+    .slider {
+        background: ButtonFace;
+        box-shadow: inset 0 0 0 1px ButtonText;
+    }
+
+    .slider:before,
+    .settings-slider::-webkit-slider-thumb {
+        background: ButtonText;
+        box-shadow: none;
+    }
+
+    input:checked + .slider:before {
+        background: HighlightText;
+    }
+
+    [data-theme] .tab-btn.active {
+        background: Highlight;
+        color: HighlightText;
+    }
+}
+
 /* ── Modal actions ── */
 .modal-actions {
     display: flex;
@@ -1221,13 +1258,14 @@ input:checked + .slider:before {
     color: var(--text-primary);
 }
 
+/* The deeper blue in both themes: white cannot be read on the pale one. */
 .btn-primary {
-    background: var(--accent);
+    background: #2a6aff;
     color: #fff;
 }
 
 .btn-primary:hover {
-    filter: brightness(1.1);
+    filter: brightness(0.9);
 }
 
 /* =============================================

@@ -1026,6 +1026,67 @@ test("a file that does not open is reported until the user goes on", async (t) =
   assert.equal(await footer.textContent(), before);
 });
 
+// Contrast of a text with the background of the element it stands on.
+const contrast = (page, selector) => page.locator(selector).evaluate((element) => {
+  const canvas = document.createElement("canvas");
+  const context = canvas.getContext("2d");
+  context.fillStyle = "#808080"; // Whatever is behind the settings.
+  context.fillRect(0, 0, 1, 1);
+  const paint = (colour) => {
+    context.fillStyle = colour;
+    context.fillRect(0, 0, 1, 1);
+    const [r, g, b] = [...context.getImageData(0, 0, 1, 1).data].map((v) =>
+      v / 255 <= 0.03928 ? v / 255 / 12.92 : ((v / 255 + 0.055) / 1.055) ** 2.4);
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const below = [];
+  for (let e = element; e; e = e.parentElement) below.unshift(getComputedStyle(e).backgroundColor);
+  const back = below.map(paint).at(-1);
+  const text = paint(getComputedStyle(element).color);
+  return (Math.max(back, text) + 0.05) / (Math.min(back, text) + 0.05);
+});
+
+test("the coloured texts of the settings can be read in both themes", async (t) => {
+  const { page } = await launcher(t);
+  await page.addStyleTag({ content: "* { transition: none !important; }" });
+  await page.locator("#settings-toggle").click();
+  await page.locator("#record-btn").evaluate((button) => button.classList.add("recording"));
+  for (const theme of ["dark", "light"]) {
+    await page.locator("#theme-select").selectOption(theme);
+    for (const selector of [".tab-btn.active", "#record-btn", "#settings-error", "#settings-save"]) {
+      const ratio = await contrast(page, selector);
+      assert.ok(ratio >= 4.5, `${theme} ${selector}: ${ratio.toFixed(2)}`);
+    }
+  }
+});
+
+test("switches, sliders and the open tab show in a Windows contrast theme", async (t) => {
+  const { page } = await launcher(t);
+  await page.addStyleTag({ content: "* { transition: none !important; }" });
+  await page.emulateMedia({ forcedColors: "active" });
+  await page.locator("#settings-toggle").click();
+  const colour = (selector, pseudo) => page.locator(selector).evaluate((element, pseudo) =>
+    getComputedStyle(element, pseudo).backgroundColor, pseudo);
+  const toggle = "#autostart-toggle + .slider";
+  const off = [await colour(toggle), await colour(toggle, "::before")];
+  await page.locator(toggle).click();
+  const on = [await colour(toggle), await colour(toggle, "::before")];
+  assert.notEqual(off[0], off[1]);
+  assert.notEqual(on[0], on[1]);
+  assert.notEqual(on[0], off[0]);
+  assert.notEqual(await colour("#tab-btn-general"), await colour("#tab-btn-glass"));
+  await page.locator("#theme-select").selectOption("light");
+  assert.notEqual(
+    await page.locator("#tab-btn-general").evaluate((el) => getComputedStyle(el).color),
+    "rgb(34, 85, 204)",
+  );
+  await page.locator("#tab-btn-glass").click();
+  assert.match(
+    await page.locator("#slider-strength").evaluate((el) => getComputedStyle(el).backgroundImage),
+    /gradient/,
+  );
+});
+
 test("the theme previews at once and cancelling restores it", async (t) => {
   const { page } = await launcher(t);
   const theme = () => page.locator("html").getAttribute("data-theme");
