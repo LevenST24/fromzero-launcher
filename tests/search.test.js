@@ -630,6 +630,35 @@ test("hiding stops the reading of deeper folders; the next summon goes on", asyn
   assert.deepEqual(await titles(), ["report.txt", "report 2.txt"]);
 });
 
+test("on a slow disk a file search says that it goes on, and the first files come early", async (t) => {
+  const { page, input, titles, calls, resolve } = await launcher(t);
+  const asked = async () => {
+    await page.waitForFunction(() => pending.length === 1);
+    const { after, wait } = (await calls("search_files")).at(-1);
+    return { after, wait };
+  };
+  await input.fill("f report");
+  await page.clock.runFor(180);
+  await resolve({ files: [], complete: false, stage: "nothing" });
+  assert.deepEqual(await asked(), { after: "nothing", wait: undefined });
+  await page.locator(".results-empty", { hasText: "正在搜索…" }).waitFor();
+  await resolve({ files: [file("my report.txt")], complete: false, stage: "early" });
+  await page.locator(".result-item").waitFor();
+  assert.deepEqual(await asked(), { after: "early", wait: undefined });
+  await resolve({ files: [file("report.txt"), file("my report.txt")], complete: false, stage: "near" });
+  assert.deepEqual(await asked(), { after: undefined, wait: true });
+  assert.deepEqual(await titles(), ["report.txt", "my report.txt"]);
+  await resolve({ files: [file("report.txt")], complete: true, stage: "done" });
+  await page.locator(".result-item").nth(1).waitFor({ state: "detached" });
+
+  await input.fill("f absent");
+  await page.clock.runFor(180);
+  await resolve({ files: [], complete: false, stage: "nothing" });
+  assert.deepEqual(await asked(), { after: "nothing", wait: undefined });
+  await resolve({ files: [], complete: true, stage: "done" });
+  await page.locator(".results-empty", { hasText: "无搜索匹配项" }).waitFor();
+});
+
 test("a second query can finish before a cancelled disk request", async (t) => {
   const { input, page, titles, resolve } = await launcher(t);
   await input.fill("f old");

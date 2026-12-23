@@ -3,7 +3,7 @@ use crate::matching::{AppKeys, Query};
 use crate::order::Name;
 use crate::settings::{self, Settings};
 use crate::usage::{self, Usage};
-use crate::walk::Walk;
+use crate::walk::{Stage, Walk};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1239,12 +1239,13 @@ fn list_directory_sync(
 }
 
 /// Files whose name fits the query, best first. `complete` is false while the
-/// folders are still being read; asking again with `wait` then gives the
-/// final answer.
+/// folders are still being read. Asking again `after` that stage then gives the
+/// next better answer, with `wait` the final one.
 #[derive(serde::Serialize)]
 pub struct FoundFiles {
     files: Vec<FileItem>,
     complete: bool,
+    stage: Stage,
 }
 
 #[tauri::command]
@@ -1253,9 +1254,15 @@ pub async fn search_files(
     query: String,
     is_inline: Option<bool>,
     wait: Option<bool>,
+    after: Option<Stage>,
     state: State<'_, AppState>,
 ) -> Result<FoundFiles, String> {
     let is_inline = is_inline.unwrap_or(false);
+    let after = if wait == Some(true) {
+        Some(Stage::Near)
+    } else {
+        after
+    };
     let token = SearchToken::new(&state.search_epoch);
     tokio::task::spawn_blocking(move || {
         let walk = {
@@ -1272,15 +1279,16 @@ pub async fn search_files(
             });
             Arc::clone(walk)
         };
-        let (found, complete) =
-            walk.search(&query, MAX_FILE_RESULTS, wait.unwrap_or(false), || {
-                token.cancelled()
-            });
+        let (found, stage) = walk.search(&query, MAX_FILE_RESULTS, after, || token.cancelled());
         let files = found
             .into_iter()
             .map(|file| file_item_from_meta(file.name, file.path, &file.metadata))
             .collect();
-        Ok(FoundFiles { files, complete })
+        Ok(FoundFiles {
+            files,
+            complete: stage == Stage::Done,
+            stage,
+        })
     })
     .await
     .map_err(|e| format!("Search thread failed: {}", e))?
@@ -2016,7 +2024,7 @@ mod tests {
             crate::preview::build_preview(&dir.0, &|entry| visible_entry(entry).is_none()).unwrap();
         assert!(preview.content.lines().any(|line| line.ends_with(" link")));
         let walk = Walk::start(vec![dir.0.clone()], Duration::from_secs(10));
-        let (found, _) = walk.search("match", 9, true, || false);
+        let (found, _) = walk.search("match", 9, Some(Stage::Near), || false);
         assert_eq!(found.len(), 1);
         assert!(found[0].path.ends_with("real/Match.txt"));
     }
