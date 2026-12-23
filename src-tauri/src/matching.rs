@@ -2,6 +2,17 @@
 
 use pinyin::{Pinyin, ToPinyin, ToPinyinMulti};
 
+/// The letters, digits and signs that input methods also type in full width,
+/// ｗｘ（１） for wx(1), as the ordinary ones.
+fn half_width(text: &str) -> String {
+    let half = |c| match c {
+        '\u{3000}' => ' ',
+        '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+        _ => c,
+    };
+    text.chars().map(half).collect()
+}
+
 /// What the user typed: as text, and split into words of letters and digits.
 pub struct Query {
     text: String,
@@ -10,7 +21,7 @@ pub struct Query {
 
 impl Query {
     pub fn new(query: &str) -> Self {
-        let text = query.trim().to_lowercase();
+        let text = half_width(query).trim().to_lowercase();
         let words = text
             .split(|c: char| !c.is_alphanumeric())
             .filter(|word| !word.is_empty())
@@ -160,6 +171,7 @@ pub struct AppKeys {
 
 impl AppKeys {
     pub fn new(name: &str, program: &str) -> Self {
+        let name = &half_width(name);
         let mut pinyin = String::new();
         for c in name.chars() {
             match c.to_pinyin() {
@@ -253,20 +265,41 @@ fn typed(units: &[Unit], words: &[Vec<char>], readings: usize) -> Option<usize> 
     })
 }
 
+/// Whether `name` has `text` from the start of a word on, leaving out what is
+/// neither letter nor digit: 报告2025 in "年终报告_2025".
+fn contains_joined(name: &str, text: &str) -> bool {
+    let first = text.chars().next();
+    let mut before = ' ';
+    name.char_indices().any(|(at, c)| {
+        let inside = c.is_ascii_alphanumeric()
+            && before.is_ascii_alphanumeric()
+            && c.is_ascii_digit() == before.is_ascii_digit();
+        before = c;
+        Some(c) == first && !inside && {
+            let mut rest = name[at..].chars().filter(|c| c.is_alphanumeric());
+            text.chars().all(|typed| rest.next() == Some(typed))
+        }
+    })
+}
+
 /// What the user typed to find a file.
 pub struct FileQuery {
     text: String,
     words: Vec<String>,
+    /// Whether it can be a name without its spaces and signs.
+    joined: bool,
     /// To match the pinyin of Chinese names, if it can be pinyin.
     letters: Option<Query>,
 }
 
 impl FileQuery {
     pub fn new(query: &str) -> Self {
-        let text = query.trim().to_lowercase();
+        let text = half_width(query).trim().to_lowercase();
         let latin = text.chars().filter(char::is_ascii_alphabetic).count() >= 2 && text.is_ascii();
         Self {
             words: text.split_whitespace().map(str::to_string).collect(),
+            // Two letters would fit too much.
+            joined: text.chars().count() > 2 && text.chars().all(char::is_alphanumeric),
             letters: latin.then(|| Query::new(&text)),
             text,
         }
@@ -277,10 +310,15 @@ impl FileQuery {
     }
 
     /// Lower is better: the exact name, names that start with the query, that
-    /// have a word that does, that contain it, that contain all its words, and
-    /// those whose pinyin fits.
+    /// have a word that does, that contain it, that contain all its words or
+    /// contain it but for spaces and signs, and those whose pinyin fits.
     pub fn rank(&self, name: &str, is_dir: bool) -> Option<u8> {
-        let lower = name.to_lowercase();
+        // Most names are ASCII, and there can be very many.
+        let lower = if name.is_ascii() {
+            name.to_ascii_lowercase()
+        } else {
+            half_width(name).to_lowercase()
+        };
         let text = self.text.as_str();
         let stem = match lower.rfind('.') {
             Some(dot) if dot > 0 && !is_dir => &lower[..dot],
@@ -301,6 +339,9 @@ impl FileQuery {
             return Some(if word_start { 2 } else { 3 });
         }
         if self.words.len() > 1 && self.words.iter().all(|word| lower.contains(word)) {
+            return Some(4);
+        }
+        if self.joined && contains_joined(stem, text) {
             return Some(4);
         }
         let letters = self.letters.as_ref()?;
@@ -382,6 +423,40 @@ mod tests {
         assert_eq!(rank("b", "报告.docx"), None);
         assert_eq!(rank("mr", "my report.txt"), None);
         assert_eq!(rank("docx", "报告.docx"), Some(2));
+    }
+
+    #[test]
+    fn file_names_typed_without_their_spaces_and_signs() {
+        let rank = |query: &str, name: &str| FileQuery::new(query).rank(name, false);
+        for (query, name) in [
+            ("报告2025", "报告_2025.docx"),
+            ("报告2025", "年终报告（2025）.docx"),
+            ("2025年报告", "2025年 报告.docx"),
+            ("实验报告3", "大学物理实验报告 - 3.pdf"),
+            ("20251223", "扫描 2025-12-23.pdf"),
+            ("report2025", "Annual Report 2025.docx"),
+        ] {
+            assert_eq!(rank(query, name), Some(4), "{query} {name}");
+        }
+        // Not from inside a word, not two letters, and signs that were typed count.
+        assert_eq!(rank("art", "my car test.txt"), None);
+        assert_eq!(rank("as", "a sample.txt"), None);
+        assert_eq!(rank("v1.2", "v12 notes.txt"), None);
+        assert_eq!(rank("报告2024", "报告_2025.docx"), None);
+        assert_eq!(rank("第3章", "第13章.docx"), None);
+        assert_eq!(rank("报告2025", "报告2025.docx"), Some(0));
+    }
+
+    #[test]
+    fn full_width_letters_are_ordinary_ones() {
+        assert_eq!(score("ｗｘ", "微信"), score("wx", "微信"));
+        assert_eq!(score("ＱＱ", "QQ"), 100);
+        assert_eq!(score("ps", "ＰＳ助手"), 80);
+        assert_eq!(score("崩坏：星", "崩坏:星穹铁道"), 80);
+        let rank = |query: &str, name: &str| FileQuery::new(query).rank(name, false);
+        assert_eq!(rank("报告（１）", "报告(1).docx"), Some(0));
+        assert_eq!(rank("报告(1)", "报告（1）.docx"), Some(0));
+        assert_eq!(rank("ｂａｏｇａｏ", "报告.docx"), Some(5));
     }
 
     #[test]
