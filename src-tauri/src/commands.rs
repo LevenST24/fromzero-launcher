@@ -507,10 +507,16 @@ pub fn execute_sys_command(app: AppHandle, command: String) -> Result<(), String
                 .map_err(|e| e.to_string())?;
         }
         "sleep" => {
-            std::process::Command::new(rundll_path)
-                .args(["powrprof.dll,SetSuspendState", "0,1,0"])
-                .spawn()
-                .map_err(|e| e.to_string())?;
+            // Not through rundll32: it calls every function with a window
+            // handle first, which this one takes for "hibernate". In a thread,
+            // as it returns when the computer wakes up.
+            #[cfg(target_os = "windows")]
+            std::thread::spawn(|| unsafe {
+                if !windows::Win32::System::Power::SetSuspendState(false, false, false) {
+                    let error = windows::core::Error::from_win32();
+                    eprintln!("[FromZero] ✗ Failed to put the computer to sleep: {error}");
+                }
+            });
         }
         "shutdown" => {
             std::process::Command::new(shutdown_path)
