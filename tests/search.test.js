@@ -1597,6 +1597,33 @@ test("switches, sliders and the open tab show in a Windows contrast theme", asyn
   );
 });
 
+test("the columns of a sheet are in line", async (t) => {
+  const { page, input, resolve } = await launcher(t);
+  await page.evaluate(() => {
+    const preview = (content) => ({ file_type: "office", size: 0, modified: 1, content });
+    window.previews = {
+      "C:\\a.xlsx": preview("📊 Excel 工作表预览\n\n项目\t单价\n酒店\t260\n\t-1,200.5\n市内交通\t一人四十"),
+      "C:\\b.docx": preview("甲方：\t张三\n第二行"),
+    };
+  });
+  await input.fill("f x");
+  await page.clock.runFor(180);
+  await resolve([file("a.xlsx"), file("b.docx")]);
+  await page.clock.runFor(80);
+  const sheet = page.locator("#preview-content .preview-sheet");
+  await sheet.waitFor();
+  const cells = await sheet.evaluate((table) => [...table.rows].map((row) =>
+    [...row.cells].map((cell) => [cell.textContent, cell.getBoundingClientRect().left, getComputedStyle(cell).textAlign])));
+  assert.deepEqual(cells.map((row) => row.map(([text]) => text)),
+    [["项目", "单价"], ["酒店", "260"], ["", "-1,200.5"], ["市内交通", "一人四十"]]);
+  assert.equal(new Set(cells.map(([, second]) => second[1])).size, 1);
+  assert.deepEqual(cells.map(([, second]) => second[2] === "right"), [false, true, true, false]);
+  await input.press("ArrowDown");
+  await page.clock.runFor(80);
+  // A document stays text, also with tabs in it.
+  await page.locator("#preview-content .preview-office", { hasText: "第二行" }).waitFor();
+});
+
 test("the theme previews at once and cancelling restores it", async (t) => {
   const { page } = await launcher(t);
   const theme = () => page.locator("html").getAttribute("data-theme");
