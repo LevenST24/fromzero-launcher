@@ -161,7 +161,7 @@ fn preview_folder(
 /// UTF-8, UTF-16 with a byte order mark (Notepad's "Unicode"), or else GBK,
 /// which older Chinese programs write. None if it is not text. `cut`: the file
 /// goes on after `bytes`, which may then end inside a character.
-fn decode_text(bytes: &[u8], cut: bool) -> Option<String> {
+pub fn decode_text(bytes: &[u8], cut: bool) -> Option<String> {
     let utf16 = |unit: fn([u8; 2]) -> u16| {
         let units: Vec<u16> = bytes[2..]
             .chunks_exact(2)
