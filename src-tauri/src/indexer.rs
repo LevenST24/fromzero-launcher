@@ -68,16 +68,31 @@ pub fn save_apps_cache(app_handle: &AppHandle, apps: &[AppItem]) -> Result<(), S
     Ok(())
 }
 
+/// Whether a shortcut only came along with a program, to uninstall it or for its
+/// help. "Geek Uninstaller" and "Phone Helper" are programs themselves.
+fn removes_or_explains(shortcut: &Shortcut) -> bool {
+    let name = shortcut.name.to_lowercase();
+    if ["卸载", "帮助"].iter().any(|word| name.contains(word)) {
+        return true;
+    }
+    name.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| match word {
+            // Such a program does not remove itself: that is unins000.exe,
+            // uninstall.exe or a program told so by its arguments.
+            _ if word.ends_with("uninstaller") => {
+                let program = program_name("", &shortcut.target).to_lowercase();
+                program.is_empty() || program.starts_with("unins") || !shortcut.arguments.is_empty()
+            }
+            // "UninstallApp" and "OnlineHelp", too.
+            _ => word.starts_with("uninstall") || word.ends_with("help"),
+        })
+}
+
 fn shortcut_apps(shortcuts: Vec<Shortcut>, icons_dir: &Path) -> Vec<AppItem> {
     let mut apps = Vec::with_capacity(shortcuts.len());
     let mut seen = HashSet::new();
     for item in shortcuts {
-        let name = item.name.to_lowercase();
-        if name.trim().is_empty()
-            || ["uninstall", "卸载", "help", "帮助"]
-                .iter()
-                .any(|word| name.contains(word))
-        {
+        if item.name.trim().is_empty() || removes_or_explains(&item) {
             continue;
         }
         // Different PWA arguments may point to the very same browser executable.
@@ -1097,6 +1112,47 @@ mod tests {
             apps.iter().map(|a| a.path.as_str()).collect::<Vec<_>>(),
             ["a", "c"]
         );
+    }
+
+    #[test]
+    fn programs_that_uninstall_others_or_help_are_apps() {
+        let listed = |name: &str, target: &str, arguments: &str| {
+            let shortcut = Shortcut {
+                name: name.into(),
+                path: "a.lnk".into(),
+                target: target.into(),
+                arguments: arguments.into(),
+            };
+            !shortcut_apps(vec![shortcut], Path::new("")).is_empty()
+        };
+        for (name, target) in [
+            ("Geek Uninstaller", "D:\\Geek\\geek.exe"),
+            (
+                "HiBit Uninstaller",
+                "C:\\HiBit Uninstaller\\HiBitUninstaller.exe",
+            ),
+            ("BCUninstaller", "C:\\BCUninstaller\\BCUninstaller.exe"),
+            ("Phone Helper", "C:\\Phone\\helper.exe"),
+        ] {
+            assert!(listed(name, target, ""), "{name}");
+        }
+        for (name, target, arguments) in [
+            ("Uninstall", "C:\\App\\remove.exe", ""),
+            ("App Uninstall", "C:\\App\\remove.exe", ""),
+            ("UninstallApp", "C:\\App\\remove.exe", ""),
+            ("OnlineHelp", "C:\\App\\app.chm", ""),
+            ("卸载微信", "C:\\WeChat\\remove.exe", ""),
+            ("App Uninstaller", "C:\\App\\unins000.exe", ""),
+            ("App Uninstaller", "C:\\App\\Uninstaller.exe", ""),
+            ("App Uninstaller", "C:\\App\\setup.exe", "/remove"),
+            ("App Uninstaller", "C:\\App\\remove.bat", ""),
+            ("Uninstall Geek Uninstaller", "D:\\Geek\\unins000.exe", ""),
+            ("Help", "C:\\App\\app.chm", ""),
+            ("App-Help", "C:\\App\\app.chm", ""),
+            ("使用帮助", "C:\\App\\app.chm", ""),
+        ] {
+            assert!(!listed(name, target, arguments), "{name}");
+        }
     }
 
     #[test]
