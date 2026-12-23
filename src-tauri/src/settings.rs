@@ -424,6 +424,30 @@ pub fn startup_disabled_in_windows(app_name: &str) -> bool {
     found.is_ok() && state[0] % 2 == 1
 }
 
+/// Writes the command Windows runs at login again, with the path in quotes.
+/// The plugin leaves them out, and Windows then cuts the command at the first
+/// space: `C:\Program Files\...` shows up in Task Manager as "Program", and
+/// does not start where a `C:\Program.exe` exists.
+#[cfg(target_os = "windows")]
+fn quote_autostart_path(app_name: &str, exe: &std::path::Path) -> Result<(), String> {
+    use windows::core::{w, HSTRING};
+    use windows::Win32::System::Registry::{RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ};
+    let command = HSTRING::from(format!("\"{}\" --autostart", exe.display()));
+    let bytes = (command.len() + 1) * 2;
+    // SAFETY: an HSTRING ends with a zero, so the value is as long as said.
+    let done = unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Run"),
+            &HSTRING::from(app_name),
+            REG_SZ.0,
+            Some(command.as_ptr().cast()),
+            bytes as u32,
+        )
+    };
+    done.ok().map_err(|e| e.message())
+}
+
 pub fn apply_autostart_setting(app_handle: &tauri::AppHandle, enabled: bool) -> Result<(), String> {
     use tauri_plugin_autostart::ManagerExt;
     let autostart_manager = app_handle.autolaunch();
@@ -432,6 +456,10 @@ pub fn apply_autostart_setting(app_handle: &tauri::AppHandle, enabled: bool) -> 
         autostart_manager
             .enable()
             .map_err(|e| format!("Failed to enable autostart: {}", e))?;
+        #[cfg(target_os = "windows")]
+        if let Ok(exe) = std::env::current_exe() {
+            quote_autostart_path(&app_handle.package_info().name, &exe)?;
+        }
     } else {
         // If the key is already missing (e.g. manually deleted or not yet registered),
         // disable returns os error 2. We robustly ignore this expected error.
@@ -494,6 +522,43 @@ mod tests {
         assert!(!startup_disabled_in_windows(&name));
         // SAFETY: plain call; removes only this test's value.
         let _ = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key, &HSTRING::from(&name)) };
+    }
+
+    /// Reads the command back and has Windows split it.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn autostart_works_from_a_folder_with_a_space() {
+        use windows::core::{w, HSTRING, PCWSTR};
+        use windows::Win32::System::Registry::{
+            RegDeleteKeyValueW, RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ,
+        };
+        use windows::Win32::UI::Shell::CommandLineToArgvW;
+        let name = HSTRING::from(format!("fromzero-test-{}", std::process::id()));
+        let key = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+        let exe = r"C:\Program Files\fromzero-launcher\fromzero-launcher.exe";
+        quote_autostart_path(&name.to_string(), std::path::Path::new(exe)).unwrap();
+        let mut value = [0u16; 260];
+        let mut len = std::mem::size_of_val(&value) as u32;
+        // SAFETY: the buffers outlive the calls; only this test's value goes.
+        let parts: Vec<String> = unsafe {
+            let read = RegGetValueW(
+                HKEY_CURRENT_USER,
+                key,
+                &name,
+                RRF_RT_REG_SZ,
+                None,
+                Some(value.as_mut_ptr().cast()),
+                Some(&mut len),
+            );
+            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, key, &name);
+            assert!(read.is_ok(), "{read:?}");
+            let mut count = 0;
+            let parts = CommandLineToArgvW(PCWSTR(value.as_ptr()), &mut count);
+            (0..count as usize)
+                .map(|i| (*parts.add(i)).to_string().unwrap())
+                .collect()
+        };
+        assert_eq!(parts, [exe, "--autostart"]);
     }
 
     #[test]
