@@ -165,9 +165,11 @@ function focusSearch() {
   searchInput.select();
 }
 
-export async function handleWindowFocus() {
+export async function handleWindowFocus(event) {
   clearTimeout(hideTimer);
-  focusSearch();
+  // Without an event this is the start, and the box holds only what has been
+  // typed since the window opened.
+  if (event) focusSearch();
   if (backendReady) await backendReady;
   if (backend === "native") return startNativeGlass();
   // Guard against redundant re-entry: on startup this is called once early
