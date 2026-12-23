@@ -679,7 +679,7 @@ impl ShortcutStatus {
     /// What to do about a hotkey that does not work, for the tray icon.
     pub fn tray_tooltip(&self) -> String {
         let hint = match &self.active {
-            Some(active) if *active == self.wanted => "双击呼出，右键菜单".to_string(),
+            Some(active) if *active == self.wanted => "单击呼出，右键菜单".to_string(),
             Some(active) => format!("{} 被占用，用 {active} 呼出", self.wanted),
             None => format!("{} 被占用，双击呼出", self.wanted),
         };
