@@ -1,12 +1,16 @@
 mod capture;
 mod commands;
 mod dwm;
+#[cfg(target_os = "windows")]
+mod idle;
 mod indexer;
 #[cfg(target_os = "windows")]
 mod native_glass;
 mod preview;
 mod settings;
 mod shared_frame;
+#[cfg(target_os = "windows")]
+mod shell;
 
 use crate::commands::AppState;
 use std::sync::Mutex;
@@ -183,10 +187,20 @@ pub fn run() {
                 return Err(Box::from("Main window not found during setup"));
             };
 
+            #[cfg(target_os = "windows")]
+            let main_window = window.clone();
             window.on_window_event(move |event| match event {
                 tauri::WindowEvent::Focused(focused) => {
                     if !*focused {
                         crate::capture::stop();
+                    }
+                    #[cfg(target_os = "windows")]
+                    if !*focused {
+                        idle::rest(&main_window);
+                    } else if main_window.is_visible().unwrap_or(true) {
+                        // WebView2 also takes focus once while it loads hidden
+                        // at autostart; that is not a use.
+                        idle::wake(&main_window);
                     }
                 }
                 tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed => {
@@ -284,6 +298,8 @@ pub fn run() {
                 eprintln!(
                     "[FromZero] Booted silently via autostart. Window remains hidden in tray."
                 );
+                #[cfg(target_os = "windows")]
+                idle::rest(&window);
             }
 
             eprintln!("[FromZero] ✓ Setup complete");
