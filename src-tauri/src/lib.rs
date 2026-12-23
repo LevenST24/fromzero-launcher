@@ -230,7 +230,8 @@ pub fn run() {
             });
 
             // 1. Load settings
-            let settings = settings::load_settings(app.handle());
+            #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
+            let mut settings = settings::load_settings(app.handle());
             crate::capture::CAPTURE_FPS.store(
                 settings.glass_settings.glass_fps as u32,
                 std::sync::atomic::Ordering::Relaxed,
@@ -259,7 +260,17 @@ pub fn run() {
                 }
             }
 
-            // 2. Refresh registry autostart registration if enabled to cure path drifts
+            // 2. Refresh registry autostart registration if enabled to cure path
+            // drifts. Not when the user switched it off in Windows: registering
+            // again would switch it back on, so the setting follows Windows.
+            #[cfg(target_os = "windows")]
+            if settings.autostart && settings::startup_disabled_in_windows(&app.package_info().name)
+            {
+                settings.autostart = false;
+                if let Err(e) = settings::save_settings(app.handle(), &settings) {
+                    eprintln!("[FromZero] Failed to save settings: {e}");
+                }
+            }
             if settings.autostart {
                 let _ = settings::apply_autostart_setting(app.handle(), true);
             }
