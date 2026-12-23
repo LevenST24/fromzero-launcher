@@ -951,6 +951,30 @@ pub fn cancel_file_search(state: State<'_, AppState>) {
     state.search_epoch.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Fills in variables such as %APPDATA% and %USERPROFILE%. Unknown ones stay.
+#[tauri::command]
+pub fn expand_variables(text: String) -> String {
+    let mut out = String::new();
+    let mut rest = text.as_str();
+    while let Some((before, after)) = rest.split_once('%') {
+        let value = after
+            .split_once('%')
+            .and_then(|(name, next)| Some((std::env::var(name).ok()?, next)));
+        out.push_str(before);
+        match value {
+            Some((value, next)) => {
+                out.push_str(&value);
+                rest = next;
+            }
+            None => {
+                out.push('%');
+                rest = after;
+            }
+        }
+    }
+    out + rest
+}
+
 #[tauri::command]
 pub async fn list_directory(
     path: String,
@@ -1019,7 +1043,13 @@ fn list_directory_sync(
         if !lower.contains(&search_lower) {
             continue;
         }
-        let key = (!metadata.is_dir(), lower, position);
+        // The exact name, then those that start with what was typed.
+        let rank = if lower == search_lower {
+            0
+        } else {
+            2 - u8::from(lower.starts_with(&search_lower))
+        };
+        let key = (rank, !metadata.is_dir(), lower, position);
         if page.len() == limit {
             if page.last_key_value().is_some_and(|(last, _)| key >= *last) {
                 continue;
@@ -1460,6 +1490,15 @@ mod tests {
         assert!(!is_safe_path(Path::new(r"\\?\Volume{abc}\file.txt")));
     }
 
+    #[test]
+    fn variables_in_a_path_are_filled_in() {
+        let (name, value) = std::env::vars()
+            .find(|(k, _)| k == "PATH" || k == "Path")
+            .unwrap();
+        assert_eq!(expand_variables(format!("%{name}%\\a")), value + "\\a");
+        assert_eq!(expand_variables("%NoSuch%\\100%".into()), "%NoSuch%\\100%");
+    }
+
     /// Registers `new` with `status` while other programs hold `taken`.
     fn switch(status: &ShortcutStatus, new: &str, taken: &[&str]) -> (ShortcutStatus, bool) {
         let (status, result) = status.switch_to(new, |s| {
@@ -1693,9 +1732,13 @@ mod tests {
         assert_eq!(page[49].name, "Doc46.TXT");
         let filtered = list_directory_sync(path, "DOC", &token).unwrap();
         assert_eq!(filtered.len(), 50);
-        assert_eq!(filtered[0].name, "zDoc");
-        assert_eq!(filtered[49].name, "Doc48.TXT");
+        // What starts with the typed text comes before a folder that only
+        // contains it.
+        assert_eq!(filtered[0].name, "Doc00.TXT");
+        assert_eq!(filtered[49].name, "Doc49.TXT");
         assert_eq!(filtered[49].extension, "txt");
+        let exact = list_directory_sync(path, "doc48.txt", &token).unwrap();
+        assert_eq!(exact[0].name, "Doc48.TXT");
         std::fs::create_dir(dir.0.join(".hidden")).unwrap();
         #[cfg(target_os = "windows")]
         std::process::Command::new("attrib")
