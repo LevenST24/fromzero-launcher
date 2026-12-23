@@ -50,7 +50,12 @@ async function launcher(t, { delayScan = false } = {}) {
         if (args.query === "slow") {
           return new Promise((resolve) => pending.push(resolve));
         }
-        const names = { w: ["微信", "微信助手", "WPS"], wx: ["微信", "微信助手"] }[args.query];
+        const names = {
+          w: ["微信", "微信助手", "WPS"],
+          wx: ["微信", "微信助手"],
+          "g hub": ["Logitech G HUB", "Big Hub"],
+          "f lux": ["F lux"],
+        }[args.query];
         if (names) {
           return names.map((name) => ({ name, path: name + ".lnk", target: name, icon_path: iconPaths[name] }));
         }
@@ -161,6 +166,23 @@ test("IME composition, short queries and web prefixes avoid file scans", async (
   await input.press("Enter");
   assert.equal((await calls("open_search"))[0].url, "https://example.org/?q=a%20%26%20b");
   assert.deepEqual(await calls("search_files"), []);
+});
+
+test("an app named like a search prefix comes before the web and file results", async (t) => {
+  const { page, input, calls, titles, resolve } = await launcher(t);
+  await input.fill("G  Hub");
+  // "Big Hub" only contains the text inside a word.
+  assert.deepEqual(await titles(), ["Logitech G HUB", "在 Google 搜索“Hub”"]);
+  await input.press("Enter");
+  assert.equal((await calls("launch_app"))[0].path, "Logitech G HUB.lnk");
+  assert.deepEqual(await calls("open_search"), []);
+
+  await input.fill("f lux");
+  assert.deepEqual(await titles(), ["F lux"]);
+  await page.clock.runFor(180);
+  await resolve([file("lux.txt")]);
+  assert.deepEqual(await titles(), ["F lux", "lux.txt"]);
+  assert.equal(await input.getAttribute("aria-activedescendant"), "result-option-0");
 });
 
 test("directory filtering keeps the drive root and ignores unrelated app refreshes", async (t) => {

@@ -396,6 +396,33 @@ export function handleSearch({ deferFiles = false } = {}) {
   return search.ready;
 }
 
+function appResult(app) {
+  return {
+    type: "app",
+    title: app.name,
+    subtitle: app.target,
+    icon: app.icon_path,
+    badge: "应用",
+    data: app,
+  };
+}
+
+// A query like "g hub" starts with a search prefix and is also an app's name.
+// Apps with the whole query in their name, from the start of a word, come
+// first; pinyin and other loose matches do not, or "b 天气" could open an app.
+async function appsNamed(query) {
+  const text = query.trim().toLowerCase().replace(/\s+/g, " ");
+  try {
+    const apps = await invoke("search_apps", { query: text, limit: APP_LIMIT });
+    return apps
+      .filter((app) => (" " + app.name.toLowerCase()).includes(" " + text))
+      .map(appResult);
+  } catch (error) {
+    console.error("[FromZero] App search failed:", error);
+    return [];
+  }
+}
+
 async function startSearch(search, deferFiles) {
   const { query } = search;
   if (query.startsWith(">")) {
@@ -424,6 +451,10 @@ async function startSearch(search, deferFiles) {
       renderResults({ empty: "请输入文件名" });
       return;
     }
+    const apps = await appsNamed(query);
+    if (activeSearch !== search) return;
+    state.filteredItems = apps;
+    if (apps.length) renderResults({ reveal: true });
     scheduleFiles(search, "search_files", { query: term, isInline: false }, deferFiles);
     return;
   }
@@ -446,7 +477,9 @@ async function startSearch(search, deferFiles) {
   if (typeof engine === "string" && engine) {
     setIndicator("web");
     const url = engine.replace("{}", encodeURIComponent(match[2]));
-    state.filteredItems = [{
+    const apps = await appsNamed(query);
+    if (activeSearch !== search) return;
+    state.filteredItems = [...apps, {
       type: "web",
       title: `在 ${getEngineName(prefix)} 搜索“${match[2]}”`,
       subtitle: url,
@@ -463,14 +496,7 @@ async function startSearch(search, deferFiles) {
   try {
     const apps = await invoke("search_apps", { query, limit: APP_LIMIT });
     if (activeSearch !== search) return;
-    state.filteredItems = apps.map((app) => ({
-      type: "app",
-      title: app.name,
-      subtitle: app.target,
-      icon: app.icon_path,
-      badge: "应用",
-      data: app,
-    }));
+    state.filteredItems = apps.map(appResult);
   } catch (error) {
     if (activeSearch !== search) return;
     console.error("[FromZero] App search failed:", error);
