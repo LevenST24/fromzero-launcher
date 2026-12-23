@@ -478,6 +478,28 @@ test("the preview says why there is none", async (t) => {
   await page.locator("#preview-content").filter({ hasText: "文件不在了" }).waitFor();
 });
 
+test("a file that was only in the cloud is previewed once it is downloaded", async (t) => {
+  const { page, input, resolve } = await launcher(t);
+  const content = page.locator("#preview-content");
+  // Downloading changes neither its size nor its date.
+  const previewed = (file_type, content) => page.evaluate((preview) => {
+    window.previews = { "C:\\plan.txt": { ...preview, size: 5, modified: 9 } };
+  }, { file_type, content });
+  await previewed("binary", "文件只在云端，打开后才会下载");
+  await input.fill("C:\\");
+  await page.clock.runFor(180);
+  await resolve([{ ...file("plan.txt"), size: 5, modified: 9 }, file("other.txt")]);
+  await page.clock.runFor(80);
+  await content.filter({ hasText: "只在云端" }).waitFor();
+  await previewed("text", "周一开会");
+  await input.press("ArrowDown");
+  await page.clock.runFor(80);
+  await content.filter({ hasText: "Text of" }).waitFor();
+  await input.press("ArrowUp");
+  await page.clock.runFor(80);
+  await content.filter({ hasText: "周一开会" }).waitFor();
+});
+
 test("late app results do not replace a newer query or schedule another crawl", async (t) => {
   const { input, page, titles, calls, resolve } = await launcher(t);
   await input.fill("slow");
