@@ -8,6 +8,8 @@ mod matching;
 #[cfg(target_os = "windows")]
 mod native_glass;
 mod preview;
+#[cfg(target_os = "windows")]
+mod revive;
 mod settings;
 mod shared_frame;
 #[cfg(target_os = "windows")]
@@ -339,6 +341,7 @@ pub fn run() {
                         eprintln!("[FromZero] Native glass unavailable, using WebGL glass: {e}")
                     }
                 }
+                revive::watch(&window);
             }
 
             // 5. Silent Boot/Tray Boot Implementation
