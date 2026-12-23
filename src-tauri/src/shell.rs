@@ -476,6 +476,47 @@ fn save_png(w: usize, h: usize, rgba: &[u8], png: &Path) -> std::result::Result<
         })
 }
 
+/// Whether this is a computer with Modern Standby, as most laptops of the last
+/// years are. They have no other sleep: Windows refuses `SetSuspendState`
+/// there, or hibernates, and goes to sleep when the screen is switched off.
+fn has_modern_standby() -> bool {
+    use windows::Win32::System::Power::{GetPwrCapabilities, SYSTEM_POWER_CAPABILITIES};
+    let mut capabilities = SYSTEM_POWER_CAPABILITIES::default();
+    // SAFETY: `capabilities` outlives the call.
+    unsafe { GetPwrCapabilities(&mut capabilities) && capabilities.AoAc }
+}
+
+/// Puts the computer to sleep. `window` is any window of the program.
+pub fn sleep(window: isize) -> Result<()> {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::System::Power::SetSuspendState;
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SC_MONITORPOWER, WM_SYSCOMMAND};
+    if has_modern_standby() {
+        // Letting go of the Enter key that chose this would switch the screen
+        // on again.
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        const OFF: LPARAM = LPARAM(2);
+        let window = windows::Win32::Foundation::HWND(window as *mut _);
+        // SAFETY: a message without pointers.
+        return unsafe {
+            PostMessageW(
+                Some(window),
+                WM_SYSCOMMAND,
+                WPARAM(SC_MONITORPOWER as usize),
+                OFF,
+            )
+        };
+    }
+    // Not through rundll32: it calls every function with a window handle first,
+    // which this one takes for "hibernate".
+    // SAFETY: only takes values.
+    if unsafe { SetSuspendState(false, false, false) } {
+        Ok(())
+    } else {
+        Err(windows::core::Error::from_win32())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
