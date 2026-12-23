@@ -114,6 +114,8 @@ function bindCoreUiEvents() {
     if (settingsOverlay?.classList.contains("active")) return;
     if (!event.target.closest("button, input, .preview-content")) {
       event.preventDefault();
+      // It may be in the preview, where a PDF keeps every key to itself.
+      searchInput?.focus();
     }
   });
   window.addEventListener("blur", () => {
@@ -278,10 +280,12 @@ async function handleGlobalKeys(e) {
   // Typing always searches, also after a click into the preview or with Tab on
   // a button. The key itself lands in the box, as the focus moves before that.
   const button = e.target instanceof HTMLButtonElement;
+  // Space presses a button, and starts and stops a recording or a video.
+  const spaceIsTheirs = button || e.target instanceof HTMLMediaElement;
   const plain = !e.ctrlKey && !e.altKey && !e.metaKey;
   const edits = plain
     ? e.key.length === 1
-      ? !(button && e.key === " ")
+      ? !(spaceIsTheirs && e.key === " ")
       : e.key === "Backspace" || e.key === "Delete"
     : e.ctrlKey && !e.altKey && e.key.toLowerCase() === "v";
   // So do the arrow keys on a button: Enter would press that button instead of

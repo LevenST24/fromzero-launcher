@@ -255,6 +255,9 @@ async function handleWindowBlur() {
   }
   setTimeout(async () => {
     if (!document.hasFocus() && glassState === "Stopping") {
+      // Left from inside a PDF, it would get the keyboard again at the next
+      // summon, and typing would go nowhere.
+      if (document.activeElement instanceof HTMLIFrameElement) searchInput?.focus();
       try {
         await appWindow.hide();
       } catch (e) {
