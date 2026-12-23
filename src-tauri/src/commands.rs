@@ -156,7 +156,9 @@ pub fn update_settings(
         crate::capture::CAPTURE_FPS.store(fps_clamped, std::sync::atomic::Ordering::Relaxed);
         if crate::capture::is_active() {
             let app_handle_clone = app_handle.clone();
-            tokio::spawn(async move {
+            // Not tokio::spawn: this runs on the UI thread, outside the runtime,
+            // where that panics, and a panic ends the program.
+            tauri::async_runtime::spawn(async move {
                 let _ = restart_capture_for_window(&app_handle_clone).await;
             });
         }
