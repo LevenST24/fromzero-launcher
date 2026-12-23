@@ -17,6 +17,7 @@ pub struct FilePreview {
     /// Renderer key: image | pdf | audio | video | text | office | archive | folder | binary
     pub file_type: String,
     /// Text/listing body, or "asset" when the webview should load via convertFileSrc.
+    /// For binary: why nothing can be shown, if there is more to say than that.
     pub content: String,
     pub size: u64,
     pub modified: u64,
@@ -258,13 +259,13 @@ fn preview_text_file(path: &Path, size: u64, modified: u64) -> FilePreview {
     let file = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(e) => {
-            return ok("binary", format!("无法打开文件: {}", e), size, modified);
+            return ok("binary", read_error(&e, GONE), size, modified);
         }
     };
     let mut handle = file.take(TEXT_BYTES);
     let mut buffer = Vec::new();
-    if handle.read_to_end(&mut buffer).is_err() {
-        return ok("binary", String::new(), size, modified);
+    if let Err(e) = handle.read_to_end(&mut buffer) {
+        return ok("binary", read_error(&e, GONE), size, modified);
     }
     let cut = (size as usize) > buffer.len();
     let Some(text) = decode_text(&buffer, cut) else {
@@ -309,6 +310,10 @@ pub const GONE: &str = "文件不在了，可能已移走或删除";
 /// Why a file or folder cannot be read, for the user; `missing` if it does
 /// not exist.
 pub fn read_error(e: &std::io::Error, missing: &str) -> String {
+    // ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION
+    if cfg!(target_os = "windows") && matches!(e.raw_os_error(), Some(32 | 33)) {
+        return "其他程序正在使用，暂时无法读取".to_string();
+    }
     match e.kind() {
         std::io::ErrorKind::NotFound => missing.to_string(),
         std::io::ErrorKind::PermissionDenied => "没有权限查看".to_string(),
@@ -519,6 +524,21 @@ mod tests {
         assert_eq!(text(b"MZ\0\0"), None);
         // UTF-8 cut inside the second character.
         assert_eq!(decode_text(&"说明".as_bytes()[..5], true).unwrap(), "说");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_file_another_program_keeps_to_itself_is_said_to_be_in_use() {
+        use std::os::windows::fs::OpenOptionsExt;
+        for name in ["a.log", "a.docx", "a.unknown"] {
+            let path = std::env::temp_dir().join(format!("fz-{}-used-{name}", std::process::id()));
+            let mut options = std::fs::OpenOptions::new();
+            let held = options.write(true).create(true).share_mode(0).open(&path);
+            let preview = build_preview(&path, &|_| false).unwrap();
+            drop(held.unwrap());
+            std::fs::remove_file(&path).unwrap();
+            assert!(preview.content.contains("其他程序正在使用"), "{preview:?}");
+        }
     }
 
     #[cfg(target_os = "windows")]

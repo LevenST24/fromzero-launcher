@@ -327,8 +327,8 @@ const PREVIEW_RENDERERS = {
     if (!ul.childElementCount) return appendPreviewEmpty(el, "空文件夹");
     el.appendChild(ul);
   },
-  binary(el) {
-    appendPreviewEmpty(el, "不可直接预览");
+  binary(el, _item, preview) {
+    appendPreviewEmpty(el, preview.content || "不可直接预览");
   },
 };
 

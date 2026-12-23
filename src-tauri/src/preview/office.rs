@@ -157,14 +157,18 @@ fn read_zip_entry_start<R: Read + Seek>(
 
 /// However large a file is, only its table of contents and the parts with the
 /// text are read: what makes presentations big are their pictures and videos.
-fn open_package(path: &Path, kind: &str) -> Result<ZipArchive<std::fs::File>, String> {
-    let mut file = std::fs::File::open(path).map_err(|e| format!("无法打开文件: {}", e))?;
+fn open_package(path: &Path) -> Result<ZipArchive<std::fs::File>, String> {
+    let mut file = std::fs::File::open(path).map_err(|e| super::read_error(&e, super::GONE))?;
     // With a password the zip is wrapped in the container of the old formats.
     let mut start = [0; 4];
     if file.read_exact(&mut start).is_ok() && start == *b"\xD0\xCF\x11\xE0" {
         return Err("文件可能加了密码".to_string());
     }
-    ZipArchive::new(file).map_err(|e| format!("不是有效的 {kind} 文件: {e}"))
+    // Explorer's menu for a new document makes one of no length.
+    if file.metadata().is_ok_and(|m| m.len() == 0) {
+        return Err("文件是空的".to_string());
+    }
+    ZipArchive::new(file).map_err(|_| "文件不完整，或不是这种格式".to_string())
 }
 
 /// The end of the element whose name starts at `start`, others of that name
@@ -316,7 +320,7 @@ fn list_slide_names<R: Read + Seek>(archive: &mut ZipArchive<R>) -> Vec<String> 
 
 /// Build a human-readable PPTX preview (per-slide body text).
 pub fn preview_pptx(path: &Path) -> Result<String, String> {
-    let mut archive = open_package(path, "PPTX")?;
+    let mut archive = open_package(path)?;
 
     let slide_names = list_slide_names(&mut archive);
     if slide_names.is_empty() {
@@ -352,7 +356,7 @@ pub fn preview_pptx(path: &Path) -> Result<String, String> {
 
 /// DOCX body text preview.
 pub fn preview_docx(path: &Path) -> Result<String, String> {
-    let mut archive = open_package(path, "DOCX")?;
+    let mut archive = open_package(path)?;
 
     // Word on the web names it document2.xml, so ask the package.
     let links = read_zip_entry_string(&mut archive, "_rels/.rels").unwrap_or_default();
@@ -657,7 +661,7 @@ fn sheet_text(rows: &[Vec<(usize, Element)>], book: &Workbook) -> String {
 
 /// XLSX: the top left of the first sheet that has anything in it.
 pub fn preview_xlsx(path: &Path) -> Result<String, String> {
-    let mut archive = open_package(path, "XLSX")?;
+    let mut archive = open_package(path)?;
 
     let mut entry = |name: &str| read_zip_entry_string(&mut archive, name).unwrap_or_default();
     let workbook = entry("xl/workbook.xml");
@@ -726,6 +730,23 @@ mod tests {
     #[test]
     fn entities_are_decoded_once() {
         assert_eq!(decode_xml_entities("&amp;lt; &lt; &amp;"), "&lt; < &");
+    }
+
+    #[test]
+    fn a_document_that_cannot_be_read_says_why() {
+        let path = std::env::temp_dir().join(format!("fz-{}-why.docx", std::process::id()));
+        for (bytes, why) in [
+            (&b""[..], "文件是空的"),
+            (
+                b"PK\x03\x04 the rest is still to come",
+                "文件不完整，或不是这种格式",
+            ),
+        ] {
+            std::fs::write(&path, bytes).unwrap();
+            assert_eq!(preview_docx(&path).unwrap_err(), why);
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(preview_docx(&path).unwrap_err(), super::super::GONE);
     }
 
     fn zip_file(name: &str, entries: &[(&str, &str)]) -> std::path::PathBuf {
