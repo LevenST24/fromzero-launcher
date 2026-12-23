@@ -603,6 +603,9 @@ fn follow_mouse(window: &tauri::WebviewWindow) {
 pub fn show_and_focus_window(window: &tauri::WebviewWindow) {
     #[cfg(target_os = "windows")]
     {
+        if !window.is_visible().unwrap_or(false) {
+            crate::exclude_from_capture(window);
+        }
         crate::idle::wake(window);
         follow_mouse(window);
         crate::text_size::follow(window);
