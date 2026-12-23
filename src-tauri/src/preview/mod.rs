@@ -72,7 +72,9 @@ fn asset_or_too_large(size: u64, max: u64) -> String {
 fn classify(ext: &str) -> PreviewKind {
     match ext {
         // Media (asset protocol)
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "svg" => PreviewKind::Image,
+        "png" | "jpg" | "jpeg" | "jfif" | "gif" | "webp" | "avif" | "bmp" | "ico" | "svg" => {
+            PreviewKind::Image
+        }
         "pdf" => PreviewKind::Pdf,
         "mp3" | "wav" | "ogg" | "flac" | "aac" | "m4a" | "wma" | "opus" => PreviewKind::Audio,
         "mp4" | "webm" | "ogv" | "mov" | "mkv" | "avi" => PreviewKind::Video,
@@ -386,6 +388,8 @@ mod tests {
     #[test]
     fn classify_common_exts() {
         assert_eq!(classify("png"), PreviewKind::Image);
+        assert_eq!(classify("jfif"), PreviewKind::Image);
+        assert_eq!(classify("avif"), PreviewKind::Image);
         assert_eq!(classify("pdf"), PreviewKind::Pdf);
         assert_eq!(classify("pptx"), PreviewKind::OfficePptx);
         assert_eq!(classify("7z"), PreviewKind::Archive7z);
