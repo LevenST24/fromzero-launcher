@@ -233,6 +233,12 @@ let pendingCancellation = null;
 
 // Invalidate immediately on input, including the debounce window. The object
 // identity guards pending keyboard actions as well as late IPC responses.
+function stopScan() {
+  pendingCancellation = invoke("cancel_file_search")
+    .catch((err) => console.warn("[FromZero] Could not stop file search:", err))
+    .finally(() => { pendingCancellation = null; });
+}
+
 export function cancelSearch() {
   const previous = activeSearch;
   activeSearch = null;
@@ -241,11 +247,7 @@ export function cancelSearch() {
   state.filteredItems = [];
   state.currentDirPath = null;
   searchInput?.removeAttribute("aria-activedescendant");
-  if (previous.scanning) {
-    pendingCancellation = invoke("cancel_file_search")
-      .catch((err) => console.warn("[FromZero] Could not stop file search:", err))
-      .finally(() => { pendingCancellation = null; });
-  }
+  if (previous.scanning) stopScan();
   resultsList?.removeAttribute("aria-busy");
   hidePreview();
 }
@@ -256,7 +258,13 @@ export function cancelSearch() {
 // never marked done: a half-confirmed shutdown must not survive hiding.
 export function suspendSearch() {
   const asked = state.filteredItems.some((item) => item.confirmed);
-  if (!activeSearch?.done || activeSearch.scanning || asked) cancelSearch();
+  if (!activeSearch?.done || asked) return cancelSearch();
+  // The rows stay, only the reading of deeper folders stops until then.
+  if (activeSearch.scanning) {
+    activeSearch.scanning = null;
+    activeSearch.unread = true;
+    stopScan();
+  }
 }
 
 export function resumeSearch() {
@@ -264,6 +272,9 @@ export function resumeSearch() {
   clearProblem();
   if (!activeSearch && !state.isComposing && searchInput?.value.trim()) {
     handleSearch();
+  } else if (activeSearch?.unread) {
+    activeSearch.unread = false;
+    void loadRemainingFiles(activeSearch);
   }
 }
 
@@ -368,26 +379,34 @@ async function loadFiles(search) {
   search.done = true;
   renderResults({ reveal: !apps.length });
   if (!apps.length && files.length) triggerPreview(state.filteredItems[0]);
-  if (!complete) void loadRemainingFiles(search, showFiles);
+  search.showFiles = showFiles;
+  if (!complete) void loadRemainingFiles(search);
+}
+
+// Null if it failed, or was stopped because the user left or typed on.
+async function scanAgain(search, args) {
+  const scan = (search.scanning = {});
+  try {
+    if (pendingCancellation) await pendingCancellation;
+    if (search.scanning !== scan) return null;
+    const found = await invoke(search.command, args);
+    return search.scanning === scan && activeSearch === search ? found : null;
+  } catch (error) {
+    console.warn("[FromZero] File search failed:", error);
+    return null;
+  } finally {
+    if (search.scanning === scan) search.scanning = null;
+  }
 }
 
 // Folders further down were still being read. Their files join the list,
 // unless the user has begun to choose from it.
-async function loadRemainingFiles(search, showFiles) {
-  let found;
-  search.scanning = true;
-  try {
-    found = await invoke(search.command, { ...search.args, wait: true });
-  } catch (error) {
-    console.warn("[FromZero] File search failed:", error);
-    return;
-  } finally {
-    search.scanning = false;
-  }
-  if (activeSearch !== search || search.userSelected) return;
+async function loadRemainingFiles(search) {
+  const found = await scanAgain(search, { ...search.args, wait: true });
+  if (!found || search.userSelected) return;
   const before = state.filteredItems[state.selectedIndex];
   if (before?.confirmed) return;
-  showFiles(found.files);
+  search.showFiles(found.files);
   // Enter may already be on its way to the web search that was selected.
   const kept = state.filteredItems.findIndex((item) => item.data === before?.data);
   state.selectedIndex = Math.max(kept, 0);

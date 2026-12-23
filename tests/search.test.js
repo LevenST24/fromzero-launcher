@@ -507,7 +507,8 @@ test("hiding stops the reading of deeper folders; the next summon goes on", asyn
   await page.waitForFunction(() => pending.length === 1);
   await input.press("Escape");
   assert.equal((await calls("cancel_file_search")).length, 1);
-  // What a cancelled search still answers is not shown.
+  // The list stays, and what a cancelled search still answers is not shown.
+  assert.deepEqual(await titles(), ["report.txt"]);
   await resolve({ files: [], complete: true });
   assert.deepEqual(await titles(), ["report.txt"]);
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
