@@ -11,9 +11,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
-/// A search waits until the folders down to this depth have been read, since
-/// that is where most files are.
+/// Most files are in the folders down to this depth, so a search waits for these
+/// if that does not take long.
 const NEAR: usize = 3;
+/// A disk that has to wake up, or thousands of folders on a hard disk, take many
+/// times this long. Until then the user would see nothing, and Enter wait.
+const PATIENCE: Duration = Duration::from_secs(1);
+/// With no file at all until then: longer, as the page would go on to offer a
+/// search on the web, and Enter would take that.
+const PATIENCE_WITHOUT: Duration = Duration::from_secs(3);
 /// Enough for the user's own files; keeps the memory in bounds on a drive with
 /// millions of files.
 const MOST_ENTRIES: usize = 300_000;
@@ -28,11 +34,41 @@ struct Folder {
     entries: Vec<Entry>,
 }
 
+/// What an answer rests on. The next one comes with the next stage.
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Stage {
+    /// No file yet.
+    Nothing,
+    /// Files, but not all near folders have been read.
+    Early,
+    /// Files, and all near folders have been read.
+    Near,
+    /// Everything has been read.
+    Done,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Progress {
+    near_done: bool,
+    done: bool,
+}
+
+impl Progress {
+    fn stage(self, found: bool) -> Stage {
+        match (self.done, found) {
+            (true, _) => Stage::Done,
+            (false, false) => Stage::Nothing,
+            (false, true) if self.near_done => Stage::Near,
+            (false, true) => Stage::Early,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Read {
     folders: Vec<Arc<Folder>>,
-    near_done: bool,
-    done: bool,
+    progress: Progress,
 }
 
 pub struct Found {
@@ -84,8 +120,8 @@ impl Shared {
                 if started.elapsed() > time || left == 0 {
                     break;
                 }
-                if !self.read().near_done {
-                    self.read().near_done = true;
+                if !self.read().progress.near_done {
+                    self.read().progress.near_done = true;
                     self.more.notify_all();
                 }
             }
@@ -139,29 +175,42 @@ impl Walk {
         std::thread::spawn(move || {
             walker.walk(roots, time);
             let mut read = walker.read();
-            read.near_done = true;
-            read.done = true;
+            read.progress = Progress {
+                near_done: true,
+                done: true,
+            };
             walker.more.notify_all();
         });
         Arc::new(Self(shared))
     }
 
-    /// The best `most` files, and whether that is final. Without `wait` the
-    /// answer comes as soon as the near folders have been read; if they hold
-    /// nothing, a little later.
+    /// The best `most` files, and what that rests on: a stage beyond `after`.
+    /// Only the first answer, `after` none, may come without a file before
+    /// everything has been read.
     pub fn search(
         &self,
         query: &str,
         most: usize,
-        wait: bool,
+        after: Option<Stage>,
         cancelled: impl Fn() -> bool,
-    ) -> (Vec<Found>, bool) {
-        const PATIENCE: Duration = Duration::from_secs(1);
+    ) -> (Vec<Found>, Stage) {
         let query = FileQuery::new(query);
         if query.is_empty() {
-            return (Vec::new(), true);
+            return (Vec::new(), Stage::Done);
         }
         let started = Instant::now();
+        let enough = |progress: Progress, found: bool| {
+            let stage = progress.stage(found);
+            let patience = match stage {
+                Stage::Done => return true,
+                // The first file to turn up may not be the best.
+                Stage::Near if after == Some(Stage::Nothing) => PATIENCE,
+                Stage::Near => Duration::ZERO,
+                Stage::Nothing if !progress.near_done => PATIENCE_WITHOUT,
+                _ => PATIENCE,
+            };
+            after.map_or(true, |after| stage > after) && started.elapsed() >= patience
+        };
         // Of names that fit equally well, folders first, then what was changed
         // last: of 300 screenshots, the one just taken. The numbers at the end
         // are the place in the folders read so far.
@@ -169,15 +218,14 @@ impl Walk {
         type Hit = (u8, bool, Reverse<Option<SystemTime>>, String, usize, usize);
         let mut hits: Vec<Hit> = Vec::new();
         let mut folders: Vec<Arc<Folder>> = Vec::new();
-        let complete = loop {
+        let reached = loop {
             let seen = folders.len();
-            let (near_done, done) = {
+            let progress = {
                 let mut read = self.0.read();
-                while read.folders.len() == seen && !read.done {
-                    let now = !wait && read.near_done;
-                    if cancelled() || now && (!hits.is_empty() || started.elapsed() > PATIENCE) {
-                        break;
-                    }
+                while read.folders.len() == seen
+                    && !cancelled()
+                    && !enough(read.progress, !hits.is_empty())
+                {
                     let tick = Duration::from_millis(20);
                     read = match self.0.more.wait_timeout(read, tick) {
                         Ok((read, _)) => read,
@@ -185,11 +233,11 @@ impl Walk {
                     };
                 }
                 folders.extend_from_slice(&read.folders[seen..]);
-                (read.near_done, read.done)
+                read.progress
             };
             for (at, folder) in folders.iter().enumerate().skip(seen) {
                 if cancelled() {
-                    return (Vec::new(), true);
+                    return (Vec::new(), Stage::Done);
                 }
                 for (i, entry) in folder.entries.iter().enumerate() {
                     let is_dir = entry.metadata.is_dir();
@@ -200,15 +248,12 @@ impl Walk {
                 }
             }
             // Keep only what can still be shown.
-            if hits.len() > 50 * most || done {
+            if hits.len() > 50 * most || progress.done {
                 hits.sort_unstable();
                 hits.truncate(most);
             }
-            if done || cancelled() {
-                break done;
-            }
-            if !wait && near_done && (!hits.is_empty() || started.elapsed() > PATIENCE) {
-                break false;
+            if cancelled() || enough(progress, !hits.is_empty()) {
+                break progress.stage(!hits.is_empty());
             }
         };
         hits.sort_unstable();
@@ -220,13 +265,15 @@ impl Walk {
                 metadata: entry.metadata.clone(),
             }
         });
-        (found.collect(), complete)
+        (found.collect(), reached)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const WHOLE: Option<Stage> = Some(Stage::Near);
 
     struct Tree(PathBuf);
 
@@ -266,8 +313,8 @@ mod tests {
     }
 
     fn names(walk: &Walk, query: &str) -> Vec<String> {
-        let (found, complete) = walk.search(query, 30, true, || false);
-        assert!(complete);
+        let (found, stage) = walk.search(query, 30, WHOLE, || false);
+        assert_eq!(stage, Stage::Done);
         found.into_iter().map(|file| file.name).collect()
     }
 
@@ -284,8 +331,8 @@ mod tests {
             ],
         );
         let walk = tree.walk();
-        let (found, complete) = walk.search("match", 30, true, || false);
-        assert!(complete);
+        let (found, stage) = walk.search("match", 30, WHOLE, || false);
+        assert_eq!(stage, Stage::Done);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].path, tree.0.join("a/b/c/d/e/f/Match.txt"));
         // The folders are read once: a second search sees the same files.
@@ -369,15 +416,73 @@ mod tests {
         assert_eq!(names(&walk, "img")[0], "IMG_0059.jpg");
         // The exact name still wins over a newer file.
         assert_eq!(names(&walk, "合同"), ["合同.docx", "合同 旧版.docx"]);
-        let (found, _) = walk.search("main", 30, true, || false);
+        let (found, _) = walk.search("main", 30, WHOLE, || false);
         assert_eq!(found[0].path, tree.0.join("a/b/新项目/main.py"));
+    }
+
+    /// A disk that takes its time: the test says when what has been read.
+    #[test]
+    fn a_slow_disk_keeps_nobody_waiting() {
+        let tree = Tree::new(
+            "slow",
+            &["Desktop/notes.txt", "Pictures/my cat.txt", "x/cat.txt"],
+        );
+        let shared = Arc::new(Shared::default());
+        let walk = Walk(Arc::clone(&shared));
+        let read = |folder: &str| {
+            let path = tree.0.join(folder);
+            let entries = std::fs::read_dir(&path).unwrap().flatten();
+            let entries = entries
+                .map(|entry| Entry {
+                    name: entry.file_name().to_string_lossy().into(),
+                    metadata: entry.metadata().unwrap(),
+                })
+                .collect();
+            shared
+                .read()
+                .folders
+                .push(Arc::new(Folder { path, entries }));
+            shared.more.notify_all();
+        };
+        let search = |after| {
+            let started = Instant::now();
+            // A page that is told nothing would wait for ever.
+            let hopeless = || started.elapsed() > Duration::from_secs(20);
+            let (found, stage) = walk.search("cat", 30, after, hopeless);
+            assert!(!hopeless());
+            let names: Vec<_> = found.into_iter().map(|file| file.name).collect();
+            (names, stage)
+        };
+        read("Desktop");
+        // Nothing yet, but the page can offer to search the web.
+        assert_eq!(search(None), (vec![], Stage::Nothing));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(100));
+                read("Pictures");
+            });
+            let first = search(Some(Stage::Nothing));
+            assert_eq!(first, (vec!["my cat.txt".into()], Stage::Early));
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(100));
+                read("x");
+                shared.read().progress.near_done = true;
+                shared.more.notify_all();
+            });
+            let both = vec!["cat.txt".to_string(), "my cat.txt".to_string()];
+            // Better ones at once, also for a search that begins now.
+            assert_eq!(search(Some(Stage::Early)), (both.clone(), Stage::Near));
+            assert_eq!(search(None), (both.clone(), Stage::Near));
+            shared.read().progress.done = true;
+            assert_eq!(search(WHOLE), (both, Stage::Done));
+        });
     }
 
     #[test]
     fn a_cancelled_search_ends_at_once_and_the_reading_goes_on() {
         let tree = Tree::new("cancel", &["a/b/c/d/当前.txt"]);
         let walk = tree.walk();
-        let (found, _) = walk.search("当前", 30, true, || true);
+        let (found, _) = walk.search("当前", 30, WHOLE, || true);
         assert!(found.is_empty());
         assert_eq!(names(&walk, "当前"), ["当前.txt"]);
     }
