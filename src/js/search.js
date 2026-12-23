@@ -75,7 +75,7 @@ export function renderRecentApps() {
   if (displayApps.length === 0) {
     const emptyDiv = document.createElement("div");
     emptyDiv.className = "recent-empty";
-    emptyDiv.textContent = "无可用应用";
+    emptyDiv.textContent = state.appsLoaded ? "无可用应用" : "正在加载应用…";
     recentGrid.appendChild(emptyDiv);
     return;
   }
