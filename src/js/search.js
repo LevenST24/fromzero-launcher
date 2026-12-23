@@ -453,9 +453,10 @@ const pathOf = (item) => item?.data?.path ?? item?.data;
 async function refreshFiles(search) {
   const { command, args } = search;
   const start = state.selectedIndex;
+  const chosen = search.userSelected;
   const found = await scanAgain(search, command === "search_files" ? { ...args, wait: true } : args);
   // Once the user has begun to choose, no row may move under the mouse.
-  if (!found || state.selectedIndex !== start) return;
+  if (!found || search.userSelected !== chosen) return;
   const before = state.filteredItems;
   const selected = before[start];
   if (selected?.confirmed) return;
@@ -868,9 +869,16 @@ function renderResults({ reveal = false, empty = "无搜索匹配项" } = {}) {
   searchInput?.setAttribute("aria-activedescendant", selectedEl.id);
 }
 
-export function updateSelectionVisual() {
+// The user has begun to choose: from now on no row may move. An object, not
+// true, so that refreshFiles can tell whether it happened while it waited.
+export function holdRows() {
+  if (activeSearch) activeSearch.userSelected = {};
+}
+
+// Not for the mouse: a row that is only half in view would jump away under it.
+export function updateSelectionVisual({ reveal = true } = {}) {
   if (!resultsList) return;
-  if (activeSearch) activeSearch.userSelected = true;
+  holdRows();
   const items = resultsList.children;
   const prev = lastRenderedSelectedIndex;
   const next = state.selectedIndex;
@@ -894,7 +902,7 @@ export function updateSelectionVisual() {
   ) {
     items[next].classList.add("selected");
     items[next].setAttribute("aria-selected", "true");
-    items[next].scrollIntoView({ block: "nearest" });
+    if (reveal) items[next].scrollIntoView({ block: "nearest" });
     if (searchInput)
       searchInput.setAttribute("aria-activedescendant", items[next].id);
   }
