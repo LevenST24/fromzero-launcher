@@ -84,7 +84,10 @@ async function launcher(t, { delayScan = false, shortcut = {}, status = "已成�
     window.__TAURI__ = {
       core: { invoke, convertFileSrc: (path) => iconFiles[path] ?? null },
       window: { getCurrentWindow: () => ({ hide: () => invoke("hide") }) },
-      event: { listen: async (name, cb) => { listeners[name] = cb; } },
+      event: { listen: async (name, cb) => {
+        const other = listeners[name];
+        listeners[name] = other ? (event) => { other(event); cb(event); } : cb;
+      } },
     };
   }, [delayScan, shortcut]);
   // The first page also waits for Edge itself, which takes long on a busy machine.
@@ -919,6 +922,48 @@ test("refining a path keeps the rows until the new listing patches them", async 
   assert.equal(await page.evaluate(() => rows[0] === document.querySelector(".result-item")), true);
 });
 
+test("files that came or went while the launcher was hidden", async (t) => {
+  const { page, input, titles, calls, resolve } = await launcher(t);
+  const hideAndSummon = () => page.evaluate(() => {
+    document.hasFocus = () => false;
+    window.dispatchEvent(new Event("blur"));
+    delete document.hasFocus;
+    window.dispatchEvent(new Event("focus"));
+  });
+  await input.fill("notes");
+  await page.clock.runFor(180);
+  await resolve([file("a notes.txt"), file("b notes.txt")]);
+  await input.press("ArrowDown");
+  await hideAndSummon();
+  // The old list can be used meanwhile, and the selected file stays selected.
+  assert.deepEqual((await titles()).slice(0, 2), ["a notes.txt", "b notes.txt"]);
+  await resolve([file("a new notes.txt"), file("a notes.txt"), file("b notes.txt")]);
+  await page.locator(".result-title", { hasText: "a new notes.txt" }).waitFor();
+  assert.equal(await page.locator(".result-item.selected .result-title").textContent(), "b notes.txt");
+
+  // Without the selected file, the first is selected as in a new search.
+  await hideAndSummon();
+  await resolve([file("a new notes.txt"), file("a notes.txt")]);
+  await page.locator(".result-title", { hasText: "b notes.txt" }).waitFor({ state: "detached" });
+  assert.equal(await page.locator(".result-item.selected .result-title").textContent(), "a new notes.txt");
+
+  // Left again before the answer, nothing is lost, and a late answer from a
+  // stopped search is not shown.
+  await hideAndSummon();
+  await page.waitForFunction(() => pending.length === 1);
+  await hideAndSummon();
+  await page.waitForFunction(() => pending.length === 2);
+  await resolve([]);
+  assert.deepEqual((await titles()).slice(0, 2), ["a new notes.txt", "a notes.txt"]);
+  await resolve([file("a new notes.txt"), file("a notes.txt")]);
+
+  // Apps alone need no look at the disk.
+  await input.fill("w");
+  const asked = (await calls("search_files")).length;
+  await hideAndSummon();
+  assert.equal((await calls("search_files")).length, asked);
+});
+
 test("a folder with too many files says how many are missing", async (t) => {
   const { page, input, titles, calls, resolve } = await launcher(t);
   await input.fill("C:\\Big\\");
@@ -932,7 +977,7 @@ test("a folder with too many files says how many are missing", async (t) => {
   assert.deepEqual(await calls("open_folder"), [{ cmd: "open_folder", path: "C:\\Big\\" }]);
 });
 
-test("hiding keeps a finished list, so summoning again repaints and asks for nothing", async (t) => {
+test("hiding keeps a finished list; summoning again repaints nothing if no file changed", async (t) => {
   const { page, input, calls, resolve } = await launcher(t);
   await input.fill("wx");
   await page.clock.runFor(180);
@@ -952,9 +997,12 @@ test("hiding keeps a finished list, so summoning again repaints and asks for not
     delete document.hasFocus;
     window.dispatchEvent(new Event("focus"));
   });
+  await page.waitForFunction(() => pending.length === 2);
+  await resolve([]);
+  await resolve([file("wx.txt")]);
   assert.equal(await page.evaluate(() => mutations), 0);
   assert.equal((await calls("search_apps")).length, 1);
-  assert.equal((await calls("search_files")).length, 1);
+  assert.equal((await calls("search_files")).length, 3);
   await input.press("ArrowDown");
   await input.press("Enter");
   assert.equal((await calls("launch_app"))[0].path, "微信助手.lnk");
