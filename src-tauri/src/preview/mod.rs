@@ -245,6 +245,16 @@ pub fn build_preview(
         return Ok(preview_folder(path, modified, is_hidden));
     }
 
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Only in the cloud (OneDrive): a glance must not download it.
+        const RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
+        if metadata.file_attributes() & RECALL_ON_DATA_ACCESS != 0 {
+            return Ok(ok("binary", String::new(), size, modified));
+        }
+    }
+
     let ext = path
         .extension()
         .map(|e| e.to_string_lossy().to_lowercase())
