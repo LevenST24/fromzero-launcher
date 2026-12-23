@@ -369,7 +369,8 @@ fn shell_open(target: &str, directory: Option<&std::path::Path>) -> Result<(), S
 pub async fn launch_app(path: String, state: State<'_, AppState>) -> Result<(), String> {
     let path = clean_path_str(path);
     let path_buf = std::path::PathBuf::from(&path);
-    if !indexer::is_packaged(&path) && !path_buf.exists() {
+    let is_file = !indexer::is_packaged(&path) && !crate::libraries::is_link(&path);
+    if is_file && !path_buf.exists() {
         return Err("找不到这个程序，可能已经卸载".to_string());
     }
 

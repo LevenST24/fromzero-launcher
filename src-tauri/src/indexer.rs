@@ -1,3 +1,4 @@
+use crate::libraries::{is_link, Game};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
@@ -280,15 +281,54 @@ pub fn scan_start_menu(app_handle: &AppHandle) -> Result<Vec<AppItem>, String> {
     Ok(apps)
 }
 
-/// After a new look at the Start Menu alone: the portable programs found
-/// before, unless the Start Menu has them now.
+/// What the game stores' own shortcuts among `apps` open.
+fn shortcut_links(apps: &[AppItem]) -> HashSet<String> {
+    apps.iter()
+        .filter(|app| is_url_file(Path::new(&app.path)))
+        .filter_map(|app| url_file_value(Path::new(&app.path), "URL"))
+        .collect()
+}
+
+/// Adds the `games` that have no shortcut. The programs of all of them count as
+/// `seen`, so that the drive walk does not list a game a second time.
+fn add_games(
+    apps: &mut Vec<AppItem>,
+    games: Vec<Game>,
+    seen: &mut HashSet<String>,
+    icons_dir: &Path,
+) {
+    let links = shortcut_links(apps);
+    // Some games share a folder, like those of Half-Life 2.
+    let mut programs = HashSet::new();
+    for game in games {
+        let mut state = ScanState::new(icons_dir, HashSet::new());
+        let library = game.folder.parent().unwrap_or(&game.folder);
+        state.detect(&game.folder, 0, library);
+        let listed = links.contains(&game.link) || !state.seen.is_disjoint(seen);
+        if !listed {
+            let folder = || game.folder.to_string_lossy().into_owned();
+            let program = state.apps.into_iter().next();
+            let target = program.map_or_else(folder, |app| app.target);
+            apps.push(make_app_item(game.name, game.link, target, icons_dir));
+        }
+        programs.extend(state.seen);
+    }
+    seen.extend(programs);
+}
+
+/// After a new look at the Start Menu alone: the games and portable programs
+/// found before, unless the Start Menu has them now.
 pub fn keep_libraries(apps: &mut Vec<AppItem>, previous: &[AppItem]) {
     let known: HashSet<String> = apps.iter().map(|a| a.target.to_lowercase()).collect();
+    let links = shortcut_links(apps);
     apps.extend(
         previous
             .iter()
             // Found by the drive walk: the program itself, not a shortcut.
-            .filter(|a| a.path == a.target && a.path.to_lowercase().ends_with(".exe"))
+            .filter(|a| {
+                a.path == a.target && a.path.to_lowercase().ends_with(".exe")
+                    || is_link(&a.path) && !links.contains(&a.path)
+            })
             .filter(|a| !known.contains(&a.target.to_lowercase()))
             .cloned(),
     );
@@ -793,7 +833,8 @@ pub fn scan_libraries(app_handle: &AppHandle, apps: &mut Vec<AppItem>) {
 
     // Seed dedup with Start Menu targets so a game already pinned there isn't
     // duplicated by the drive walk.
-    let seen: HashSet<String> = apps.iter().map(|a| a.target.to_lowercase()).collect();
+    let mut seen: HashSet<String> = apps.iter().map(|a| a.target.to_lowercase()).collect();
+    add_games(apps, crate::libraries::installed(), &mut seen, &icons_dir);
     let mut state = ScanState::new(&icons_dir, seen);
 
     state.auto_scan();
@@ -989,6 +1030,90 @@ mod tests {
         assert!(url_shortcut(&web).is_none());
         assert!(url_shortcut(&empty).is_none());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_steam_game_is_listed_once_and_started_by_steam() {
+        let top = std::env::temp_dir().join(format!("fz-games-{}", std::process::id()));
+        crate::libraries::tests::install(
+            &top,
+            &[
+                ("Steam", 367520, "Hollow Knight", "Hollow Knight", 4),
+                ("Library", 620, "Portal 2", "Portal 2", 4),
+                ("Library", 2358720, "黑神话：悟空", "BlackMythWukong", 4),
+                ("Library", 380, "Half-Life 2: Episode One", "Half-Life 2", 4),
+                ("Library", 220, "Half-Life 2", "Half-Life 2", 4),
+                ("Library", 292030, "The Witcher 3", "Witcher3", 4),
+            ],
+        );
+        let file = |path: &str| {
+            let path = top.join(path.replace('/', std::path::MAIN_SEPARATOR_STR));
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, b"x").unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        file("Steam/steam.exe");
+        file("Steam/steamapps/common/Hollow Knight/hollow_knight.exe");
+        file("Library/steamapps/common/Portal 2/portal2.exe");
+        let b1 = file("Library/steamapps/common/BlackMythWukong/b1.exe");
+        let witcher = file("Library/steamapps/common/Witcher3/bin/x64/witcher3.exe");
+        file("Library/steamapps/common/Half-Life 2/hl2.exe");
+        // Not from Steam, but put there.
+        file("Library/steamapps/common/Copied/copied.exe");
+        let shortcut = file("Portal 2.url");
+        fs::write(
+            &shortcut,
+            "[InternetShortcut]\r\nURL=steam://rungameid/620\r\n",
+        )
+        .unwrap();
+        let start_menu = [
+            make_app_item("Portal 2".into(), shortcut.clone(), shortcut, &top),
+            make_app_item("巫师 3".into(), "witcher.lnk".into(), witcher, &top),
+        ];
+
+        let mut apps = start_menu.to_vec();
+        let mut seen = apps.iter().map(|a| a.target.to_lowercase()).collect();
+        let games = crate::libraries::steam_games(&top.join("Steam"));
+        add_games(&mut apps, games, &mut seen, &top);
+        let mut state = ScanState::new(&top, seen);
+        for folder in ["Steam", "Library"] {
+            state.detect(&top.join(folder), 0, &top.join(folder));
+        }
+        apps.extend(state.apps);
+        let mut names: Vec<_> = apps.iter().map(|a| a.name.as_str()).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "Copied",
+                "Half-Life 2",
+                "Half-Life 2: Episode One",
+                "Hollow Knight",
+                "Portal 2",
+                "Steam",
+                "巫师 3",
+                "黑神话：悟空"
+            ]
+        );
+        let wukong = apps.iter().find(|a| a.name == "黑神话：悟空").unwrap();
+        assert_eq!(wukong.path, "steam://rungameid/2358720");
+        assert_eq!((&wukong.target, wukong.program.as_str()), (&b1, "b1"));
+
+        // They stay when only the Start Menu is read again, until it has them.
+        let mut again = start_menu.to_vec();
+        keep_libraries(&mut again, &apps);
+        assert_eq!(again.len(), apps.len());
+        let shortcut = file("Hollow Knight.url");
+        fs::write(&shortcut, "URL=steam://rungameid/367520").unwrap();
+        let mut again = vec![make_app_item(
+            "空洞骑士".into(),
+            shortcut.clone(),
+            shortcut,
+            &top,
+        )];
+        keep_libraries(&mut again, &apps);
+        assert!(again.iter().all(|a| a.name != "Hollow Knight"));
+        fs::remove_dir_all(&top).unwrap();
     }
 
     #[test]

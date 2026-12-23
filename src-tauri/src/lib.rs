@@ -4,6 +4,7 @@ mod dwm;
 #[cfg(target_os = "windows")]
 mod idle;
 mod indexer;
+mod libraries;
 mod matching;
 #[cfg(target_os = "windows")]
 mod native_glass;
