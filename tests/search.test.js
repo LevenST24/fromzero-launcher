@@ -580,6 +580,22 @@ test("footer hints follow the selection", async (t) => {
   assert.match(await hints(), /系统命令/);
 });
 
+test("a file that does not open is reported until the user goes on", async (t) => {
+  const { page, input, resolve } = await launcher(t);
+  const footer = page.locator("#footer-status");
+  const before = await footer.textContent();
+  await page.evaluate(() => {
+    window.answers = { shift: () => Promise.reject("找不到文件") };
+  });
+  await input.fill("C:\\");
+  await page.clock.runFor(180);
+  await resolve([file("a.txt")]);
+  await input.press("Enter");
+  await footer.filter({ hasText: "没能打开：找不到文件" }).waitFor();
+  await input.fill("w");
+  assert.equal(await footer.textContent(), before);
+});
+
 test("the theme previews at once and cancelling restores it", async (t) => {
   const { page } = await launcher(t);
   const theme = () => page.locator("html").getAttribute("data-theme");

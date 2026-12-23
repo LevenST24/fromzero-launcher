@@ -240,6 +240,7 @@ export function suspendSearch() {
 }
 
 export function resumeSearch() {
+  clearProblem();
   if (!activeSearch && !state.isComposing && searchInput?.value.trim()) {
     handleSearch();
   }
@@ -370,6 +371,7 @@ export function handleSearch({ deferFiles = false } = {}) {
   const query = searchInput.value;
   // Some IMEs emit both compositionend and a final input for the same text.
   if (deferFiles && activeSearch?.query === query) return activeSearch.ready;
+  clearProblem();
   cancelSearch();
   state.selectedIndex = 0;
   state.filteredItems = [];
@@ -698,6 +700,28 @@ function askInRow(item, title, subtitle) {
   renderResults();
 }
 
+// A failed action takes the footer until the next input or until the launcher
+// is hidden; then what it covered comes back.
+let problem = null;
+
+function showProblem(text) {
+  if (!footerStatus) return;
+  clearProblem();
+  problem = { text, covered: footerStatus.textContent };
+  footerStatus.textContent = text;
+  footerStatus.title = text;
+}
+
+function clearProblem() {
+  if (!problem) return;
+  // News since then, such as a finished app scan, stays.
+  if (footerStatus.textContent === problem.text) {
+    footerStatus.textContent = problem.covered;
+  }
+  footerStatus.removeAttribute("title");
+  problem = null;
+}
+
 let executing = false;
 
 export async function executeItemAction(item) {
@@ -759,8 +783,7 @@ export async function executeItemAction(item) {
     handleSearch();
   } catch (error) {
     console.error("[FromZero] Action error:", error);
-    if (footerStatus)
-      footerStatus.textContent = `${APP_VERSION} · 执行失败: ${error}`;
+    showProblem(`${APP_VERSION} · 没能打开：${error}`);
   } finally {
     executing = false;
     if (launched) void bumpRecentApp(launched);
