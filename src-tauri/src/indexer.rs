@@ -282,11 +282,17 @@ fn program_name<'a>(path: &'a str, target: &'a str) -> &'a str {
     }
 }
 
-/// Build an AppItem, deriving the cached icon path from `path` (its FNV hash).
+/// Build an AppItem, deriving the cached icon path from `path` and from when
+/// its files were changed: a new version may bring a new icon.
 /// Shared by every scan source. `icons_dir` must already exist.
 fn make_app_item(name: String, path: String, target: String, icons_dir: &Path) -> AppItem {
+    let changed = |file: &str| fs::metadata(file).and_then(|m| m.modified()).ok();
+    let version = (!is_packaged(&path)).then(|| (changed(&path), changed(&target)));
     let icon_path = icons_dir
-        .join(format!("{:x}.png", get_path_hash(&path)))
+        .join(format!(
+            "{:x}.png",
+            get_path_hash(&format!("{path}{version:?}"))
+        ))
         .to_string_lossy()
         .into_owned();
     AppItem {
@@ -771,6 +777,24 @@ pub fn scan_libraries(app_handle: &AppHandle, apps: &mut Vec<AppItem>) {
     apps.extend(state.apps);
 }
 
+/// Removes the icons of earlier versions and of apps that are gone.
+pub fn remove_old_icons(app_handle: &AppHandle, apps: &[AppItem]) {
+    if let Ok(cache) = app_handle.path().app_cache_dir() {
+        remove_icons_except(&cache.join("icons"), apps);
+    }
+}
+
+fn remove_icons_except(dir: &Path, apps: &[AppItem]) {
+    let used: HashSet<_> = apps.iter().map(|app| Path::new(&app.icon_path)).collect();
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let file = entry.path();
+        // Another extension is an icon being written.
+        if file.extension().is_some_and(|e| e == "png") && !used.contains(file.as_path()) {
+            let _ = fs::remove_file(file);
+        }
+    }
+}
+
 struct IconExtractionItem {
     target: String,
     icon_path: String,
@@ -802,14 +826,24 @@ pub fn trigger_icon_extraction(app_handle: AppHandle, apps: Arc<[AppItem]>, star
         let recent = crate::settings::load_settings(&app_handle).recent_apps;
         #[cfg(target_os = "windows")]
         let com = crate::shell::ComApartment::enter();
+        #[cfg(target_os = "windows")]
+        let mut reader = crate::shell::ShortcutReader::new().ok();
         for item in missing_icons(apps.get(start..).unwrap_or_default(), &recent) {
             #[cfg(target_os = "windows")]
             let png = Path::new(&item.icon_path);
             #[cfg(target_os = "windows")]
-            match if is_packaged(&item.path) {
-                crate::shell::save_packaged_icon(&com, &item.path, png)
-            } else {
-                crate::shell::save_icon(&com, &icon_file(&item.target), png)
+            let (path, target) = (Path::new(&item.path), Path::new(&item.target));
+            #[cfg(target_os = "windows")]
+            let is_lnk = path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
+            #[cfg(target_os = "windows")]
+            match match &mut reader {
+                _ if is_packaged(&item.path) => {
+                    crate::shell::save_shell_icon(&com, &item.path, png)
+                }
+                Some(reader) if is_lnk => reader.save_icon(path, target, png),
+                _ => crate::shell::save_icon(&com, &icon_file(&item.target), png),
             } {
                 Ok(()) => {
                     let _ = app_handle.emit("icon-ready", &item.path);
@@ -851,6 +885,29 @@ mod tests {
             .collect();
         fs::remove_dir_all(&dir).unwrap();
         assert_eq!(paths, ["c", "a", "b"]);
+    }
+
+    #[test]
+    fn a_changed_program_gets_a_new_icon_and_the_old_one_goes() {
+        let dir = std::env::temp_dir().join(format!("fz-new-icon-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("app.exe");
+        fs::write(&exe, b"1").unwrap();
+        let exe_path = exe.to_string_lossy().into_owned();
+        let item = || make_app_item("App".into(), "a.lnk".into(), exe_path.clone(), &dir);
+        let old = item();
+        assert_eq!(old, item());
+        fs::write(&old.icon_path, b"x").unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        let file = fs::File::options().write(true).open(&exe).unwrap();
+        file.set_modified(later).unwrap();
+        let new = item();
+        assert_ne!(new.icon_path, old.icon_path);
+        fs::write(&new.icon_path, b"x").unwrap();
+        remove_icons_except(&dir, std::slice::from_ref(&new));
+        assert!(!Path::new(&old.icon_path).exists());
+        assert!(Path::new(&new.icon_path).exists() && exe.exists());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
