@@ -314,7 +314,7 @@ pub fn moved_to<'a>(old: &str, apps: &'a [AppItem]) -> Option<&'a str> {
     }
     // The numbers of a link or a packaged app are no version.
     let is_file = |path: &str| path.get(1..3) == Some(":\\");
-    if !is_file(old) || Path::new(old).exists() {
+    if !is_file(old) || on_network(old) || Path::new(old).exists() {
         return None;
     }
     let name = without_version(old);
