@@ -692,7 +692,7 @@ test("a late icon replaces the placeholder in a kept row and on the home page", 
   });
   await placeholder(".recent-icon").waitFor();
   await input.fill("wx");
-  await placeholder(".result-icon").waitFor();
+  await placeholder('.result-icon[data-app-path="微信.lnk"]').waitFor();
   await page.evaluate(() => { window.row = document.querySelector(".result-item"); });
   await input.fill("w");
   assert.equal(await placeholder('.result-icon[data-app-path="微信.lnk"]').count(), 1);
