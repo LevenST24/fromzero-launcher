@@ -4,6 +4,7 @@ mod dwm;
 #[cfg(target_os = "windows")]
 mod idle;
 mod indexer;
+mod matching;
 #[cfg(target_os = "windows")]
 mod native_glass;
 mod preview;
@@ -11,6 +12,7 @@ mod settings;
 mod shared_frame;
 #[cfg(target_os = "windows")]
 mod shell;
+mod usage;
 
 use crate::commands::AppState;
 use std::sync::Mutex;
@@ -163,6 +165,7 @@ pub fn run() {
         })
         .manage(AppState {
             apps: Mutex::default(),
+            usage: Mutex::default(),
             refresh_lock: Mutex::new(()),
             search_epoch: Default::default(),
             settings_lock: Mutex::new(()),
@@ -227,6 +230,8 @@ pub fn run() {
                 settings.glass_settings.glass_fps as u32,
                 std::sync::atomic::Ordering::Relaxed,
             );
+
+            *app.state::<AppState>().usage.lock().unwrap() = usage::Usage::load(app.handle());
 
             // 1.5. Clear old low-res icon cache to force extraction of high-res icons
             let cache_dir = app.path().app_cache_dir().unwrap_or_default();

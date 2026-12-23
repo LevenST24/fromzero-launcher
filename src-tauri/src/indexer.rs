@@ -1,4 +1,3 @@
-use pinyin::ToPinyin;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
@@ -13,8 +12,6 @@ pub struct AppItem {
     pub name: String,
     pub path: String,
     pub target: String,
-    pub pinyin_initials: String,
-    pub pinyin_full: String,
     pub icon_path: String,
 }
 
@@ -26,24 +23,6 @@ struct Shortcut {
     arguments: String,
 }
 
-pub fn get_pinyin(text: &str) -> (String, String) {
-    let mut initials = String::with_capacity(text.len());
-    let mut full = String::with_capacity(text.len());
-    for c in text.chars() {
-        if let Some(py) = c.to_pinyin() {
-            let plain = py.plain();
-            if let Some(first_char) = plain.chars().next() {
-                initials.push(first_char);
-            }
-            full.push_str(plain);
-        } else {
-            let lower = c.to_ascii_lowercase();
-            initials.push(lower);
-            full.push(lower);
-        }
-    }
-    (initials, full)
-}
 pub fn load_apps_cache(app_handle: &AppHandle) -> Option<Vec<AppItem>> {
     let cache_dir = app_handle.path().app_cache_dir().ok()?;
     let cache_path = cache_dir.join("apps_cache.json");
@@ -198,21 +177,17 @@ fn get_path_hash(input: &str) -> u64 {
     hash
 }
 
-/// Build an AppItem, deriving the cached icon path from `path` (its FNV hash)
-/// and pinyin keys from `name`. Shared by every scan source. `icons_dir` must
-/// already exist.
+/// Build an AppItem, deriving the cached icon path from `path` (its FNV hash).
+/// Shared by every scan source. `icons_dir` must already exist.
 fn make_app_item(name: String, path: String, target: String, icons_dir: &Path) -> AppItem {
     let icon_path = icons_dir
         .join(format!("{:x}.png", get_path_hash(&path)))
         .to_string_lossy()
         .into_owned();
-    let (initials, full) = get_pinyin(&name);
     AppItem {
         name,
         path,
         target,
-        pinyin_initials: initials,
-        pinyin_full: full,
         icon_path,
     }
 }
@@ -714,7 +689,6 @@ mod tests {
             apps.iter().map(|a| a.path.as_str()).collect::<Vec<_>>(),
             ["a", "c"]
         );
-        assert_eq!(apps[0].pinyin_initials, "wx");
     }
 
     #[test]
@@ -733,34 +707,6 @@ mod tests {
             .map(|p| p.file_name().unwrap().to_str().unwrap())
             .collect();
         assert_eq!(names, ["z.lnk", "one.LNK", "deep.lnk"]);
-    }
-
-    #[test]
-    fn test_get_pinyin_chinese() {
-        let (initials, full) = get_pinyin("微信");
-        assert_eq!(initials, "wx");
-        assert_eq!(full, "weixin");
-    }
-
-    #[test]
-    fn test_get_pinyin_english() {
-        let (initials, full) = get_pinyin("Chrome");
-        assert_eq!(initials, "chrome");
-        assert_eq!(full, "chrome");
-    }
-
-    #[test]
-    fn test_get_pinyin_mixed() {
-        let (initials, full) = get_pinyin("微信WeChat");
-        assert_eq!(initials, "wxwechat");
-        assert_eq!(full, "weixinwechat");
-    }
-
-    #[test]
-    fn test_get_pinyin_empty() {
-        let (initials, full) = get_pinyin("");
-        assert_eq!(initials, "");
-        assert_eq!(full, "");
     }
 
     #[test]
