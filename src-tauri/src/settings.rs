@@ -281,6 +281,13 @@ fn parse_settings(content: &str) -> (Settings, bool) {
     (settings, false)
 }
 
+/// None unless the file can be read as a whole.
+pub fn load_intact(app_handle: &AppHandle) -> Option<Settings> {
+    let content = fs::read(get_settings_path(app_handle)?).ok()?;
+    let (settings, complete) = parse_settings(&String::from_utf8_lossy(&content));
+    complete.then_some(settings)
+}
+
 pub fn load_settings(app_handle: &AppHandle) -> Settings {
     let Some(path) = get_settings_path(app_handle) else {
         return Settings::default();

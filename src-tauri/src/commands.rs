@@ -143,7 +143,7 @@ pub fn update_settings(
     let _guard = state.settings_lock.lock().map_err(|e| e.to_string())?;
 
     let file = settings::load_settings(&app_handle);
-    let old_settings = old_settings.unwrap_or_else(|| file.clone());
+    let old_settings = old_settings.unwrap_or(file);
 
     if old_settings.autostart != settings.autostart {
         eprintln!(
@@ -174,7 +174,10 @@ pub fn update_settings(
         }
     }
 
-    settings.keep_from_file(file);
+    // With a slip in the file, the window's copies are the better ones.
+    if let Some(file) = settings::load_intact(&app_handle) {
+        settings.keep_from_file(file);
+    }
     settings::save_settings(&app_handle, &settings)?;
 
     if old_settings.custom_app_dirs != settings.custom_app_dirs {
