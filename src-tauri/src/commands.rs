@@ -1355,8 +1355,8 @@ pub fn forget_files(app: &AppHandle) {
     *walks = Default::default();
 }
 
-/// Desktop, Documents, Downloads and Pictures, where Windows has them now:
-/// OneDrive's backup and the user can move them.
+/// Desktop, Documents, Downloads, Pictures, Music and Videos, where Windows has
+/// them now: OneDrive's backup and the user can move them.
 fn user_folders(app: &AppHandle) -> Vec<std::path::PathBuf> {
     let paths = app.path();
     [
@@ -1364,6 +1364,8 @@ fn user_folders(app: &AppHandle) -> Vec<std::path::PathBuf> {
         paths.document_dir(),
         paths.download_dir(),
         paths.picture_dir(),
+        paths.audio_dir(),
+        paths.video_dir(),
     ]
     .into_iter()
     .flatten()
