@@ -671,6 +671,13 @@ void over(inout float3 P, inout float A, float3 c, float a)
     A = a + A * (1.0 - a);
 }
 
+// Coverage of a tinted sheet that covers a seen through all of it, seen
+// through the fraction t of its thickness instead (Beer and Lambert).
+float thinned(float a, float t)
+{
+    return 1.0 - pow(max(1.0 - a, 1e-6), t);
+}
+
 // What the eye sees through a curved rim at distance d inside its edge
 // (outward normal n, band W, thickness T, air gap G): the desktop refracted
 // by rimShift with one index per colour channel (the dispersion), filtered
@@ -889,10 +896,29 @@ float4 PSMain(VSOut i) : SV_Target
         else
             liftA = max(liftA, saturate((gToneLight - lv.y) / max(1.0 - lv.y, 1e-3)) * gAdapt);
     }
+    // The tone is a tinted sheet: light that crosses less of it is toned
+    // less (Beer and Lambert). The sheet rounds off over the outer 12 px of
+    // the rim, to about a third of its tone, so the toning thins out there:
+    // over bright content the dark theme's rim reads a little lighter, over
+    // dark content the light theme's a little darker, and the rim shows its
+    // rounding even over a plain backdrop. The outermost 1-2 px, the polished
+    // wall seen through the sheet edge-on, keep the full tone: the outline
+    // stays crisp. No text of the page comes this close to the edge.
+    float tintA = saturate(gTint) * 0.4;
+    float WC = min(W, 12.0 * gPx);
+    [branch] if (gBevel < 0.5 && d < WC)
+    {
+        float sheet = lerp(0.3, 1.0, rimProfile(d, WC, 1.0, gProfP).x);
+        float wall = 1.0 - smoothstep(1.0 * gPx, 3.0 * gPx, d);
+        float thick = max(sheet, wall);
+        dimA = thinned(dimA, thick);
+        liftA = thinned(liftA, thick);
+        tintA = thinned(tintA, thick);
+    }
     over(P, A, float3(0, 0, 0), dimA);
     over(P, A, float3(1, 1, 1), liftA);
     float3 tintC = gDark > 0.5 ? float3(0.06, 0.11, 0.22) : float3(0.80, 0.89, 1.0);
-    over(P, A, tintC, saturate(gTint) * 0.4);
+    over(P, A, tintC, tintA);
 
     // ---- Lighting ----------------------------------------------------------
     float2 L2 = normalize(float2(-0.55, -0.85));   // key light, upper left
@@ -908,18 +934,26 @@ float4 PSMain(VSOut i) : SV_Target
     float3 env = lerp(float3(0.10, 0.11, 0.13), float3(0.95, 0.97, 1.0), sky);
     over(P, A, env, min(F * gFresnel * 0.9, 0.85));
 
-    // Thickness: the side facing away from the light reads slightly darker.
-    over(P, A, float3(0, 0, 0), 0.10 * bezelMask * max(-facing, 0.0) * gEdgeHL);
+    // The shading below ends 36 px past the rim; the face beyond skips it.
+    float inner = 0.0;
+    [branch] if (d < W + 36.0 * gPx)
+    {
+        // Thickness: the side facing away from the light reads slightly
+        // darker. Not in the light theme: its text is dark, and the footer's
+        // sits on the far side of the rim.
+        over(P, A, float3(0, 0, 0), 0.10 * bezelMask * max(-facing, 0.0) * gEdgeHL * gDark);
 
-    // Depth: light enters the slab through its lit side, so just inside the
-    // rim the face is a touch brighter there and a touch darker on the far
-    // side, fading out over ~20 px: the glass reads as a thick slab. (Less
-    // shade in the light theme, whose text is dark.)
-    float inner = gBevel < 0.5
-        ? smoothstep(0.35 * W, 0.95 * W, d) * exp(-max(d - 0.95 * W, 0.0) / (14.0 * gPx))
-          * (1.0 - smoothstep(W + 20.0 * gPx, W + 36.0 * gPx, d))
-        : 0.0;
-    over(P, A, float3(0, 0, 0), inner * max(-facing, 0.0) * 0.10 * gEdgeHL * lerp(0.55, 1.0, gDark));
+        // Depth: light enters the slab through its lit side, so just inside
+        // the rim the face is a touch brighter there and a touch darker on
+        // the far side, fading out over ~20 px: the glass reads as a thick
+        // slab. (Less shade in the light theme, whose text is dark, and there
+        // it starts further in, clear of the footer's text on the rim.)
+        inner = gBevel < 0.5
+            ? smoothstep(lerp(0.6, 0.35, gDark) * W, 0.95 * W, d) * exp(-max(d - 0.95 * W, 0.0) / (14.0 * gPx))
+              * (1.0 - smoothstep(W + 20.0 * gPx, W + 36.0 * gPx, d))
+            : 0.0;
+        over(P, A, float3(0, 0, 0), inner * max(-facing, 0.0) * 0.10 * gEdgeHL * lerp(0.55, 1.0, gDark));
+    }
 
     // Light the rim gathers from behind the glass: its inner glow takes the
     // colour of the content under the edge and is brighter over bright
@@ -956,28 +990,42 @@ float4 PSMain(VSOut i) : SV_Target
                  * gEdgeHL * 1.1;
     light += inner * pow(max(facing, 0.0), 1.5) * 0.05 * gEdgeHL;
 
-    // Highlights of the two lights on the curved rim: a tight one, and a
-    // broad gloss over the band that faces the key light.
-    float3 V = float3(0.0, 0.0, 1.0);
-    float3 H1 = normalize(normalize(float3(-0.45, -0.70, 0.55)) + V);
-    float3 H3 = normalize(normalize(float3(0.50, 0.65, 0.60)) + V);
-    float s0 = pow(max(dot(N, H1), 0.0), 10.0) * 0.12;
-    float s1 = pow(max(dot(N, H1), 0.0), 70.0);
-    float s2 = pow(max(dot(N, H3), 0.0), 40.0) * 0.35;
-    light += (s0 + s1 + s2) * gSpec * bezelMask;
+    // The rim's highlights (none reach past it: the face skips them).
+    [branch] if (d < W)
+    {
+        // A broad gloss over the band that faces the key light (a soft light
+        // seen in the gently curved part of the rim).
+        float3 V = float3(0.0, 0.0, 1.0);
+        float3 H1 = normalize(normalize(float3(-0.45, -0.70, 0.55)) + V);
+        float s0 = pow(max(dot(N, H1), 0.0), 10.0) * 0.12;
+
+        // Specular streaks on the polished edge. Its rounded lip holds every
+        // tilt within a pixel or two, so the bright key light is mirrored
+        // there wherever the edge faces it: a crisp crescent round the corner
+        // that faces the light, fading along the edges next to it, as the
+        // edge turns away. Light that enters the glass and is reflected inside
+        // by the far wall leaves round the opposite corner, weaker and just
+        // inside the edge.
+        float nearLobe = pow(max(facing, 0.0), 8.0);
+        float farLobe = pow(max(-facing, 0.0), 8.0);
+        float core = exp(-d / (1.0 * gPx));
+        float halo = exp(-d / (3.5 * gPx));
+        float farBand = exp(-abs(d - 2.5 * gPx) / (1.5 * gPx));
+        float streak = (nearLobe * (core + 0.35 * halo) + 0.45 * farLobe * farBand) * 1.4;
+        light += (s0 + streak) * gSpec * bezelMask;
+    }
 
     // The search bar slab's own light: its polished edge line, brighter on
-    // the side facing the light, and a small highlight on its rim.
+    // the side facing the light, and the same streaks on its edge, smaller.
     if (dl < WL + 2.0 * gPx)
     {
         float fl = dot(nl, L2);
         float lineL = exp(-dl / gPx) * maskL
                     * (0.16 + 0.70 * pow(max(fl, 0.0), 2.0) + 0.45 * pow(max(-fl, 0.0), 2.0));
-        float slopeL = dl < WL ? min(rimProfile(dl, WL, TL, gProfP).y, 6.0) : 0.0;
-        float3 NL = normalize(float3(nl * slopeL, 1.0));
-        float specL = (pow(max(dot(NL, H1), 0.0), 60.0) + pow(max(dot(NL, H3), 0.0), 40.0) * 0.35)
-                    * (1.0 - smoothstep(0.0, 1.0, dl / WL)) * maskL;
-        light += lineL * gEdgeHL * 0.9 + specL * gSpec * 0.8;
+        float specL = (pow(max(fl, 0.0), 8.0) * (exp(-dl / gPx) + 0.35 * exp(-dl / (2.5 * gPx)))
+                     + 0.45 * pow(max(-fl, 0.0), 8.0) * exp(-abs(dl - 1.5 * gPx) / gPx))
+                    * (1.0 - smoothstep(0.0, 1.0, dl / (WL + 2.0 * gPx))) * maskL;
+        light += lineL * gEdgeHL * 0.9 + specL * gSpec * 1.1;
     }
 
     // Gentle top-down sheen across the face.
@@ -1896,17 +1944,83 @@ fn init_inner(hwnd: HWND, params: GlassParams) -> windows::core::Result<()> {
 /// Compiled shaders, kept for the life of the process: rebuilding the GPU
 /// objects after a device loss then needs no compiler.
 struct Code {
-    vs: Vec<u8>,
-    ps: Vec<u8>,
-    cmp: Vec<u8>,
-    tone: Vec<u8>,
+    vs: Bytes,
+    ps: Bytes,
+    cmp: Bytes,
+    tone: Bytes,
     /// MOTION_SHADER: coarse part and sum, fine part and sum, pick, gate.
-    motion: [Vec<u8>; 6],
+    motion: [Bytes; 6],
+    /// Compiled by build.rs, not here.
+    precompiled: bool,
 }
 
-static CODE: OnceLock<Code> = OnceLock::new();
+/// Shader code: build.rs's, in the program, or compiled here.
+type Bytes = std::borrow::Cow<'static, [u8]>;
 
+// What build.rs compiled: PRECOMPILED_FROM, the three sources above as it read
+// them from this file, and PRECOMPILED_CODE, the code of VSMain, PSMain,
+// PSCompare, PSTone and MOTION_SHADER's six entry points, in `Code`'s order;
+// None for both where the build could not compile them.
+include!(concat!(env!("OUT_DIR"), "/glass_shaders.rs"));
+
+/// The code build.rs compiled, if it compiled the very sources above (decided
+/// while this file compiles): then nothing is compiled at start, which took
+/// about half a second.
+static PRECOMPILED: Option<Code> = match (PRECOMPILED_FROM, PRECOMPILED_CODE) {
+    (Some([shader, motion, compare]), Some([vs, ps, cmp, tone, m0, m1, m2, m3, m4, m5]))
+        if same(shader, SHADER) && same(motion, MOTION_SHADER) && same(compare, COMPARE_SHADER) =>
+    {
+        Some(Code {
+            vs: Bytes::Borrowed(vs),
+            ps: Bytes::Borrowed(ps),
+            cmp: Bytes::Borrowed(cmp),
+            tone: Bytes::Borrowed(tone),
+            motion: [
+                Bytes::Borrowed(m0),
+                Bytes::Borrowed(m1),
+                Bytes::Borrowed(m2),
+                Bytes::Borrowed(m3),
+                Bytes::Borrowed(m4),
+                Bytes::Borrowed(m5),
+            ],
+            precompiled: true,
+        })
+    }
+    _ => None,
+};
+
+/// `a == b`, for constants.
+const fn same(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// The shaders compiled here (`compiled`).
+static CODE: OnceLock<Code> = OnceLock::new();
+/// Set once the driver refused the precompiled code (never seen): the code
+/// compiled here is used from then on.
+static REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The shader code: build.rs's, else `compiled`.
 fn code() -> windows::core::Result<&'static Code> {
+    match &PRECOMPILED {
+        Some(c) if !REFUSED.load(Ordering::Relaxed) => Ok(c),
+        _ => compiled(),
+    }
+}
+
+/// The shaders compiled here, once.
+fn compiled() -> windows::core::Result<&'static Code> {
     if let Some(c) = CODE.get() {
         return Ok(c);
     }
@@ -1929,9 +2043,13 @@ fn code() -> windows::core::Result<&'static Code> {
             motion(c"PSPick")?,
             motion(c"PSGate")?,
         ],
+        precompiled: false,
     };
     Ok(CODE.get_or_init(|| c))
 }
+
+#[cfg(test)]
+mod precompiled_check;
 
 impl Gpu {
     /// Every GPU object of the glass, on the adapter that drives the window's
@@ -1939,6 +2057,38 @@ impl Gpu {
     /// hybrid-GPU laptops): the device, shaders and small targets, and the
     /// DirectComposition visual under the window's content.
     fn new(hwnd: HWND, lost: HANDLE, done: HANDLE) -> windows::core::Result<Self> {
+        Self::with_code(hwnd, lost, done, code()?)
+    }
+
+    /// `new`, with this shader code. Should the driver refuse code build.rs
+    /// compiled (never seen), the shaders compiled here, as before, are the
+    /// fallback, from then on.
+    fn with_code(
+        hwnd: HWND,
+        lost: HANDLE,
+        done: HANDLE,
+        code: &Code,
+    ) -> windows::core::Result<Self> {
+        let refused = std::cell::Cell::new(false);
+        match Self::create(hwnd, lost, done, code, &refused) {
+            Err(e) if code.precompiled && refused.get() => {
+                eprintln!("[FromZero] Glass: precompiled shaders refused ({e}), compiling them");
+                REFUSED.store(true, Ordering::Relaxed);
+                Self::create(hwnd, lost, done, compiled()?, &refused)
+            }
+            gpu => gpu,
+        }
+    }
+
+    /// `with_code` without the fallback; `refused` is set when the driver
+    /// refuses a shader's code.
+    fn create(
+        hwnd: HWND,
+        lost: HANDLE,
+        done: HANDLE,
+        code: &Code,
+        refused: &std::cell::Cell<bool>,
+    ) -> windows::core::Result<Self> {
         let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
         let factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }.ok();
         let adapter = factory
@@ -1951,11 +2101,11 @@ impl Gpu {
             }
         }
 
-        let code = code()?;
         let fail = || windows::core::Error::from(windows::Win32::Foundation::E_FAIL);
         let pixel_shader = |code: &[u8]| -> windows::core::Result<ID3D11PixelShader> {
             let mut ps = None;
-            unsafe { device.CreatePixelShader(code, None, Some(&mut ps))? };
+            unsafe { device.CreatePixelShader(code, None, Some(&mut ps)) }
+                .inspect_err(|_| refused.set(true))?;
             ps.ok_or_else(fail)
         };
         let [coarse_part, coarse_sum, fine_part, fine_sum, pick, gate] = &code.motion;
@@ -2005,7 +2155,9 @@ impl Gpu {
         let mut vs = None;
         let mut query = None;
         unsafe {
-            device.CreateVertexShader(&code.vs, None, Some(&mut vs))?;
+            device
+                .CreateVertexShader(&code.vs, None, Some(&mut vs))
+                .inspect_err(|_| refused.set(true))?;
             let q = D3D11_QUERY_DESC {
                 Query: D3D11_QUERY_OCCLUSION,
                 MiscFlags: 0,
@@ -2239,7 +2391,7 @@ fn adapter_luid(adapter: &IDXGIAdapter) -> Option<LUID> {
     unsafe { adapter.GetDesc() }.ok().map(|d| d.AdapterLuid)
 }
 
-fn compile(src: &str, entry: PCSTR, target: PCSTR) -> windows::core::Result<Vec<u8>> {
+fn compile(src: &str, entry: PCSTR, target: PCSTR) -> windows::core::Result<Bytes> {
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     let result = unsafe {
@@ -2267,7 +2419,7 @@ fn compile(src: &str, entry: PCSTR, target: PCSTR) -> windows::core::Result<Vec<
     }
     let code =
         code.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
-    Ok(unsafe { blob_bytes(&code) })
+    Ok(Bytes::Owned(unsafe { blob_bytes(&code) }))
 }
 
 unsafe fn blob_bytes(blob: &ID3DBlob) -> Vec<u8> {
