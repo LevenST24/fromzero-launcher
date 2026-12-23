@@ -422,17 +422,25 @@ fn remove_dwm_border(window: &WebviewWindow) {
     }
 }
 
+/// Leaves the launcher out of pictures of the screen, so that the glass does
+/// not see itself. Before Windows 11 this holds only until the window is
+/// hidden: shown again, it is a black area in them (seen on Server 2022).
+/// Setting it anew before it is shown helps, if it was off in between.
 #[cfg(target_os = "windows")]
 fn exclude_from_capture(window: &WebviewWindow) {
     use std::ffi::c_void;
     extern "system" {
         fn SetWindowDisplayAffinity(hwnd: *mut c_void, affinity: u32) -> i32;
     }
+    const WDA_NONE: u32 = 0;
     const WDA_EXCLUDEFROMCAPTURE: u32 = 0x11;
     if let Ok(hwnd) = window.hwnd() {
         // SAFETY: hwnd is a valid window handle obtained from Tauri's WebviewWindow.
-        // SetWindowDisplayAffinity is safe to call with WDA_EXCLUDEFROMCAPTURE on any valid HWND.
-        let result = unsafe { SetWindowDisplayAffinity(hwnd.0, WDA_EXCLUDEFROMCAPTURE) };
+        // SetWindowDisplayAffinity is safe to call with these values on any valid HWND.
+        let result = unsafe {
+            SetWindowDisplayAffinity(hwnd.0, WDA_NONE);
+            SetWindowDisplayAffinity(hwnd.0, WDA_EXCLUDEFROMCAPTURE)
+        };
         if result == 0 {
             eprintln!("[FromZero] Warning: SetWindowDisplayAffinity failed");
         }
