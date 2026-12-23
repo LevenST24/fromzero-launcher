@@ -1086,6 +1086,7 @@ dependencies = [
 name = "fromzero-launcher"
 version = "0.4.0"
 dependencies = [
+ "flate2",
  "open",
  "pinyin",
  "png 0.18.1",

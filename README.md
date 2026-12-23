@@ -28,7 +28,7 @@ Windows 10/11 上的启动器：按 `Ctrl+Alt+Space` 呼出，输入几个字就
 |---|---|
 | 图片、PDF、音频、视频 | 直接查看或播放，能播放的格式取决于系统 |
 | Word、PowerPoint、Excel | 文字内容；Excel 显示第一张表的前 40 行、12 列 |
-| 压缩包（zip、7z、tar、gz） | 里面的文件列表 |
+| 压缩包（zip、rar、7z、tar、tar.gz） | 里面的文件列表 |
 | 代码和文本 | 前 40 行，支持 UTF-8、UTF-16 和 GBK |
 | 文件夹 | 前 20 项 |
 

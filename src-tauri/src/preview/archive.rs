@@ -1,16 +1,18 @@
 //! List archive contents for the preview panel (no full extract).
 //!
 //! ZIP/7z only need the central directory / header — multi‑GB packs are fine.
-//! We never decompress member payloads for preview.
+//! We never decompress member payloads for preview, except to step over them
+//! in a .tar.gz.
 
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufReader, Read};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 /// How many member paths to show in the panel (not a size limit on the archive).
 const MAX_ENTRIES_LIST: usize = 60;
-/// TAR must walk headers sequentially; stop after this many headers so huge
-/// tarballs don't freeze the UI (we still show "at least N items").
-const MAX_TAR_SCAN: usize = 500;
+/// TAR and RAR have no table of contents: their headers sit between the files.
+/// Stop looking after this long (we still show "at least N items").
+const SCAN_TIME: Duration = Duration::from_millis(400);
 
 fn format_size(bytes: u64) -> String {
     if bytes == 0 {
@@ -158,8 +160,7 @@ pub fn preview_7z(path: &Path) -> Result<String, String> {
     ))
 }
 
-/// Gzip single-file: show compressed size + tip (no multi-member listing).
-pub fn preview_gzip_hint(path: &Path, size: u64) -> String {
+fn preview_gzip_hint(path: &Path, size: u64) -> String {
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -171,87 +172,392 @@ pub fn preview_gzip_hint(path: &Path, size: u64) -> String {
     )
 }
 
-/// Best-effort TAR listing (uncompressed .tar only).
-/// Sequential scan; capped at MAX_TAR_SCAN headers so multi‑GB tars stay responsive.
-pub fn preview_tar(path: &Path) -> Result<String, String> {
-    let meta = std::fs::metadata(path).map_err(|e| format!("无法读取元数据: {}", e))?;
-    let archive_bytes = meta.len();
+/// What a walk through the headers of a TAR or RAR found.
+struct Scan {
+    until: Instant,
+    /// Folders first, then by name; only the first MAX_ENTRIES_LIST found.
+    entries: Vec<(bool, String, u64)>,
+    total: usize,
+    complete: bool,
+}
 
-    // Minimal USTAR tar listing without extra crate:
-    // 512-byte headers, name at 0..100, size octal at 124..136, typeflag at 156.
-    let mut file = std::fs::File::open(path).map_err(|e| format!("无法打开文件: {}", e))?;
-    let mut entries: Vec<(bool, String, u64)> = Vec::new();
-    let mut total = 0usize;
-    let mut truncated_scan = false;
-    let mut header = [0u8; 512];
-
-    loop {
-        if total >= MAX_TAR_SCAN {
-            truncated_scan = true;
-            break;
-        }
-        if file.read_exact(&mut header).is_err() {
-            break;
-        }
-        // End of archive: zero block
-        if header.iter().all(|&b| b == 0) {
-            break;
-        }
-        let name_raw = &header[0..100];
-        let name_end = name_raw.iter().position(|&b| b == 0).unwrap_or(100);
-        let name = String::from_utf8_lossy(&name_raw[..name_end])
-            .trim()
-            .replace('\\', "/");
-        if name.is_empty() {
-            break;
-        }
-        let size_raw = &header[124..136];
-        let size_str = String::from_utf8_lossy(size_raw)
-            .trim_matches(|c: char| c == '\0' || c.is_whitespace())
-            .to_string();
-        let size = u64::from_str_radix(size_str.trim_end_matches('\0').trim(), 8).unwrap_or(0);
-        let typeflag = header[156];
-        let is_dir = typeflag == b'5' || name.ends_with('/');
-
-        total += 1;
-        if entries.len() < MAX_ENTRIES_LIST {
-            entries.push((is_dir, name.trim_end_matches('/').to_string(), size));
-        }
-
-        // Skip file data (rounded up to 512)
-        let skip = size.div_ceil(512) * 512;
-        if skip > 0 {
-            file.seek(SeekFrom::Current(skip as i64))
-                .map_err(|e| format!("读取 tar 失败: {}", e))?;
+impl Scan {
+    fn new() -> Self {
+        Self {
+            until: Instant::now() + SCAN_TIME,
+            entries: Vec::new(),
+            total: 0,
+            complete: true,
         }
     }
 
-    if total == 0 {
+    fn add(&mut self, is_dir: bool, name: &str, size: u64) {
+        self.total += 1;
+        if self.entries.len() < MAX_ENTRIES_LIST {
+            let name = name.replace('\\', "/").trim_end_matches('/').to_string();
+            self.entries.push((is_dir, name, size));
+        }
+    }
+
+    /// False once the time is up; what follows stays uncounted.
+    fn go_on(&mut self) -> bool {
+        self.complete = Instant::now() < self.until;
+        self.complete
+    }
+
+    fn listing(mut self, label: &str, archive_bytes: u64) -> String {
+        self.entries.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
+        });
+        format_listing(
+            label,
+            archive_bytes,
+            self.total,
+            self.complete,
+            &self.entries,
+        )
+    }
+}
+
+/// Uncompressed .tar.
+pub fn preview_tar(path: &Path) -> Result<String, String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("无法打开文件: {}", e))?;
+    let size = file.metadata().map_or(0, |m| m.len());
+    let scan = scan_tar(BufReader::new(file), |file, n, _| {
+        file.seek_relative(n as i64).is_ok()
+    });
+    if scan.total == 0 {
         return Err("无法解析 TAR（可能是损坏或非标准格式）".to_string());
     }
-    entries.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
+    Ok(scan.listing("TAR 归档", size))
+}
+
+/// .tar.gz / .tgz list like a .tar; any other .gz is one packed file.
+pub fn list_tar_gz_or_hint(path: &Path, size: u64) -> String {
+    let Ok(file) = std::fs::File::open(path) else {
+        return preview_gzip_hint(path, size);
+    };
+    let unpacked = flate2::read::MultiGzDecoder::new(BufReader::new(file));
+    let scan = scan_tar(unpacked, |unpacked, mut n, until| {
+        let mut buf = [0; 64 * 1024];
+        while n > 0 && Instant::now() < until {
+            let want = n.min(buf.len() as u64) as usize;
+            if unpacked.read_exact(&mut buf[..want]).is_err() {
+                return false;
+            }
+            n -= want as u64;
+        }
+        true
     });
-    Ok(format_listing(
-        "TAR 归档",
-        archive_bytes,
-        total,
-        !truncated_scan,
-        &entries,
-    ))
+    if scan.total == 0 {
+        return preview_gzip_hint(path, size);
+    }
+    scan.listing("TAR.GZ 压缩包", size)
+}
+
+/// Walk the headers of a tar. `skip` steps over that many bytes, and may stop
+/// early when the time is up.
+fn scan_tar<R: Read>(mut tar: R, skip: impl Fn(&mut R, u64, Instant) -> bool) -> Scan {
+    /// Room for the longest path and then some; larger notes are skipped.
+    const MAX_NOTE: u64 = 64 * 1024;
+    let mut scan = Scan::new();
+    let mut header = [0u8; 512];
+    // Said by an entry of its own just before the file it is about.
+    let (mut long_name, mut long_size) = (None, None);
+
+    while scan.go_on() {
+        // Anything but a header, an end marker (zeros) included, ends the list.
+        if tar.read_exact(&mut header).is_err() || !is_tar_header(&header) {
+            break;
+        }
+        let size = long_size
+            .take()
+            .unwrap_or_else(|| tar_number(&header[124..136]));
+        let padding = size.next_multiple_of(512) - size;
+        match header[156] {
+            // The next file's name (GNU), or its attributes (POSIX).
+            kind @ (b'L' | b'x') if size <= MAX_NOTE => {
+                let mut note = vec![0; (size + padding) as usize];
+                if tar.read_exact(&mut note).is_err() {
+                    break;
+                }
+                note.truncate(size as usize);
+                if kind == b'L' {
+                    long_name = Some(tar_text(&note));
+                } else {
+                    for (key, value) in pax_records(&note) {
+                        match key {
+                            b"path" => long_name = Some(tar_text(value)),
+                            b"size" => {
+                                long_size =
+                                    std::str::from_utf8(value).ok().and_then(|v| v.parse().ok())
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                continue;
+            }
+            b'L' | b'K' | b'x' | b'g' => {}
+            kind => {
+                let name = long_name.take().unwrap_or_else(|| {
+                    let name = tar_text(&header[..100]);
+                    match tar_text(&header[345..500]) {
+                        // Only POSIX tars keep the start of the path there.
+                        folder if &header[257..263] == b"ustar\0" && !folder.is_empty() => {
+                            format!("{folder}/{name}")
+                        }
+                        _ => name,
+                    }
+                });
+                scan.add(kind == b'5' || name.ends_with('/'), &name, size);
+            }
+        }
+        if !skip(&mut tar, size.saturating_add(padding), scan.until) {
+            break;
+        }
+    }
+    scan
+}
+
+/// The header's own checksum: the sum of its bytes, its place taken as blanks.
+fn is_tar_header(header: &[u8; 512]) -> bool {
+    let sum = |bytes: &[u8]| bytes.iter().map(|&b| u64::from(b)).sum::<u64>();
+    let total = sum(&header[..148]) + 8 * u64::from(b' ') + sum(&header[156..]);
+    header[0] != 0 && tar_number(&header[148..156]) == total
+}
+
+/// Octal digits, or for sizes from 8 GB up a marked binary number.
+fn tar_number(field: &[u8]) -> u64 {
+    if field[0] & 0x80 != 0 {
+        return field[1..]
+            .iter()
+            .fold(0, |n, &b| n.wrapping_mul(256) + u64::from(b));
+    }
+    field
+        .iter()
+        .skip_while(|&&b| b == b' ')
+        .take_while(|b| (b'0'..=b'7').contains(b))
+        .fold(0, |n, &b| n * 8 + u64::from(b - b'0'))
+}
+
+fn tar_text(field: &[u8]) -> String {
+    let text = field.split(|&b| b == 0).next().unwrap_or_default();
+    super::decode_text(text, false).unwrap_or_default()
+}
+
+/// "30 path=folder/name.txt\n", one after the other.
+fn pax_records(mut note: &[u8]) -> Vec<(&[u8], &[u8])> {
+    let mut records = Vec::new();
+    while let Some(space) = note.iter().position(|&b| b == b' ') {
+        let len = std::str::from_utf8(&note[..space]).map(|n| n.parse::<usize>());
+        let Ok(Ok(len)) = len else { break };
+        let Some(record) = note.get(space + 1..len.saturating_sub(1)) else {
+            break;
+        };
+        if let Some(equals) = record.iter().position(|&b| b == b'=') {
+            records.push((&record[..equals], &record[equals + 1..]));
+        }
+        note = note.get(len..).unwrap_or_default();
+    }
+    records
+}
+
+/// RAR 5 and the older RAR 4 (WinRAR 4 and before).
+pub fn preview_rar(path: &Path) -> Result<String, String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("无法打开文件: {}", e))?;
+    let size = file.metadata().map_or(0, |m| m.len());
+    let mut rar = BufReader::new(file);
+    let mut scan = Scan::new();
+    let mut magic = [0; 7];
+    let found = match rar.read_exact(&mut magic).map(|()| &magic) {
+        Ok(b"Rar!\x1a\x07\x00") => scan_rar4(&mut rar, &mut scan),
+        Ok(b"Rar!\x1a\x07\x01") => {
+            let _ = rar.seek_relative(1);
+            scan_rar5(&mut rar, &mut scan)
+        }
+        _ => return Err("无法解析 RAR（可能已损坏）".to_string()),
+    };
+    match found {
+        // A damaged end still leaves the names before it.
+        Ok(()) | Err(RarStop::End) => Ok(scan.listing("RAR 压缩包", size)),
+        Err(RarStop::Locked) => Err("这个 RAR 的文件名也加密了，要输入密码才能看到".to_string()),
+    }
+}
+
+enum RarStop {
+    /// Nothing more to read, or nothing that makes sense.
+    End,
+    /// The headers themselves are encrypted.
+    Locked,
+}
+
+impl From<std::io::Error> for RarStop {
+    fn from(_: std::io::Error) -> Self {
+        Self::End
+    }
+}
+
+fn scan_rar4(rar: &mut BufReader<std::fs::File>, scan: &mut Scan) -> Result<(), RarStop> {
+    const MAIN: u8 = 0x73;
+    const FILE: u8 = 0x74;
+    const END: u8 = 0x7B;
+    while scan.go_on() {
+        // Checksum, kind, flags, size of this header.
+        let mut start = [0; 7];
+        rar.read_exact(&mut start)?;
+        let flags = u16::from_le_bytes([start[3], start[4]]);
+        let len = u16::from_le_bytes([start[5], start[6]]) as usize;
+        let mut rest = vec![0; len.checked_sub(7).ok_or(RarStop::End)?];
+        rar.read_exact(&mut rest)?;
+        let number = |at: usize, len: usize| {
+            let bytes = rest.get(at..at + len)?;
+            Some(bytes.iter().rev().fold(0, |n, &b| n << 8 | u64::from(b)))
+        };
+        let mut data = if flags & 0x8000 != 0 {
+            number(0, 4).ok_or(RarStop::End)?
+        } else {
+            0
+        };
+        match start[2] {
+            MAIN if flags & 0x80 != 0 => return Err(RarStop::Locked),
+            END => break,
+            FILE => {
+                let (mut size, mut name_at) = (number(4, 4).ok_or(RarStop::End)?, 25);
+                // Files from 4 GB up keep the rest of both sizes here.
+                if flags & 0x100 != 0 {
+                    data |= number(25, 4).ok_or(RarStop::End)? << 32;
+                    size |= number(29, 4).ok_or(RarStop::End)? << 32;
+                    name_at = 33;
+                }
+                let name_len = number(19, 2).ok_or(RarStop::End)? as usize;
+                let name = rest.get(name_at..name_at + name_len).ok_or(RarStop::End)?;
+                scan.add(flags & 0xE0 == 0xE0, &rar4_name(name, flags), size);
+            }
+            _ => {}
+        }
+        rar.seek_relative(data as i64)?;
+    }
+    Ok(())
+}
+
+/// Either plain (UTF-8 or the packer's own encoding), or that and, after a
+/// zero, how to turn it into UTF-16.
+fn rar4_name(field: &[u8], flags: u16) -> String {
+    let plain_end = field.iter().position(|&b| b == 0);
+    let Some(end) = plain_end.filter(|_| flags & 0x200 != 0) else {
+        return super::decode_text(field, false).unwrap_or_default();
+    };
+    let (plain, mut code) = (&field[..end], field[end + 1..].iter().copied());
+    let mut name: Vec<u16> = Vec::new();
+    let mut unpack = || -> Option<()> {
+        let high = u16::from(code.next()?) << 8;
+        loop {
+            // Four steps of two bits each.
+            let steps = code.next()?;
+            for shift in [6, 4, 2, 0] {
+                match steps >> shift & 3 {
+                    0 => name.push(code.next()?.into()),
+                    1 => name.push(high | u16::from(code.next()?)),
+                    2 => name.push(u16::from_le_bytes([code.next()?, code.next()?])),
+                    _ => {
+                        // A run copied from the plain name, shifted or not.
+                        let run = code.next()?;
+                        let (add, high) = if run & 0x80 != 0 {
+                            (code.next()?, high)
+                        } else {
+                            (0, 0)
+                        };
+                        for _ in 0..(run & 0x7F) + 2 {
+                            let byte = plain.get(name.len())?.wrapping_add(add);
+                            name.push(high | u16::from(byte));
+                        }
+                    }
+                }
+            }
+        }
+    };
+    unpack();
+    String::from_utf16_lossy(&name)
+}
+
+fn scan_rar5(rar: &mut BufReader<std::fs::File>, scan: &mut Scan) -> Result<(), RarStop> {
+    const FILE: u64 = 2;
+    const ENCRYPTED: u64 = 4;
+    const END: u64 = 5;
+    const MAX_HEADER: u64 = 2 * 1024 * 1024;
+    while scan.go_on() {
+        rar.seek_relative(4)?; // checksum
+        let len = rar_number(rar)?;
+        if len > MAX_HEADER {
+            break;
+        }
+        let mut header = vec![0; len as usize];
+        rar.read_exact(&mut header)?;
+        let mut header = header.as_slice();
+        let kind = rar_number(&mut header)?;
+        let flags = rar_number(&mut header)?;
+        if flags & 1 != 0 {
+            rar_number(&mut header)?; // size of the extras at the end
+        }
+        let data = if flags & 2 != 0 {
+            rar_number(&mut header)?
+        } else {
+            0
+        };
+        match kind {
+            ENCRYPTED => return Err(RarStop::Locked),
+            END => break,
+            FILE => {
+                let about = rar_number(&mut header)?;
+                let size = rar_number(&mut header)?;
+                rar_number(&mut header)?; // attributes
+                let fixed = if about & 2 != 0 { 4 } else { 0 } + if about & 4 != 0 { 4 } else { 0 };
+                header = header.get(fixed..).ok_or(RarStop::End)?; // time, checksum
+                rar_number(&mut header)?; // compression
+                rar_number(&mut header)?; // system it was made on
+                let name_len = rar_number(&mut header)? as usize;
+                let name = header.get(..name_len).ok_or(RarStop::End)?;
+                scan.add(about & 1 != 0, &String::from_utf8_lossy(name), size);
+            }
+            _ => {}
+        }
+        rar.seek_relative(data as i64)?;
+    }
+    Ok(())
+}
+
+/// Seven bits a byte, lowest first; the top bit says that more follow.
+fn rar_number(from: &mut impl Read) -> Result<u64, RarStop> {
+    let mut number = 0;
+    for shift in (0..64).step_by(7) {
+        let mut byte = [0];
+        from.read_exact(&mut byte)?;
+        number |= u64::from(byte[0] & 0x7F) << shift;
+        if byte[0] & 0x80 == 0 {
+            return Ok(number);
+        }
+    }
+    Err(RarStop::End)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn listing(label: &str, zip: &[u8]) -> String {
-        let path = std::env::temp_dir().join(format!("fz-{label}-{}.zip", std::process::id()));
-        std::fs::write(&path, zip).unwrap();
-        let text = preview_zip(&path).unwrap();
+    type Preview = fn(&Path) -> Result<String, String>;
+
+    fn preview_of(label: &str, preview: Preview, bytes: &[u8]) -> Result<String, String> {
+        let path = std::env::temp_dir().join(format!("fz-{label}-{}", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        let text = preview(&path);
         std::fs::remove_file(&path).unwrap();
         text
+    }
+
+    fn listing(label: &str, zip: &[u8]) -> String {
+        preview_of(label, preview_zip, zip).unwrap()
     }
 
     /// A zip with one stored file of one byte: its raw name and flag bits.
@@ -299,5 +605,139 @@ mod tests {
     fn gbk_names_are_readable() {
         let text = listing("gbk", &zip_with(b"\xCB\xB5\xC3\xF7.txt", 0));
         assert!(text.contains("📄 说明.txt"), "{text}");
+    }
+
+    /// One tar entry: its header, then its data up to the next full block.
+    fn tar_entry(name: &[u8], kind: u8, data: &[u8]) -> Vec<u8> {
+        let mut entry = vec![0; 512];
+        entry[..name.len()].copy_from_slice(name);
+        entry[124..135].copy_from_slice(format!("{:011o}", data.len()).as_bytes());
+        entry[156] = kind;
+        entry[257..263].copy_from_slice(b"ustar\0");
+        entry[148..156].fill(b' ');
+        let sum: u32 = entry.iter().map(|&b| u32::from(b)).sum();
+        entry[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
+        entry.extend(data);
+        entry.resize(entry.len().next_multiple_of(512), 0);
+        entry
+    }
+
+    /// A folder, and two files whose real names come in notes before them.
+    fn tar() -> Vec<u8> {
+        let long = "资料/".repeat(30) + "说明.txt";
+        let record = |n: usize| format!("{n} path=项目/总结.txt\n");
+        let pax = record(record(10).len());
+        [
+            tar_entry(b"src/", b'5', b""),
+            tar_entry(b"././@LongLink", b'L', (long + "\0").as_bytes()),
+            tar_entry(b"cut off", b'0', b"12345"),
+            tar_entry(b"PaxHeaders/x", b'x', pax.as_bytes()),
+            tar_entry(b"____", b'0', &[7; 3000]),
+            vec![0; 1024],
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn tars_show_whole_names() {
+        let text = preview_of("tar", preview_tar, &tar()).unwrap();
+        assert!(text.contains("共 3 项"), "{text}");
+        assert!(text.contains("📁 src\n"), "{text}");
+        assert!(text.contains("资料/说明.txt  (5 B)"), "{text}");
+        assert!(text.contains("📄 项目/总结.txt  (2.9 KB)"), "{text}");
+        assert!(preview_of("no-tar", preview_tar, &[b'a'; 2000]).is_err());
+    }
+
+    #[test]
+    fn packed_tars_list_their_files() {
+        use std::io::Write;
+        let gzip: Preview = |path| Ok(list_tar_gz_or_hint(path, 100));
+        let gz = |bytes: &[u8]| {
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), Default::default());
+            gz.write_all(bytes).unwrap();
+            gz.finish().unwrap()
+        };
+        let text = preview_of("tgz", gzip, &gz(&tar())).unwrap();
+        assert!(text.contains("TAR.GZ 压缩包 · 共 3 项"), "{text}");
+        let text = preview_of("log.gz", gzip, &gz(b"one line")).unwrap();
+        assert!(text.contains("单文件压缩"), "{text}");
+    }
+
+    fn rar4_block(kind: u8, flags: u16, rest: &[u8]) -> Vec<u8> {
+        let mut block = vec![0, 0, kind];
+        block.extend(flags.to_le_bytes());
+        block.extend((rest.len() as u16 + 7).to_le_bytes());
+        block.extend(rest);
+        block
+    }
+
+    fn rar4_file(flags: u16, name: &[u8], data: &[u8], size: u32) -> Vec<u8> {
+        let mut rest = (data.len() as u32).to_le_bytes().to_vec();
+        rest.extend(size.to_le_bytes());
+        rest.extend([0; 11]);
+        rest.extend((name.len() as u16).to_le_bytes());
+        rest.extend([0; 4]);
+        rest.extend(name);
+        [rar4_block(0x74, 0x8000 | flags, &rest), data.to_vec()].concat()
+    }
+
+    #[test]
+    fn old_rars_list_their_files() {
+        // "report" copied from the plain name, 说明 in full, ".txt" as it is.
+        let name = b"report\xCB\xB5\xC3\xF7.txt\0\0\xE8\x04\xF4\x8B\x0E\x66.\0txt";
+        let rar = [
+            b"Rar!\x1a\x07\x00".to_vec(),
+            rar4_block(0x73, 0, &[0; 6]),
+            rar4_file(0x200, name, b"packed", 2048),
+            rar4_file(0xE0, b"docs", b"", 0),
+            rar4_block(0x7B, 0x4000, b""),
+        ]
+        .concat();
+        let text = preview_of("rar4", preview_rar, &rar).unwrap();
+        assert!(text.contains("RAR 压缩包 · 共 2 项"), "{text}");
+        assert!(
+            text.contains("📁 docs\n📄 report说明.txt  (2.0 KB)"),
+            "{text}"
+        );
+
+        let locked = [
+            b"Rar!\x1a\x07\x00".to_vec(),
+            rar4_block(0x73, 0x80, &[0; 6]),
+            vec![9; 100],
+        ]
+        .concat();
+        let error = preview_of("rar4-locked", preview_rar, &locked).unwrap_err();
+        assert!(error.contains("密码"), "{error}");
+    }
+
+    #[test]
+    fn rars_list_their_files() {
+        let block = |header: &[u8]| [&[0; 4], &[header.len() as u8][..], header].concat();
+        let name = "说明.txt".as_bytes();
+        let file = [
+            // File with data: 3 bytes packed, 300 unpacked, time and checksum.
+            &[2, 2, 3, 6, 0xAC, 0x02, 0][..],
+            &[0; 8],
+            &[0, 0, name.len() as u8],
+            name,
+        ]
+        .concat();
+        let magic = b"Rar!\x1a\x07\x01\x00";
+        let rar = [
+            &magic[..],
+            &block(&[1, 0, 0]),
+            &block(&file),
+            b"abc",
+            &block(&[2, 0, 1, 0, 0, 0, 0, 4, b'd', b'o', b'c', b's']),
+            &block(&[5, 0, 0]),
+        ]
+        .concat();
+        let text = preview_of("rar5", preview_rar, &rar).unwrap();
+        assert!(text.contains("RAR 压缩包 · 共 2 项"), "{text}");
+        assert!(text.contains("📁 docs\n📄 说明.txt  (300 B)"), "{text}");
+
+        let locked = [&magic[..], &block(&[4, 0, 0, 0, 15]), &[9; 100]].concat();
+        let error = preview_of("rar5-locked", preview_rar, &locked).unwrap_err();
+        assert!(error.contains("密码"), "{error}");
     }
 }
