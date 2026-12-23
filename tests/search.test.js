@@ -300,6 +300,19 @@ test("Shift+Enter on the parent row opens the folder shown; a failure is told", 
   await page.locator("#footer-status", { hasText: "打开失败: 文件不存在" }).waitFor();
 });
 
+test("a screen reader is not made to read every file it passes", async (t) => {
+  const { page, input, resolve } = await launcher(t);
+  await input.fill("C:\\");
+  await page.clock.runFor(180);
+  await resolve([file("notes.txt"), file("more.txt")]);
+  await page.clock.runFor(80);
+  await page.getByText("Text of C:\\notes.txt").waitFor();
+  // Only the row itself is announced; the text is there to go and read.
+  assert.equal(await input.getAttribute("aria-activedescendant"), "result-option-0");
+  assert.equal(await page.locator("[aria-live] #preview-content").count(), 0);
+  assert.equal(await page.getByRole("region", { name: "预览" }).count(), 1);
+});
+
 test("a delayed PDF cannot replace the next file's preview", async (t) => {
   const { page, input, resolve, calls } = await launcher(t);
   await input.fill("f doc");
