@@ -71,6 +71,8 @@ pub struct AppState {
     pub settings_lock: Mutex<()>,
     pub shortcut: Mutex<ShortcutStatus>,
     pub tray: Mutex<Option<tauri::tray::TrayIcon>>,
+    /// The program the user has been asked about and not yet answered.
+    pub pending_program: Mutex<Option<Program>>,
 }
 
 /// When the app list was last brought up to date. None until the page has the
@@ -1122,14 +1124,83 @@ pub async fn read_preview_bytes(path: String) -> Result<tauri::ipc::Response, St
     .map_err(|e| format!("Preview bytes thread failed: {}", e))?
 }
 
-#[tauri::command]
-pub async fn open_file(path: String, state: State<'_, AppState>) -> Result<(), String> {
-    let apps = if let Ok(apps) = state.apps.lock() {
-        Arc::clone(&apps.items)
+/// A program file as it was when the user was asked about it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Program {
+    path: String,
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+#[derive(Debug, PartialEq)]
+enum OpenRule {
+    /// A document: its own application opens it.
+    Open,
+    /// Programs and links people open every day, such as a downloaded
+    /// installer: run after the user has confirmed.
+    Confirm,
+    /// Scripts and system files that run code at a double click but are hardly
+    /// ever meant to be run from a search box.
+    Refuse,
+}
+
+fn open_rule(extension: &str) -> OpenRule {
+    const CONFIRM: &[&str] = &["exe", "msi", "bat", "cmd", "lnk", "url", "jar"];
+    const REFUSE: &[&str] = &[
+        "ps1",
+        "ps2",
+        "psc1",
+        "psc2",
+        "vbs",
+        "vbe",
+        "vbscript",
+        "wsf",
+        "wsh",
+        "ws",
+        "msp",
+        "mst",
+        "scr",
+        "com",
+        "pif",
+        "hta",
+        "js",
+        "jse",
+        "msc",
+        "cpl",
+        "reg",
+        "scf",
+        "inf",
+        "gadget",
+        "appref-ms",
+        "application",
+    ];
+    if CONFIRM.contains(&extension) {
+        OpenRule::Confirm
+    } else if REFUSE.contains(&extension) {
+        OpenRule::Refuse
     } else {
-        Arc::default()
-    };
+        OpenRule::Open
+    }
+}
+
+/// Whether `program` may run now. The first request only remembers it; the
+/// confirmation counts for that very file, unchanged, and once.
+fn confirm_program(pending: &mut Option<Program>, program: Program, confirmed: bool) -> bool {
+    let asked = pending.take();
+    if confirmed && asked.as_ref() == Some(&program) {
+        return true;
+    }
+    *pending = Some(program);
+    false
+}
+
+/// Opens a file found by search or browsing. Returns false, having opened
+/// nothing, if it is a program the user has to confirm first: then the page
+/// asks, and calls again with `confirmed`.
+#[tauri::command]
+pub async fn open_file(app: AppHandle, path: String, confirmed: bool) -> Result<bool, String> {
     tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
         let file_path = std::path::PathBuf::from(&path);
         if !is_safe_path(&file_path) {
             return Err("安全限制: 不允许访问网络或共享(UNC)路径。".to_string());
@@ -1141,82 +1212,55 @@ pub async fn open_file(path: String, state: State<'_, AppState>) -> Result<(), S
             return Err("安全限制: 路径解析后指向网络、共享或设备路径。".to_string());
         }
         let path_clean = clean_path_str(file_path.to_string_lossy().to_string());
-        if !file_path.exists() {
-            return Err(format!("文件不存在: {}", path_clean));
-        }
+        let metadata = file_path.metadata().map_err(|e| e.to_string())?;
 
-        // Security: block direct execution of script/executable files
         let ext = file_path
             .extension()
             .map(|e| e.to_string_lossy().to_lowercase())
             .unwrap_or_default();
-        let dangerous_exts = [
-            "exe",
-            "bat",
-            "cmd",
-            "ps1",
-            "ps2",
-            "psc1",
-            "psc2",
-            "vbs",
-            "vbe",
-            "wsf",
-            "wsh",
-            "ws",
-            "msi",
-            "msp",
-            "mst",
-            "scr",
-            "com",
-            "pif",
-            "lnk",
-            "url",
-            "hta",
-            "js",
-            "jse",
-            "msc",
-            "cpl",
-            "reg",
-            "jar",
-            "scf",
-            "inf",
-            "gadget",
-            "appref-ms",
-            "application",
-            "vbscript",
-        ];
-        if dangerous_exts.contains(&ext.as_str()) {
-            // Allow only if the file is in the scanned apps whitelist (either as shortcut or target executable)
-            let is_whitelisted = apps.iter().any(|app| {
-                let clean_p = if let Ok(p_path) = std::path::PathBuf::from(&app.path).canonicalize()
-                {
-                    clean_path_str(p_path.to_string_lossy().to_string())
-                } else {
-                    clean_path_str(app.path.clone())
-                };
-
-                let clean_t =
-                    if let Ok(t_path) = std::path::PathBuf::from(&app.target).canonicalize() {
-                        clean_path_str(t_path.to_string_lossy().to_string())
-                    } else {
-                        clean_path_str(app.target.clone())
-                    };
-
-                clean_p.eq_ignore_ascii_case(&path_clean)
-                    || clean_t.eq_ignore_ascii_case(&path_clean)
-            });
-            if !is_whitelisted {
-                return Err(format!(
-                    "安全限制: 不允许直接执行 .{} 文件。请通过应用搜索启动。",
-                    ext
-                ));
+        let rule = open_rule(&ext);
+        if rule != OpenRule::Open && !is_known_app(&state, &path_clean) {
+            if rule == OpenRule::Refuse {
+                return Err(format!("不能从这里运行 .{ext} 文件"));
+            }
+            let program = Program {
+                path: path_clean.clone(),
+                size: metadata.len(),
+                modified: metadata.modified().ok(),
+            };
+            let mut pending = state
+                .pending_program
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !confirm_program(&mut pending, program, confirmed) {
+                return Ok(false);
             }
         }
 
-        open::that(&path_clean).map_err(|e| format!("无法打开文件: {}", e))
+        // Through the shell, like a double click in Explorer: Windows still
+        // warns about files from the internet and asks for administrator rights.
+        open::that(&path_clean).map_err(|e| format!("无法打开文件: {}", e))?;
+        Ok(true)
     })
     .await
     .map_err(|e| format!("Open thread failed: {}", e))?
+}
+
+/// Whether the file is one of the apps in the list, or what one of its
+/// shortcuts points to.
+fn is_known_app(state: &AppState, path_clean: &str) -> bool {
+    let apps = {
+        let index = state.apps.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(&index.items)
+    };
+    let resolve = |path: &str| match std::path::Path::new(path).canonicalize() {
+        Ok(full) => clean_path_str(full.to_string_lossy().to_string()),
+        Err(_) => clean_path_str(path.to_string()),
+    };
+    apps.iter().any(|app| {
+        resolve(&app.path).eq_ignore_ascii_case(path_clean)
+            || resolve(&app.target).eq_ignore_ascii_case(path_clean)
+    })
 }
 
 #[tauri::command]
@@ -1410,6 +1454,37 @@ mod tests {
             (-1760, 182)
         );
         assert_eq!(centered((0, 0, 600, 400), (640, 450)), (-20, -25));
+    }
+
+    #[test]
+    fn installers_ask_first_scripts_stay_closed_documents_open() {
+        for ext in ["exe", "msi", "lnk", "bat"] {
+            assert_eq!(open_rule(ext), OpenRule::Confirm, "{ext}");
+        }
+        for ext in ["vbs", "js", "scr", "hta", "ps1", "reg"] {
+            assert_eq!(open_rule(ext), OpenRule::Refuse, "{ext}");
+        }
+        for ext in ["pdf", "docx", "zip", ""] {
+            assert_eq!(open_rule(ext), OpenRule::Open, "{ext}");
+        }
+    }
+
+    #[test]
+    fn a_confirmation_counts_once_and_only_for_the_file_asked_about() {
+        let program = |path: &str, size| Program {
+            path: path.into(),
+            size,
+            modified: None,
+        };
+        let mut pending = None;
+        // Confirming what was never asked about only asks.
+        assert!(!confirm_program(&mut pending, program("a.exe", 1), true));
+        assert!(!confirm_program(&mut pending, program("b.exe", 1), true));
+        // Another file took its place in the meantime.
+        assert!(!confirm_program(&mut pending, program("b.exe", 2), true));
+        assert!(!confirm_program(&mut pending, program("b.exe", 2), false));
+        assert!(confirm_program(&mut pending, program("b.exe", 2), true));
+        assert!(!confirm_program(&mut pending, program("b.exe", 2), true));
     }
 
     #[test]

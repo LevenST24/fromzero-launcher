@@ -173,6 +173,7 @@ pub fn run() {
             settings_lock: Mutex::new(()),
             shortcut: Mutex::default(),
             tray: Mutex::new(None),
+            pending_program: Mutex::new(None),
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_settings,

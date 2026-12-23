@@ -63,6 +63,7 @@ async function launcher(t, { delayScan = false, shortcut = {}, status = "已成�
         }
         return [];
       }
+      if (cmd === "open_file") return window.answers?.shift() ?? true;
       if (["search_files", "list_directory", "read_preview_bytes"].includes(cmd)) {
         return new Promise((resolve) => pending.push(resolve));
       }
@@ -260,6 +261,30 @@ test("holding Enter does not confirm a system action", async (t) => {
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
   await input.press("Enter");
   assert.deepEqual(await calls("execute_sys_command"), []);
+});
+
+test("a found installer runs only after a second Enter, asked again after hiding", async (t) => {
+  const { input, page, calls, titles, resolve } = await launcher(t);
+  await page.evaluate(() => {
+    window.answers = [false, false, true];
+  });
+  await input.fill("f setup");
+  await page.clock.runFor(180);
+  await resolve([file("setup.exe")]);
+  await input.press("Enter");
+  assert.deepEqual(await titles(), ["运行“setup.exe”？"]);
+  assert.equal(await page.locator(".result-item.danger .result-action").textContent(), "↵ 确认");
+  assert.deepEqual(await calls("hide"), []);
+
+  await input.press("Escape");
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await page.clock.runFor(180);
+  await resolve([file("setup.exe")]);
+  assert.deepEqual(await titles(), ["setup.exe"]);
+  await input.press("Enter");
+  await input.press("Enter");
+  assert.deepEqual((await calls("open_file")).map((c) => c.confirmed), [false, false, true]);
+  assert.equal((await calls("hide")).length, 2);
 });
 
 test("a second query can finish before a cancelled disk request", async (t) => {

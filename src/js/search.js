@@ -687,6 +687,17 @@ export function updateSelectionVisual() {
   }
 }
 
+// Turn a row into a question. It must not survive hiding, so the finished
+// list no longer counts as done (see suspendSearch).
+function askInRow(item, title, subtitle) {
+  item.confirmed = true;
+  item.title = title;
+  item.subtitle = subtitle;
+  item.icon = iconRef("warning");
+  if (activeSearch) activeSearch.done = false;
+  renderResults();
+}
+
 let executing = false;
 
 export async function executeItemAction(item) {
@@ -712,11 +723,11 @@ export async function executeItemAction(item) {
     } else if (item.type === "sys") {
       if (item.data === "shutdown" || item.data === "restart") {
         if (!item.confirmed) {
-          item.confirmed = true;
-          item.title = `确认${item.data === "shutdown" ? "关闭" : "重启"}计算机？`;
-          item.subtitle = "再按一次回车或再双击一次确认；未保存的内容会丢失";
-          item.icon = iconRef("warning");
-          renderResults();
+          askInRow(
+            item,
+            `确认${item.data === "shutdown" ? "关闭" : "重启"}计算机？`,
+            "再按一次回车或再双击一次确认；未保存的内容会丢失",
+          );
           return;
         }
       }
@@ -732,7 +743,16 @@ export async function executeItemAction(item) {
       }
       return; // Don't hide the window
     } else if (item.type === "file") {
-      await invoke("open_file", { path: item.data.path });
+      const opened = await invoke("open_file", {
+        path: item.data.path,
+        confirmed: !!item.confirmed,
+      });
+      if (opened === false) {
+        if (activeSearch === search) {
+          askInRow(item, `运行“${item.data.name}”？`, item.data.path);
+        }
+        return;
+      }
     } else if (item.type === "folder") {
       await invoke("open_folder", { path: item.data });
     } else if (item.type === "web") {
