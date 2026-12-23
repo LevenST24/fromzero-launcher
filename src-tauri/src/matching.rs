@@ -145,6 +145,8 @@ pub struct AppKeys {
     /// What the program itself is called, in lowercase, from each of its words
     /// on: "windowscalculator" and "calculator".
     program: Vec<String>,
+    /// Another name of the app that is not shown.
+    other: Option<Box<AppKeys>>,
 }
 
 impl AppKeys {
@@ -163,6 +165,7 @@ impl AppKeys {
             program: word_starts(program)
                 .map(|at| program[at..].to_lowercase())
                 .collect(),
+            other: None,
         }
     }
 
@@ -170,7 +173,10 @@ impl AppKeys {
     /// wide enough for how often an app is used (`usage::MAX_BONUS`) to move
     /// it past the next one, but nothing passes the exact name.
     pub fn score(&self, query: &Query) -> u32 {
-        self.name_score(query).max(self.program_score(&query.text))
+        let other = self.other.as_ref().map_or(0, |keys| keys.name_score(query));
+        self.name_score(query)
+            .max(self.program_score(&query.text))
+            .max(other)
     }
 
     /// "cmd" and "calc" on a Chinese Windows, where the names are 命令提示符
@@ -211,6 +217,12 @@ impl AppKeys {
             return 20;
         }
         0
+    }
+
+    /// Lets the app be found by a second name as well as by its own.
+    pub fn or_name(mut self, name: Option<&str>) -> Self {
+        self.other = name.map(|name| Box::new(Self::new(name, "")));
+        self
     }
 }
 
@@ -403,5 +415,15 @@ mod tests {
         assert_eq!(score("ab", "É a b"), 40);
         let long = "a".repeat(500);
         assert_eq!(score(&long, "a a a a"), 0);
+    }
+
+    #[test]
+    fn a_second_name_finds_the_app_too() {
+        let app = AppKeys::new("控制面板", "").or_name(Some("Control Panel"));
+        for query in ["控制", "kzmb", "kongzhi", "control panel", "control"] {
+            assert!(app.score(&Query::new(query)) >= 50, "{query}");
+        }
+        assert_eq!(app.name, "控制面板");
+        assert_eq!(app.score(&Query::new("cmd")), 0);
     }
 }

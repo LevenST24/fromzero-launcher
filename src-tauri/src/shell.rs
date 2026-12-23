@@ -178,21 +178,33 @@ impl ShortcutReader {
             Ok((target, arguments))
         }
     }
+
+    /// The name Windows shows for a file, which a desktop.ini next to it can
+    /// set for each language.
+    pub fn shown_name(&self, path: &Path) -> Result<String> {
+        let path = wide(path);
+        // SAFETY: `path` is NUL-terminated and outlives the call, which is
+        // made inside the apartment.
+        let item: IShellItem =
+            unsafe { SHCreateItemFromParsingName(PCWSTR(path.as_ptr()), None::<&IBindCtx>)? };
+        item_name(&item, SIGDN_NORMALDISPLAY)
+    }
+}
+
+fn item_name(item: &IShellItem, form: SIGDN) -> Result<String> {
+    // SAFETY: the shell hands over a NUL-terminated string to be freed.
+    unsafe {
+        let name: PWSTR = item.GetDisplayName(form)?;
+        let text = name.to_string();
+        CoTaskMemFree(Some(name.0.cast()));
+        Ok(text?)
+    }
 }
 
 /// Name and id of every packaged app (Microsoft Store apps, Calculator,
 /// Terminal, …). They have no shortcut files in the Start Menu.
 pub fn packaged_apps() -> Result<Vec<(String, String)>> {
     let _com = ComApartment::enter();
-    let text = |item: &IShellItem, form: SIGDN| -> Result<String> {
-        // SAFETY: the shell hands over a NUL-terminated string to be freed.
-        unsafe {
-            let name: PWSTR = item.GetDisplayName(form)?;
-            let text = name.to_string();
-            CoTaskMemFree(Some(name.0.cast()));
-            Ok(text?)
-        }
-    };
     let mut apps = Vec::new();
     // SAFETY: plain COM calls inside the apartment, which outlives the objects.
     unsafe {
@@ -204,13 +216,13 @@ pub fn packaged_apps() -> Result<Vec<(String, String)>> {
             let [Some(item)] = next else { break };
             // The folder also lists the desktop programs. Only the id of a
             // packaged app has the form "package family!app".
-            let Ok(id) = text(&item, SIGDN_PARENTRELATIVEPARSING) else {
+            let Ok(id) = item_name(&item, SIGDN_PARENTRELATIVEPARSING) else {
                 continue;
             };
             if !id.contains('!') {
                 continue;
             }
-            if let Ok(name) = text(&item, SIGDN_NORMALDISPLAY) {
+            if let Ok(name) = item_name(&item, SIGDN_NORMALDISPLAY) {
                 apps.push((name, id));
             }
         }
@@ -474,6 +486,7 @@ mod tests {
     #[test]
     fn shortcut_round_trip_and_icon() {
         use windows::core::HSTRING;
+        use windows::Win32::UI::Shell::SHSetLocalizedName;
         let dir = std::env::temp_dir().join(format!("fz-shell-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let target = std::env::var("SystemRoot").unwrap() + "\\System32\\notepad.exe";
@@ -510,6 +523,20 @@ mod tests {
         }
 
         assert!(show_in_folder(&dir.join("missing")).is_err());
+
+        // A desktop.ini names Windows' own shortcuts in the user's language.
+        assert_eq!(reader.shown_name(&lnk).unwrap(), "记事本");
+        let named = dir.join("named").join("file name.lnk");
+        std::fs::create_dir(named.parent().unwrap()).unwrap();
+        std::fs::copy(&lnk, &named).unwrap();
+        // SAFETY: as above.
+        unsafe {
+            // "Desktop", "桌面", …
+            let module = HSTRING::from("%SystemRoot%\\system32\\shell32.dll");
+            SHSetLocalizedName(&HSTRING::from(named.as_path()), &module, 21769).unwrap();
+        }
+        let shown = reader.shown_name(&named).unwrap();
+        assert!(!shown.is_empty() && shown != "file name", "{shown}");
 
         std::fs::write(dir.join("broken.lnk"), b"x").unwrap();
         assert!(reader.read(&dir.join("broken.lnk")).is_err());
