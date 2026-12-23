@@ -473,6 +473,37 @@ test("a screen reader is not made to read every file it passes", async (t) => {
   assert.equal(await page.getByRole("region", { name: "预览" }).count(), 1);
 });
 
+test("typing on closes neither the list nor the preview", async (t) => {
+  const { page, input, calls, resolve } = await launcher(t);
+  const rows = page.locator(".result-item");
+  const openPreview = page.locator("#preview-panel.active");
+  await input.fill("f rep");
+  await page.clock.runFor(180);
+  await resolve([file("report.pdf")]);
+  await page.clock.runFor(80);
+  await resolve([1, 2, 3]);
+  await page.locator("#preview-content iframe").waitFor({ state: "attached" });
+  await page.evaluate(() => { window.frame = document.querySelector("iframe"); });
+
+  await input.fill("f repo");
+  await page.clock.runFor(180);
+  assert.equal(await rows.count(), 1);
+  assert.equal(await openPreview.count(), 1);
+  await resolve([file("report.pdf")]);
+  await page.clock.runFor(80);
+  assert.equal(await page.evaluate(() => frame === document.querySelector("iframe")), true);
+  assert.equal((await calls("read_preview_bytes")).length, 1);
+
+  // A search that takes long says so.
+  await input.fill("f report");
+  await page.clock.runFor(600);
+  assert.equal(await page.locator(".results-empty").textContent(), "正在搜索…");
+  assert.equal(await openPreview.count(), 0);
+  await resolve([]);
+  await input.fill("");
+  assert.equal(await rows.count(), 0);
+});
+
 test("a delayed PDF cannot replace the next file's preview", async (t) => {
   const { page, input, resolve, calls } = await launcher(t);
   await input.fill("f doc");
