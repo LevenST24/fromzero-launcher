@@ -285,8 +285,24 @@ function fileResult(file) {
   };
 }
 
+function webPage(url) {
+  return {
+    type: "web",
+    title: `打开 ${url}`,
+    subtitle: "在浏览器中打开",
+    icon: iconRef("web"),
+    badge: "网址",
+    data: /^https?:/i.test(url) ? url : `https://${url}`,
+  };
+}
+
+// An address without http://. Only common endings: "notes.md" is a file.
+const DOMAIN =
+  /^[\p{L}\d-]+(?:\.[\p{L}\d-]+)*\.(?:com|cn|net|org|io|dev|ai|app|top|cc|tv|me|edu|gov|xyz)(?::\d+)?(?:[/?#]\S*)?$/iu;
+
 function appendFallback(query) {
   if (state.filteredItems.length >= APP_LIMIT) return;
+  if (DOMAIN.test(query.trim())) state.filteredItems.push(webPage(query.trim()));
   const url = "https://baidu.com/s?wd=" + encodeURIComponent(query);
   state.filteredItems.push({
     type: "web",
@@ -440,6 +456,21 @@ async function appsNamed(query) {
   }
 }
 
+// The path in the query, if it is one: also in quotes, as Explorer copies it,
+// or starting with a variable, as in %appdata%.
+async function typedPath(query) {
+  let path = query.trimStart().replace(/^"([^"]*)"?\s*$/, "$1");
+  if (/^%[^%]+%/.test(path)) {
+    try {
+      const folder = await invoke("expand_variables", { text: path });
+      path = /%$/.test(path) ? folder + "\\" : folder;
+    } catch (error) {
+      console.warn("[FromZero] Could not expand variables:", error);
+    }
+  }
+  return /^(?:[\\/]{2}|[a-z]:([\\/]|$))/i.test(path) ? path : null;
+}
+
 async function startSearch(search, deferFiles) {
   const { query } = search;
   if (query.startsWith(">")) {
@@ -466,9 +497,19 @@ async function startSearch(search, deferFiles) {
     return;
   }
 
-  if (/^(?:[\\/]{2}|[a-z]:([\\/]|$))/i.test(query)) {
+  if (/^\s*(?:https?:\/\/|www\.)[^\s/]\S*\s*$/i.test(query)) {
+    setIndicator("web");
+    state.filteredItems = [webPage(query.trim())];
+    search.done = true;
+    renderResults({ reveal: true });
+    return;
+  }
+
+  const folder = await typedPath(query);
+  if (activeSearch !== search) return;
+  if (folder) {
     setIndicator("folder");
-    let path = query.replace(/\//g, "\\");
+    let path = folder.replace(/\//g, "\\");
     if (/^[a-z]:$/i.test(path)) path += "\\";
     const split = path.lastIndexOf("\\") + 1;
     scheduleFiles(search, "list_directory", {

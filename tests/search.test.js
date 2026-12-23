@@ -64,6 +64,7 @@ async function launcher(t, { delayScan = false, shortcut = {}, status = "已成�
         }
         return [];
       }
+      if (cmd === "expand_variables") return args.text.replace(/%appdata%/i, "C:\\Users\\me\\AppData\\Roaming");
       if (cmd === "open_file") return window.answers?.shift() ?? true;
       if (["search_files", "list_directory", "read_preview_bytes"].includes(cmd)) {
         return new Promise((resolve) => pending.push(resolve));
@@ -129,6 +130,35 @@ test("Enter on a matching app bypasses the inline scan", async (t) => {
   const order = await page.evaluate(() =>
     window.calls.map((c) => c.cmd).filter((cmd) => ["launch_app", "hide", "bump_recent_app"].includes(cmd)));
   assert.deepEqual(order, ["launch_app", "hide", "bump_recent_app"]);
+});
+
+test("pasted paths and addresses are understood", async (t) => {
+  const { page, input, titles, calls, resolve } = await launcher(t);
+  const listed = async (query) => {
+    await input.fill(query);
+    await page.clock.runFor(180);
+    await resolve([]);
+    const { path, searchTerm } = (await calls("list_directory")).at(-1);
+    return [path, searchTerm];
+  };
+  assert.deepEqual(await listed('"C:\\My Files\\a b.txt"'), ["C:\\My Files\\", "a b.txt"]);
+  assert.deepEqual(await listed("%appdata%"), ["C:\\Users\\me\\AppData\\Roaming\\", ""]);
+  assert.deepEqual(await listed("%APPDATA%\\Code"), ["C:\\Users\\me\\AppData\\Roaming\\", "Code"]);
+
+  await input.fill("https://example.org/a?b=1");
+  assert.deepEqual(await titles(), ["打开 https://example.org/a?b=1"]);
+  await input.press("Enter");
+  assert.equal((await calls("open_search"))[0].url, "https://example.org/a?b=1");
+
+  // Files first; a bare address comes before the web search.
+  await input.fill("github.com/tauri");
+  await page.clock.runFor(180);
+  await resolve([]);
+  assert.deepEqual(await titles(), ["打开 github.com/tauri", "在百度搜索“github.com/tauri”"]);
+  await input.fill("notes.md");
+  await page.clock.runFor(180);
+  await resolve([]);
+  assert.deepEqual(await titles(), ["在百度搜索“notes.md”"]);
 });
 
 test("a new query cancels a pending Enter even during debounce", async (t) => {

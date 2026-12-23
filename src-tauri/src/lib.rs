@@ -189,6 +189,7 @@ pub fn run() {
             commands::execute_sys_command,
             commands::debug_log,
             commands::list_directory,
+            commands::expand_variables,
             commands::search_files,
             commands::cancel_file_search,
             commands::get_file_preview,
