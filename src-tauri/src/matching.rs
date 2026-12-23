@@ -255,6 +255,9 @@ impl AppKeys {
 fn may_be_typed(word: &[char], name: &str) -> bool {
     // Bit n stands for "the first n letters are used up".
     let word = &word[..word.len().min(63)];
+    if !word.iter().all(|c| c.is_ascii() || c.to_pinyin().is_some()) {
+        return true; // Kana and the like: too rare to be worth it.
+    }
     let whole = 1u64 << word.len();
     let next = |used: u64, letters: &[char]| {
         let fits = word.iter().enumerate();
@@ -280,6 +283,8 @@ fn may_be_typed(word: &[char], name: &str) -> bool {
         if c.is_ascii() {
             within = next(within, &[c]);
             any |= within;
+        } else {
+            any |= next(within, &[c]);
         }
         for reading in c.to_pinyin_multi().into_iter().flatten() {
             let mut used = within;
@@ -331,25 +336,47 @@ fn contains_joined(name: &str, text: &str) -> bool {
     })
 }
 
+/// Puts spaces around a year or date, as in 总结2025. Shorter numbers belong to
+/// what they were typed with, as in 第2章.
+fn part_years(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut parted = String::new();
+    for run in chars.chunk_by(|a, b| a.is_ascii_digit() == b.is_ascii_digit()) {
+        let space = if run[0].is_ascii_digit() && run.len() >= 4 {
+            " "
+        } else {
+            ""
+        };
+        parted.extend([space, &String::from_iter(run), space]);
+    }
+    parted
+}
+
 /// What the user typed to find a file.
 pub struct FileQuery {
     text: String,
     words: Vec<String>,
+    /// The words, with years and dates as words of their own.
+    parts: Vec<String>,
     /// Whether it can be a name without its spaces and signs.
     joined: bool,
-    /// To match the pinyin of Chinese names, if it can be pinyin.
+    /// To match the pinyin of Chinese names, if some of it can be pinyin.
     letters: Option<Query>,
 }
 
 impl FileQuery {
     pub fn new(query: &str) -> Self {
         let text = half_width(query).trim().to_lowercase();
-        let latin = text.chars().filter(char::is_ascii_alphabetic).count() >= 2 && text.is_ascii();
+        let latin = text.chars().filter(char::is_ascii_alphabetic).count();
+        let chinese = text.chars().any(|c| c.to_pinyin().is_some());
+        let split = |text: &str| text.split_whitespace().map(str::to_string).collect();
+        let parted = part_years(&text);
         Self {
-            words: text.split_whitespace().map(str::to_string).collect(),
+            words: split(&text),
+            parts: split(&parted),
             // Two letters would fit too much.
             joined: text.chars().count() > 2 && text.chars().all(char::is_alphanumeric),
-            letters: latin.then(|| Query::new(&text)),
+            letters: (latin >= 2 || latin == 1 && chinese).then(|| Query::new(&parted)),
             text,
         }
     }
@@ -360,7 +387,8 @@ impl FileQuery {
 
     /// Lower is better: the exact name, names that start with the query, that
     /// have a word that does, that contain it, that contain all its words or
-    /// contain it but for spaces and signs, and those whose pinyin fits.
+    /// contain it but for spaces and signs, and those whose pinyin and type fit
+    /// its words.
     pub fn rank(&self, name: &str, is_dir: bool) -> Option<u8> {
         // Most names are ASCII, and there can be very many.
         let lower = if name.is_ascii() {
@@ -369,9 +397,9 @@ impl FileQuery {
             half_width(name).to_lowercase()
         };
         let text = self.text.as_str();
-        let stem = match lower.rfind('.') {
-            Some(dot) if dot > 0 && !is_dir => &lower[..dot],
-            _ => &lower,
+        let (stem, extension) = match lower.rfind('.') {
+            Some(dot) if dot > 0 && !is_dir => (&lower[..dot], &lower[dot + 1..]),
+            _ => (lower.as_str(), ""),
         };
         if lower == text || stem == text {
             return Some(0);
@@ -393,16 +421,35 @@ impl FileQuery {
         if self.joined && contains_joined(stem, text) {
             return Some(4);
         }
+        if self.parts.len() > self.words.len()
+            && self.parts.iter().all(|part| contains_joined(stem, part))
+        {
+            return Some(4);
+        }
         let letters = self.letters.as_ref()?;
         if !stem.chars().any(|c| c.to_pinyin().is_some()) {
             return None;
         }
-        if !letters.words.iter().all(|word| may_be_typed(word, stem)) {
+        let is_type = |word: &[char]| extension.starts_with(&String::from_iter(word));
+        if !(letters.words.iter()).all(|word| may_be_typed(word, stem) || is_type(word)) {
             return None;
         }
         let units = units(stem);
-        let first = typed(&units, &letters.words, usize::MAX)?;
-        Some(if first == 0 { 5 } else { 6 })
+        let mut first = usize::MAX;
+        for word in &letters.words {
+            let from = |&at: &usize| typed_from(word, &units, at, usize::MAX).is_some();
+            match (0..units.len()).find(from) {
+                Some(at) => first = first.min(at),
+                None if is_type(word) => {}
+                None => return None,
+            }
+        }
+        match first {
+            0 => Some(5),
+            // Only its type was typed.
+            usize::MAX => None,
+            _ => Some(6),
+        }
     }
 }
 
@@ -452,7 +499,10 @@ mod tests {
                 let spelling = &unit.spellings[below(unit.spellings.len())];
                 word.extend(&spelling[..1 + below(spelling.len())]);
             }
-            word.retain(char::is_ascii_alphanumeric);
+            // Half in Chinese, sometimes.
+            if let Some(c) = word.first_mut().filter(|_| below(4) == 0) {
+                *c = units[from].spellings[0][0];
+            }
             if below(8) == 0 {
                 word.push('u');
             }
@@ -541,6 +591,40 @@ mod tests {
         assert_eq!(rank("报告2024", "报告_2025.docx"), None);
         assert_eq!(rank("第3章", "第13章.docx"), None);
         assert_eq!(rank("报告2025", "报告2025.docx"), Some(0));
+    }
+
+    #[test]
+    fn file_names_by_year_and_subject_in_any_order() {
+        let rank = |query: &str, name: &str| FileQuery::new(query).rank(name, false);
+        for (query, name) in [
+            ("2025总结", "2025年终总结.docx"),
+            ("总结2025", "2025年终总结.docx"),
+            ("旅行2025", "旅行照片 2025.zip"),
+            ("会议纪要1220", "会议纪要2025-12-20.docx"),
+        ] {
+            assert_eq!(rank(query, name), Some(4), "{query} {name}");
+        }
+        assert_eq!(rank("2024总结", "2025年终总结.docx"), None);
+        assert_eq!(rank("2025总结", "12025 总结.docx"), None);
+        assert_eq!(rank("第2章", "2班 第1章.docx"), None);
+        // In pinyin, too.
+        assert_eq!(rank("zongjie2025", "2025年终总结.docx"), Some(5));
+        assert_eq!(rank("zongjie 2025", "年终总结_2025.docx"), Some(6));
+        assert_eq!(rank("zongjie2024", "2025年终总结.docx"), None);
+    }
+
+    #[test]
+    fn file_names_by_pinyin_and_type_or_half_in_chinese() {
+        let rank = |query: &str, name: &str| FileQuery::new(query).rank(name, false);
+        for query in ["jianli pdf", "jl p", "jianli.pdf", "pdf jianli"] {
+            assert_eq!(rank(query, "简历.pdf"), Some(5), "{query}");
+            assert_eq!(rank(query, "个人简历.pdf"), Some(6), "{query}");
+            assert_eq!(rank(query, "简历.docx"), None, "{query}");
+        }
+        assert_eq!(rank("个人jl", "个人简历.pdf"), Some(5));
+        assert_eq!(rank("租房h", "租房合同.pdf"), Some(5));
+        assert_eq!(rank("租房jl", "租房合同.pdf"), None);
+        assert_eq!(rank("pdf.", "简历.pdf"), None);
     }
 
     #[test]
