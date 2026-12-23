@@ -401,6 +401,8 @@ pub async fn launch_app(path: String, state: State<'_, AppState>) -> Result<(), 
             .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
         let folder = path_buf.parent().filter(|_| is_exe);
         if let Some(folder) = folder {
+            #[cfg(target_os = "windows")]
+            crate::environment::follow();
             match std::process::Command::new(&path_buf)
                 .current_dir(folder)
                 .spawn()
