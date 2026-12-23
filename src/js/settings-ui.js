@@ -320,12 +320,12 @@ async function saveSettingsConfig() {
   );
 
   try {
-    await invoke("update_settings", {
+    const saved = await invoke("update_settings", {
       settings: nextSettings,
       oldSettings: state.settings,
     });
     // Success: commit to global state
-    state.settings = nextSettings;
+    state.settings = { ...nextSettings, ...saved };
     Object.assign(glassSettings, nextGlassSettings);
     applyTheme(state.settings.theme);
     backupGlassSettings = null;

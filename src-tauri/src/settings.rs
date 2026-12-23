@@ -242,6 +242,16 @@ impl Default for Settings {
     }
 }
 
+impl Settings {
+    /// Before saving what the settings window sends: the search engines can
+    /// only be changed in the file, and the window's copy of them is as old as
+    /// the launcher's start.
+    pub fn keep_from_file(&mut self, file: Settings) {
+        self.web_engines = file.web_engines;
+        self.recent_apps = file.recent_apps;
+    }
+}
+
 pub fn get_settings_path(app_handle: &AppHandle) -> Option<PathBuf> {
     let mut config_dir = app_handle.path().app_config_dir().ok()?;
     // Ensure parent directory exists
@@ -498,6 +508,22 @@ mod tests {
         // A missing comma: nothing can be read.
         let (settings, complete) = parse_settings(r#"{"theme": "light" "autostart": true}"#);
         assert_eq!((settings.theme.as_str(), complete), ("dark", false));
+    }
+
+    #[test]
+    fn saving_keeps_the_search_engines_added_to_the_file() {
+        let (file, _) = parse_settings(
+            r#"{"theme": "dark", "recent_apps": ["a.lnk"],
+                "web_engines": {"z": "https://zhihu.com/search?q={}"}}"#,
+        );
+        let mut settings = Settings {
+            theme: "light".into(),
+            ..Settings::default()
+        };
+        settings.keep_from_file(file);
+        assert_eq!(settings.theme, "light");
+        assert_eq!(settings.recent_apps, ["a.lnk"]);
+        assert_eq!(settings.web_engines.keys().collect::<Vec<_>>(), ["z"]);
     }
 
     #[test]

@@ -139,11 +139,11 @@ pub fn update_settings(
     state: State<'_, AppState>,
     settings: Settings,
     old_settings: Option<Settings>,
-) -> Result<(), String> {
+) -> Result<Settings, String> {
     let _guard = state.settings_lock.lock().map_err(|e| e.to_string())?;
 
-    // Use caller-provided old settings to avoid a synchronous disk read under lock
-    let old_settings = old_settings.unwrap_or_else(|| settings::load_settings(&app_handle));
+    let file = settings::load_settings(&app_handle);
+    let old_settings = old_settings.unwrap_or_else(|| file.clone());
 
     if old_settings.autostart != settings.autostart {
         eprintln!(
@@ -174,13 +174,14 @@ pub fn update_settings(
         }
     }
 
+    settings.keep_from_file(file);
     settings::save_settings(&app_handle, &settings)?;
 
     if old_settings.custom_app_dirs != settings.custom_app_dirs {
         refresh_apps(app_handle, None, false, true);
     }
 
-    Ok(())
+    Ok(settings)
 }
 
 #[tauri::command]
