@@ -504,6 +504,26 @@ test("the theme previews at once and cancelling restores it", async (t) => {
   assert.equal(await theme(), "dark");
 });
 
+test("the system theme follows Windows until another one is chosen", async (t) => {
+  const { page, calls } = await launcher(t);
+  const theme = () => page.locator("html").getAttribute("data-theme");
+  await page.emulateMedia({ colorScheme: "light" });
+  assert.equal(await theme(), "dark");
+  await page.locator("#settings-toggle").click();
+  await page.locator("#theme-select").selectOption("system");
+  assert.equal(await theme(), "light");
+  await page.locator("#settings-save").click();
+  assert.equal((await calls("update_settings"))[0].settings.theme, "system");
+  await page.emulateMedia({ colorScheme: "dark" });
+  await page.waitForFunction(() => document.documentElement.dataset.theme === "dark");
+  await page.locator("#settings-toggle").click();
+  assert.equal(await page.locator("#theme-select").inputValue(), "system");
+  await page.locator("#theme-select").selectOption("light");
+  await page.emulateMedia({ colorScheme: "light" });
+  await page.emulateMedia({ colorScheme: "dark" });
+  assert.equal(await theme(), "light");
+});
+
 test("dragging a slider leaves only its own row over the launcher", async (t) => {
   const { page } = await launcher(t);
   await page.locator("#settings-toggle").click();
