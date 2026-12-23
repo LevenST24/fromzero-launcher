@@ -250,33 +250,57 @@ pub fn get_settings_path(app_handle: &AppHandle) -> Option<PathBuf> {
     Some(config_dir)
 }
 
-pub fn load_settings(app_handle: &AppHandle) -> Settings {
-    if let Some(path) = get_settings_path(app_handle) {
-        if path.exists() {
-            if let Ok(content) = fs::read_to_string(&path) {
-                if let Ok(mut settings) = serde_json::from_str::<Settings>(&content) {
-                    settings.glass_settings.glass_fps =
-                        settings.glass_settings.glass_fps.clamp(15, 60);
-                    settings.glass_settings.migrate_style();
-                    if settings.shortcut == "Shift+Q" {
-                        settings.shortcut = default_shortcut();
-                    }
-                    // Older recordings stored "Control"; normalize to "Ctrl" for
-                    // consistent display (both parse identically for registration).
-                    if settings.shortcut.split('+').any(|p| p == "Control") {
-                        settings.shortcut = settings
-                            .shortcut
-                            .split('+')
-                            .map(|p| if p == "Control" { "Ctrl" } else { p })
-                            .collect::<Vec<_>>()
-                            .join("+");
-                    }
-                    return settings;
-                }
+/// Reads a settings file, which people also edit by hand: with a byte order
+/// mark, as some editors write, and leaving out the entries that make no
+/// sense. False if something was left out.
+fn parse_settings(content: &str) -> (Settings, bool) {
+    let content = content.trim_start_matches('\u{FEFF}');
+    if let Ok(settings) = serde_json::from_str(content) {
+        return (settings, true);
+    }
+    let mut good = serde_json::Map::new();
+    if let Ok(serde_json::Value::Object(entries)) = serde_json::from_str(content) {
+        for (key, value) in entries {
+            let entry = serde_json::Map::from_iter([(key.clone(), value.clone())]);
+            if serde_json::from_value::<Settings>(entry.into()).is_ok() {
+                good.insert(key, value);
             }
         }
     }
-    Settings::default()
+    let settings = serde_json::from_value(good.into()).unwrap_or_default();
+    (settings, false)
+}
+
+pub fn load_settings(app_handle: &AppHandle) -> Settings {
+    let Some(path) = get_settings_path(app_handle) else {
+        return Settings::default();
+    };
+    let Ok(content) = fs::read(&path) else {
+        return Settings::default();
+    };
+    let (mut settings, complete) = parse_settings(&String::from_utf8_lossy(&content));
+    if !complete {
+        // The next save replaces the file. Keep what the user wrote.
+        let copy = path.with_file_name("settings.broken.json");
+        eprintln!("[FromZero] Settings file has errors, kept as {copy:?}");
+        let _ = fs::write(copy, &content);
+    }
+    settings.glass_settings.glass_fps = settings.glass_settings.glass_fps.clamp(15, 60);
+    settings.glass_settings.migrate_style();
+    if settings.shortcut == "Shift+Q" {
+        settings.shortcut = default_shortcut();
+    }
+    // Older recordings stored "Control"; normalize to "Ctrl" for
+    // consistent display (both parse identically for registration).
+    if settings.shortcut.split('+').any(|p| p == "Control") {
+        settings.shortcut = settings
+            .shortcut
+            .split('+')
+            .map(|p| if p == "Control" { "Ctrl" } else { p })
+            .collect::<Vec<_>>()
+            .join("+");
+    }
+    settings
 }
 
 #[cfg(target_os = "windows")]
@@ -394,6 +418,25 @@ mod tests {
         assert!(settings.recent_apps.is_empty());
         assert!(settings.web_engines.contains_key("g"));
         assert_eq!(settings.web_engines["g"], "https://google.com/search?q={}");
+    }
+
+    #[test]
+    fn a_settings_file_edited_by_hand_keeps_what_is_right() {
+        let (settings, complete) = parse_settings("\u{FEFF}{\"theme\": \"light\"}");
+        assert_eq!((settings.theme.as_str(), complete), ("light", true));
+
+        let (settings, complete) = parse_settings(
+            r#"{"theme": "light", "autostart": "yes", "recent_apps": ["a.lnk"],
+                "web_engines": {"z": "https://zhihu.com/search?q={}"}}"#,
+        );
+        assert!(!complete && !settings.autostart);
+        assert_eq!(settings.theme, "light");
+        assert_eq!(settings.recent_apps, ["a.lnk"]);
+        assert!(settings.web_engines.contains_key("z"));
+
+        // A missing comma: nothing can be read.
+        let (settings, complete) = parse_settings(r#"{"theme": "light" "autostart": true}"#);
+        assert_eq!((settings.theme.as_str(), complete), ("dark", false));
     }
 
     #[test]
