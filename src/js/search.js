@@ -652,6 +652,8 @@ function createRow(index, slideIn) {
   badge.className = "result-badge";
   const action = document.createElement("span");
   action.className = "result-action";
+  // Shown on the selected row only, and the footer says it too.
+  action.setAttribute("aria-hidden", "true");
   // The badge and the action share one cell: the selected row swaps its type
   // for what Enter does, and no row keeps an empty column for it.
   const trail = document.createElement("div");
