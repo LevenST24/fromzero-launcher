@@ -397,6 +397,29 @@ pub fn run() {
                 turn_off_browser_keys(&window);
                 remove_dwm_border(&window);
                 exclude_from_capture(&window);
+                let w = window.clone();
+                std::thread::spawn(move || {
+                    let mut free = false;
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_millis(15));
+                        let want = std::path::Path::new("C:\\fzshot\\free").exists();
+                        if want == free {
+                            continue;
+                        }
+                        free = want;
+                        if want {
+                            native_glass::HELD.store(true, std::sync::atomic::Ordering::Release);
+                            std::thread::sleep(std::time::Duration::from_millis(60));
+                            show_to_capture(&w);
+                            let _ = std::fs::write("C:\\fzshot\\ready", "x");
+                        } else {
+                            exclude_from_capture(&w);
+                            std::thread::sleep(std::time::Duration::from_millis(60));
+                            native_glass::HELD.store(false, std::sync::atomic::Ordering::Release);
+                            let _ = std::fs::remove_file("C:\\fzshot\\ready");
+                        }
+                    }
+                });
                 text_size::follow(&window);
                 // The first glass; the page keeps it in step from then on.
                 let theme = match settings.theme.as_str() {
@@ -482,6 +505,16 @@ fn exclude_from_capture(window: &WebviewWindow) {
         if let Err(e) = result {
             eprintln!("[FromZero] Warning: SetWindowDisplayAffinity failed: {e}");
         }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn show_to_capture(window: &WebviewWindow) {
+    extern "system" {
+        fn SetWindowDisplayAffinity(hwnd: *mut std::ffi::c_void, affinity: u32) -> i32;
+    }
+    if let Ok(hwnd) = window.hwnd() {
+        unsafe { SetWindowDisplayAffinity(hwnd.0, 0) };
     }
 }
 
