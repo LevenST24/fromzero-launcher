@@ -1082,13 +1082,3 @@ function drawGlass() {
     }
   }
 }
-
-// Development aid: render a static RGBA frame (used by the browser preview
-// harness; harmless in the app).
-export function renderStaticFrame(pixels, w, h) {
-  if (!bgCanvas) return false;
-  if (!webglInitialized && !initWebGL(bgCanvas)) return false;
-  uploadFrame(pixels, w, h);
-  drawGlass();
-  return true;
-}

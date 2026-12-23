@@ -363,7 +363,8 @@ pub fn build_preview(
     Ok(preview)
 }
 
-/// Resolve + safety gate used by the Tauri command.
+/// Where the path of a file leads, if that is on this computer. For every command
+/// that previews, opens or shows a file.
 pub fn resolve_preview_path(raw: &str, is_safe: &dyn Fn(&Path) -> bool) -> Result<PathBuf, String> {
     let path = PathBuf::from(raw);
     if !is_safe(&path) {
@@ -372,9 +373,6 @@ pub fn resolve_preview_path(raw: &str, is_safe: &dyn Fn(&Path) -> bool) -> Resul
     let path = crate::commands::real_path(&path).map_err(|e| read_error(&e, GONE))?;
     if !is_safe(&path) {
         return Err(NOT_LOCAL.to_string());
-    }
-    if !path.exists() {
-        return Err(format!("文件不存在: {}", raw));
     }
     Ok(path)
 }
