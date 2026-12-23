@@ -10,6 +10,10 @@ use tauri::{AppHandle, Emitter};
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct AppItem {
     pub name: String,
+    /// The program's own name, such as "cmd" for 命令提示符. Empty if the
+    /// shortcut has it do something else than just start.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub program: String,
     /// What to open: a file, or PACKAGED and the id of a packaged app.
     pub path: String,
     /// The program behind a shortcut; shown under the name.
@@ -70,7 +74,11 @@ fn shortcut_apps(shortcuts: Vec<Shortcut>, icons_dir: &Path) -> Vec<AppItem> {
         // Different PWA arguments may point to the very same browser executable.
         let key = (item.target.to_lowercase(), item.arguments.to_lowercase());
         if seen.insert(key) {
-            apps.push(make_app_item(item.name, item.path, item.target, icons_dir));
+            let mut app = make_app_item(item.name, item.path, item.target, icons_dir);
+            if !item.arguments.is_empty() {
+                app.program.clear();
+            }
+            apps.push(app);
         }
     }
     apps
@@ -260,6 +268,20 @@ fn get_path_hash(input: &str) -> u64 {
     hash
 }
 
+/// "cmd" of "C:\\Windows\\System32\\cmd.exe", "WindowsCalculator" of a packaged
+/// app's id "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".
+fn program_name<'a>(path: &'a str, target: &'a str) -> &'a str {
+    if let Some(id) = path.strip_prefix(PACKAGED) {
+        let package = id.split('_').next().unwrap_or_default();
+        return package.rsplit('.').next().unwrap_or_default();
+    }
+    let file = target.rsplit(['\\', '/']).next().unwrap_or_default();
+    match file.rsplit_once('.') {
+        Some((stem, extension)) if extension.eq_ignore_ascii_case("exe") => stem,
+        _ => "",
+    }
+}
+
 /// Build an AppItem, deriving the cached icon path from `path` (its FNV hash).
 /// Shared by every scan source. `icons_dir` must already exist.
 fn make_app_item(name: String, path: String, target: String, icons_dir: &Path) -> AppItem {
@@ -269,6 +291,7 @@ fn make_app_item(name: String, path: String, target: String, icons_dir: &Path) -
         .into_owned();
     AppItem {
         name,
+        program: program_name(&path, &target).to_string(),
         path,
         target,
         icon_path,
@@ -870,6 +893,36 @@ mod tests {
             .map(|p| p.file_name().unwrap().to_str().unwrap())
             .collect();
         assert_eq!(names, ["z.lnk", "one.URL", "deep.lnk"]);
+    }
+
+    #[test]
+    fn the_program_behind_an_app_is_known_by_name() {
+        let calculator = "shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App";
+        assert_eq!(
+            program_name(calculator, "Windows 应用"),
+            "WindowsCalculator"
+        );
+        assert_eq!(
+            program_name("a.lnk", "C:\\Windows\\System32\\cmd.EXE"),
+            "cmd"
+        );
+        assert_eq!(program_name("a.lnk", "C:\\Menu\\a.lnk"), "");
+        // A shortcut that runs a script is not "cmd".
+        let shortcut = |name: &str, arguments: &str| Shortcut {
+            name: name.into(),
+            path: name.into(),
+            target: "C:\\cmd.exe".into(),
+            arguments: arguments.into(),
+        };
+        let shortcuts = vec![
+            shortcut("命令提示符", ""),
+            shortcut("VS Prompt", "/k vars.bat"),
+        ];
+        let programs: Vec<_> = shortcut_apps(shortcuts, Path::new(""))
+            .into_iter()
+            .map(|app| app.program)
+            .collect();
+        assert_eq!(programs, ["cmd", ""]);
     }
 
     #[test]
