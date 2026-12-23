@@ -30,12 +30,13 @@ impl AppIndex {
         }
     }
 
-    /// `bonus` ranks an app that is often used above a slightly better match.
+    /// `used` ranks an app that is often used above a slightly better match, and
+    /// of equally good ones the one used most first.
     fn search(
         &self,
         query: &str,
         limit: Option<usize>,
-        bonus: impl Fn(&str) -> u32,
+        used: impl Fn(&str) -> (u32, u32),
     ) -> Vec<AppItem> {
         let limit = limit.unwrap_or(self.items.len()).min(self.items.len());
         let query = Query::new(query);
@@ -43,15 +44,18 @@ impl AppIndex {
             return self.items[..limit].to_vec();
         }
 
-        // Keep only the best visible rows. The original position breaks ties
-        // between shortcuts with identical display names, as in a stable sort.
+        // Keep only the best visible rows. Of equally good ones, those typed out to
+        // their end come first; the original position breaks ties between
+        // shortcuts with identical display names, as in a stable sort.
         let mut best = BinaryHeap::new();
         for (i, (app, keys)) in self.items.iter().zip(&self.keys).enumerate() {
             let score = keys.score(&query);
             if score == 0 {
                 continue;
             }
-            let key = (Reverse(score + bonus(&app.path)), keys.name.as_str(), i);
+            let (bonus, launches) = used(&app.path);
+            let order = (Reverse(score + bonus), Reverse(launches));
+            let key = (order, !keys.is_typed_out(&query), keys.name.as_str(), i);
             if best.len() < limit {
                 best.push(key);
             } else if let Some(mut worst) = best.peek_mut() {
@@ -62,7 +66,7 @@ impl AppIndex {
         }
         best.into_sorted_vec()
             .into_iter()
-            .map(|(_, _, i)| self.items[i].clone())
+            .map(|(.., i)| self.items[i].clone())
             .collect()
     }
 }
@@ -396,7 +400,7 @@ pub fn search_apps(
     let usage = state.usage.lock().unwrap_or_else(|e| e.into_inner());
     let now = usage::now();
     match state.apps.lock() {
-        Ok(index) => index.search(&query, limit, |path| usage.bonus(path, now)),
+        Ok(index) => index.search(&query, limit, |path| usage.rank(path, now)),
         Err(e) => {
             eprintln!("[FromZero] Apps lock poisoned: {}", e);
             Vec::new()
@@ -1862,26 +1866,73 @@ mod tests {
                 .iter()
                 .filter_map(|app| {
                     let name = app.name.to_lowercase();
-                    let score = AppKeys::new(&app.name, &app.program).score(&q);
-                    (q.is_empty() || score > 0).then_some((Reverse(score), name, &app.path))
+                    let keys = AppKeys::new(&app.name, &app.program);
+                    let score = keys.score(&q);
+                    let key = (Reverse(score), !keys.is_typed_out(&q), name);
+                    (q.is_empty() || score > 0).then_some((key, &app.path))
                 })
                 .collect();
             if !q.is_empty() {
-                expected.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+                expected.sort_by(|a, b| a.0.cmp(&b.0));
             }
             for limit in [Some(0), Some(1), Some(7), Some(100), None] {
-                let actual = index.search(query, limit, |_| 0);
+                let actual = index.search(query, limit, |_| (0, 0));
                 assert_eq!(
                     actual.iter().map(|app| &app.path).collect::<Vec<_>>(),
                     expected
                         .iter()
                         .take(limit.unwrap_or(usize::MAX))
-                        .map(|item| item.2)
+                        .map(|item| item.1)
                         .collect::<Vec<_>>(),
                     "query={query:?}, limit={limit:?}"
                 );
             }
         }
+    }
+
+    #[test]
+    fn of_equal_matches_the_name_that_was_typed_out_comes_first() {
+        let app = |name: &str| AppItem {
+            name: name.to_string(),
+            program: String::new(),
+            path: name.to_string(),
+            target: String::new(),
+            icon_path: String::new(),
+        };
+        let index = AppIndex::new(
+            &[
+                "AMD Software: Adrenalin Edition",
+                "Android Studio",
+                "OBS Studio",
+                "Obsidian",
+                "万兴喵影",
+                "仙剑奇侠传七",
+                "印象笔记",
+                "微信",
+                "相机",
+                "角色扮演",
+                "记事本",
+                "运行",
+            ]
+            .map(app),
+        );
+        for (query, name) in [
+            ("as", "Android Studio"),
+            ("obs", "OBS Studio"),
+            ("wx", "微信"),
+            ("xj", "相机"),
+            ("jsb", "记事本"),
+            ("yx", "运行"),
+        ] {
+            assert_eq!(
+                index.search(query, Some(1), |_| (0, 0))[0].name,
+                name,
+                "{query}"
+            );
+        }
+        // One launch of the other app counts for more.
+        let used = |path: &str| (if path == "印象笔记" { 6 } else { 0 }, 0);
+        assert_eq!(index.search("yx", Some(1), used)[0].name, "印象笔记");
     }
 
     #[test]
@@ -1899,7 +1950,7 @@ mod tests {
         let index = AppIndex::new(&apps);
         let mut usage = Usage::default();
         let search = |usage: &Usage| -> Vec<String> {
-            let found = index.search("c", None, |path| usage.bonus(path, 0));
+            let found = index.search("c", None, |path| usage.rank(path, 0));
             found.into_iter().map(|app| app.name).collect()
         };
         assert_eq!(
@@ -1922,6 +1973,45 @@ mod tests {
             search(&usage),
             ["C", "Google Chrome", "Calculator", "Discord"]
         );
+    }
+
+    /// Two months of use, then one letter.
+    #[test]
+    fn of_the_usual_apps_the_one_opened_most_comes_first() {
+        let first = |query: &str, launches_per_week: &[(&str, u64)]| {
+            const HOUR: u64 = 60 * 60;
+            let apps: Vec<_> = launches_per_week
+                .iter()
+                .map(|(name, _)| AppItem {
+                    name: name.to_string(),
+                    program: String::new(),
+                    path: name.to_string(),
+                    target: String::new(),
+                    icon_path: String::new(),
+                })
+                .collect();
+            let mut usage = Usage::default();
+            for hour in 0..60 * 24 {
+                for &(name, times) in launches_per_week {
+                    if times > 0 && hour % (7 * 24 / times) == 0 {
+                        usage.record(name, hour * HOUR);
+                    }
+                }
+            }
+            let now = 60 * 24 * HOUR;
+            let found = AppIndex::new(&apps).search(query, Some(1), |path| usage.rank(path, now));
+            found[0].name.clone()
+        };
+        assert_eq!(first("c", &[("Clash Verge", 2), ("Cursor", 56)]), "Cursor");
+        assert_eq!(
+            first("c", &[("Clash Verge", 56), ("Cursor", 2)]),
+            "Clash Verge"
+        );
+        // A name in letters is no better a match for one letter than 微信.
+        assert_eq!(first("w", &[("WPS Office", 2), ("微信", 56)]), "微信");
+        assert_eq!(first("w", &[("WPS Office", 0), ("微信", 1)]), "微信");
+        assert_eq!(first("w", &[("WPS Office", 2), ("微信", 1)]), "WPS Office");
+        assert_eq!(first("w", &[("微信", 0), ("WPS Office", 0)]), "WPS Office");
     }
 
     struct TestDir(std::path::PathBuf);
