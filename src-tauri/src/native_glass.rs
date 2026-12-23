@@ -1315,17 +1315,83 @@ fn init_inner(hwnd: HWND, params: GlassParams) -> windows::core::Result<()> {
 /// Compiled shaders, kept for the life of the process: rebuilding the GPU
 /// objects after a device loss then needs no compiler.
 struct Code {
-    vs: Vec<u8>,
-    ps: Vec<u8>,
-    cmp: Vec<u8>,
-    tone: Vec<u8>,
+    vs: Bytes,
+    ps: Bytes,
+    cmp: Bytes,
+    tone: Bytes,
     /// MOTION_SHADER: coarse part and sum, fine part and sum, pick, gate.
-    motion: [Vec<u8>; 6],
+    motion: [Bytes; 6],
+    /// Compiled by build.rs, not here.
+    precompiled: bool,
 }
 
-static CODE: OnceLock<Code> = OnceLock::new();
+/// Shader code: build.rs's, in the program, or compiled here.
+type Bytes = std::borrow::Cow<'static, [u8]>;
 
+// What build.rs compiled: PRECOMPILED_FROM, the three sources above as it read
+// them from this file, and PRECOMPILED_CODE, the code of VSMain, PSMain,
+// PSCompare, PSTone and MOTION_SHADER's six entry points, in `Code`'s order;
+// None for both where the build could not compile them.
+include!(concat!(env!("OUT_DIR"), "/glass_shaders.rs"));
+
+/// The code build.rs compiled, if it compiled the very sources above (decided
+/// while this file compiles): then nothing is compiled at start, which took
+/// about half a second.
+static PRECOMPILED: Option<Code> = match (PRECOMPILED_FROM, PRECOMPILED_CODE) {
+    (Some([shader, motion, compare]), Some([vs, ps, cmp, tone, m0, m1, m2, m3, m4, m5]))
+        if same(shader, SHADER) && same(motion, MOTION_SHADER) && same(compare, COMPARE_SHADER) =>
+    {
+        Some(Code {
+            vs: Bytes::Borrowed(vs),
+            ps: Bytes::Borrowed(ps),
+            cmp: Bytes::Borrowed(cmp),
+            tone: Bytes::Borrowed(tone),
+            motion: [
+                Bytes::Borrowed(m0),
+                Bytes::Borrowed(m1),
+                Bytes::Borrowed(m2),
+                Bytes::Borrowed(m3),
+                Bytes::Borrowed(m4),
+                Bytes::Borrowed(m5),
+            ],
+            precompiled: true,
+        })
+    }
+    _ => None,
+};
+
+/// `a == b`, for constants.
+const fn same(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// The shaders compiled here (`compiled`).
+static CODE: OnceLock<Code> = OnceLock::new();
+/// Set once the driver refused the precompiled code (never seen): the code
+/// compiled here is used from then on.
+static REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The shader code: build.rs's, else `compiled`.
 fn code() -> windows::core::Result<&'static Code> {
+    match &PRECOMPILED {
+        Some(c) if !REFUSED.load(Ordering::Relaxed) => Ok(c),
+        _ => compiled(),
+    }
+}
+
+/// The shaders compiled here, once.
+fn compiled() -> windows::core::Result<&'static Code> {
     if let Some(c) = CODE.get() {
         return Ok(c);
     }
@@ -1348,9 +1414,13 @@ fn code() -> windows::core::Result<&'static Code> {
             motion(c"PSPick")?,
             motion(c"PSGate")?,
         ],
+        precompiled: false,
     };
     Ok(CODE.get_or_init(|| c))
 }
+
+#[cfg(test)]
+mod precompiled_check;
 
 impl Gpu {
     /// Every GPU object of the glass, on the adapter that drives the window's
@@ -1358,6 +1428,38 @@ impl Gpu {
     /// hybrid-GPU laptops): the device, shaders and small targets, and the
     /// DirectComposition visual under the window's content.
     fn new(hwnd: HWND, lost: HANDLE, done: HANDLE) -> windows::core::Result<Self> {
+        Self::with_code(hwnd, lost, done, code()?)
+    }
+
+    /// `new`, with this shader code. Should the driver refuse code build.rs
+    /// compiled (never seen), the shaders compiled here, as before, are the
+    /// fallback, from then on.
+    fn with_code(
+        hwnd: HWND,
+        lost: HANDLE,
+        done: HANDLE,
+        code: &Code,
+    ) -> windows::core::Result<Self> {
+        let refused = std::cell::Cell::new(false);
+        match Self::create(hwnd, lost, done, code, &refused) {
+            Err(e) if code.precompiled && refused.get() => {
+                eprintln!("[FromZero] Glass: precompiled shaders refused ({e}), compiling them");
+                REFUSED.store(true, Ordering::Relaxed);
+                Self::create(hwnd, lost, done, compiled()?, &refused)
+            }
+            gpu => gpu,
+        }
+    }
+
+    /// `with_code` without the fallback; `refused` is set when the driver
+    /// refuses a shader's code.
+    fn create(
+        hwnd: HWND,
+        lost: HANDLE,
+        done: HANDLE,
+        code: &Code,
+        refused: &std::cell::Cell<bool>,
+    ) -> windows::core::Result<Self> {
         let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
         let factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }.ok();
         let adapter = factory
@@ -1370,11 +1472,11 @@ impl Gpu {
             }
         }
 
-        let code = code()?;
         let fail = || windows::core::Error::from(windows::Win32::Foundation::E_FAIL);
         let pixel_shader = |code: &[u8]| -> windows::core::Result<ID3D11PixelShader> {
             let mut ps = None;
-            unsafe { device.CreatePixelShader(code, None, Some(&mut ps))? };
+            unsafe { device.CreatePixelShader(code, None, Some(&mut ps)) }
+                .inspect_err(|_| refused.set(true))?;
             ps.ok_or_else(fail)
         };
         let [coarse_part, coarse_sum, fine_part, fine_sum, pick, gate] = &code.motion;
@@ -1423,7 +1525,9 @@ impl Gpu {
         let mut vs = None;
         let mut query = None;
         unsafe {
-            device.CreateVertexShader(&code.vs, None, Some(&mut vs))?;
+            device
+                .CreateVertexShader(&code.vs, None, Some(&mut vs))
+                .inspect_err(|_| refused.set(true))?;
             let q = D3D11_QUERY_DESC {
                 Query: D3D11_QUERY_OCCLUSION,
                 MiscFlags: 0,
@@ -1649,7 +1753,7 @@ fn adapter_luid(adapter: &IDXGIAdapter) -> Option<LUID> {
     unsafe { adapter.GetDesc() }.ok().map(|d| d.AdapterLuid)
 }
 
-fn compile(src: &str, entry: PCSTR, target: PCSTR) -> windows::core::Result<Vec<u8>> {
+fn compile(src: &str, entry: PCSTR, target: PCSTR) -> windows::core::Result<Bytes> {
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     let result = unsafe {
@@ -1677,7 +1781,7 @@ fn compile(src: &str, entry: PCSTR, target: PCSTR) -> windows::core::Result<Vec<
     }
     let code =
         code.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
-    Ok(unsafe { blob_bytes(&code) })
+    Ok(Bytes::Owned(unsafe { blob_bytes(&code) }))
 }
 
 unsafe fn blob_bytes(blob: &ID3DBlob) -> Vec<u8> {
