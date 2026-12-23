@@ -1,6 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { notesFor } from "../scripts/release-notes.mjs";
 
 const all = readFileSync(new URL("../RELEASE_NOTES.md", import.meta.url), "utf8");
@@ -42,4 +46,18 @@ test("every place that spells out the version says the same", () => {
       "index.html": version,
     },
   );
+});
+
+test("only the version being built can be released", () => {
+  const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+  const script = fileURLToPath(new URL("../scripts/release-notes.mjs", import.meta.url));
+  const folder = mkdtempSync(join(tmpdir(), "release-notes-"));
+  try {
+    const run = (tag) => spawnSync(process.execPath, [script, tag, join(folder, "notes.md")]);
+    assert.equal(run("v0.3.0").status, 1); // has notes, but the files would say another version
+    assert.equal(run("v" + version).status, 0);
+    assert.equal(readFileSync(join(folder, "notes.md"), "utf8"), notesFor("v" + version, all));
+  } finally {
+    rmSync(folder, { recursive: true });
+  }
 });

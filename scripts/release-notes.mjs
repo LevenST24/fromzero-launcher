@@ -1,5 +1,6 @@
 // Writes one version's section of RELEASE_NOTES.md to a file:
 //   node scripts/release-notes.mjs v0.4.0 notes.md
+// Fails unless that is the version being built.
 // A section starts at its "# … FromZero Launcher vX" heading and ends at the
 // next one; the rule between two sections belongs to neither.
 
@@ -21,6 +22,11 @@ export function notesFor(version, markdown) {
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const [version, output] = process.argv.slice(2);
+  const built = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
+  if (version !== `v${built}`) {
+    console.error(`${version} would publish files that say v${built}: change the version first`);
+    process.exit(1);
+  }
   const all = readFileSync(new URL("../RELEASE_NOTES.md", import.meta.url), "utf8");
   const notes = notesFor(version, all);
   if (!notes) {
