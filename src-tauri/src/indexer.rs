@@ -68,14 +68,14 @@ fn removes_or_explains(shortcut: &Shortcut) -> bool {
     }
     name.split(|c: char| !c.is_ascii_alphanumeric())
         .any(|word| match word {
-            "uninstall" | "help" => true,
             // Such a program does not remove itself: that is unins000.exe,
             // uninstall.exe or a program told so by its arguments.
             _ if word.ends_with("uninstaller") => {
                 let program = program_name("", &shortcut.target).to_lowercase();
                 program.is_empty() || program.starts_with("unins") || !shortcut.arguments.is_empty()
             }
-            _ => false,
+            // "UninstallApp" and "OnlineHelp", too.
+            _ => word.starts_with("uninstall") || word.ends_with("help"),
         })
 }
 
@@ -952,6 +952,8 @@ mod tests {
         for (name, target, arguments) in [
             ("Uninstall", "C:\\App\\remove.exe", ""),
             ("App Uninstall", "C:\\App\\remove.exe", ""),
+            ("UninstallApp", "C:\\App\\remove.exe", ""),
+            ("OnlineHelp", "C:\\App\\app.chm", ""),
             ("卸载微信", "C:\\WeChat\\remove.exe", ""),
             ("App Uninstaller", "C:\\App\\unins000.exe", ""),
             ("App Uninstaller", "C:\\App\\Uninstaller.exe", ""),
