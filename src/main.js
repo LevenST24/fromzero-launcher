@@ -26,6 +26,7 @@ import {
   suspendSearch,
   renderRecentApps,
   createIconElement,
+  holdRows,
   updateSelectionVisual,
   executeItemAction,
   fileOf,
@@ -176,9 +177,15 @@ function bindCoreUiEvents() {
   resultsList.addEventListener("pointermove", (event) => {
     if (!event.movementX && !event.movementY) return;
     const index = resultIndexFromEvent(event);
-    if (index === null || index === state.selectedIndex) return;
+    if (index === null) return;
+    // On its way to the row that is selected already. The search on the web is
+    // only there for want of anything better, which may still come.
+    if (index === state.selectedIndex) {
+      if (state.filteredItems[index].type !== "web") holdRows();
+      return;
+    }
     state.selectedIndex = index;
-    updateSelectionVisual();
+    updateSelectionVisual({ reveal: false });
   });
 }
 
