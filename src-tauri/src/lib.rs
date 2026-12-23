@@ -165,6 +165,7 @@ pub fn run() {
         .manage(AppState {
             apps: Mutex::default(),
             refresh_lock: Mutex::new(()),
+            scanned: Mutex::new(None),
             search_epoch: Default::default(),
             settings_lock: Mutex::new(()),
             shortcut: Mutex::default(),
