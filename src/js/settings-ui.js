@@ -37,7 +37,6 @@ let backupGlassSettings = null;
 let currentShortcut = "Ctrl+Alt+Space";
 let peekTimer = null;
 let isRecording = false;
-let previouslyFocusedElement = null;
 
 // Single source of truth for all glass/layout sliders
 // (drives listeners, state reads, and UI sync below).
@@ -229,7 +228,6 @@ function showSettingsError(message) {
 }
 
 export function openSettings() {
-  previouslyFocusedElement = document.activeElement;
   switchTab("general");
   if (settingsOverlay) {
     settingsOverlay.classList.add("active");
@@ -273,15 +271,8 @@ export function closeSettings() {
     backupGlassSettings = null;
   }
 
-  if (
-    previouslyFocusedElement instanceof HTMLElement &&
-    previouslyFocusedElement.isConnected
-  ) {
-    previouslyFocusedElement.focus();
-  } else if (searchInput) {
-    searchInput.focus();
-  }
-  previouslyFocusedElement = null;
+  // Not the button that opened the settings: typing would go nowhere.
+  searchInput?.focus();
 }
 
 /** Say so, next to the setting too, when the chosen hotkey does not work. */

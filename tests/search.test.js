@@ -376,6 +376,34 @@ test("empty file prefixes and clearing the input leave no actionable results", a
   assert.equal(await input.getAttribute("aria-activedescendant"), null);
 });
 
+test("typing reaches the search box after a click and after the settings", async (t) => {
+  const { page, input, resolve } = await launcher(t);
+  const typed = async (keys) => {
+    await page.keyboard.type(keys);
+    return input.inputValue();
+  };
+  await input.fill("wx");
+  await page.locator(".result-item").first().click();
+  assert.equal(await typed("y"), "wxy");
+  await page.locator(".footer").click();
+  assert.equal(await typed("z"), "wxyz");
+
+  await page.locator("#settings-toggle").click();
+  await page.locator("#settings-cancel").click();
+  assert.equal(await typed("!"), "wxyz!");
+  await page.locator("#settings-toggle").focus();
+  assert.equal(await typed("?"), "wxyz!?");
+
+  // Text in the preview can still be selected.
+  await input.fill("C:\\");
+  await page.clock.runFor(180);
+  await resolve([file("notes.txt")]);
+  await page.clock.runFor(80);
+  await page.getByText("Text of C:\\notes.txt").dblclick();
+  assert.notEqual(await page.evaluate(() => getSelection().toString()), "");
+  assert.equal(await typed("a"), "C:\\a");
+});
+
 test("holding Enter does not confirm a system action", async (t) => {
   const { input, page, calls } = await launcher(t);
   await input.fill("> restart");
