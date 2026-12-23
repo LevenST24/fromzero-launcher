@@ -547,37 +547,45 @@ fn centered(screen: (i32, i32, u32, u32), size: (u32, u32)) -> (i32, i32) {
     )
 }
 
-/// Move the hidden window to the screen the mouse is on. On the same screen it
-/// stays where it is.
+/// Move the hidden window to the middle of the screen the mouse is on, also
+/// where that screen has another resolution than last time.
 #[cfg(target_os = "windows")]
 fn follow_mouse(window: &tauri::WebviewWindow) {
-    // The WebGL glass captures the primary screen only, where the window
-    // opens.
-    if window.is_visible().unwrap_or(true) || !crate::native_glass::is_ready() {
+    if window.is_visible().unwrap_or(true) {
         return;
     }
     let screens = || -> tauri::Result<_> {
-        let mouse = window.cursor_position()?;
-        let to = window.monitor_from_point(mouse.x, mouse.y)?;
-        Ok((window.current_monitor()?, to, window.outer_size()?))
+        let from = window.current_monitor()?;
+        // The WebGL glass captures the primary screen only, where the window
+        // opens.
+        let to = if crate::native_glass::is_ready() {
+            let mouse = window.cursor_position()?;
+            window.monitor_from_point(mouse.x, mouse.y)?
+        } else {
+            from.clone()
+        };
+        Ok((from, to, window.outer_position()?, window.outer_size()?))
     };
-    let Ok((from, Some(to), size)) = screens() else {
+    let Ok((from, Some(to), position, size)) = screens() else {
         return;
     };
     let scale = match &from {
-        Some(from) if from.position() == to.position() => return,
-        Some(from) => to.scale_factor() / from.scale_factor(),
-        None => 1.0,
+        Some(from) if from.position() != to.position() => to.scale_factor() / from.scale_factor(),
+        _ => 1.0,
     };
     let size = size.to_logical::<f64>(1.0).to_physical::<u32>(scale);
+    // Without the taskbar, as Tauri centres the window at the start.
+    let area = to.work_area();
     let screen = (
-        to.position().x,
-        to.position().y,
-        to.size().width,
-        to.size().height,
+        area.position.x,
+        area.position.y,
+        area.size.width,
+        area.size.height,
     );
     let (x, y) = centered(screen, (size.width, size.height));
-    let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
+    if (x, y) != (position.x, position.y) {
+        let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
+    }
 }
 
 /// Show the main window and force it to the foreground. `set_focus` alone is
