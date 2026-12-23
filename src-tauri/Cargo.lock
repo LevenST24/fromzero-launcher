@@ -1100,7 +1100,6 @@ dependencies = [
  "tauri-plugin-single-instance",
  "tokio",
  "webview2-com",
- "winapi",
  "windows",
  "windows-capture",
  "zip",

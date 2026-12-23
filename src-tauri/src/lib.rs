@@ -1,6 +1,5 @@
 mod capture;
 mod commands;
-mod dwm;
 #[cfg(any(target_os = "windows", test))]
 mod environment;
 #[cfg(target_os = "windows")]
@@ -417,22 +416,26 @@ pub fn run() {
 
 #[cfg(target_os = "windows")]
 fn remove_dwm_border(window: &WebviewWindow) {
-    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
-    const DWMWA_BORDER_COLOR: u32 = 34;
-    const DWMWCP_DONOTROUND: u32 = 1;
-    const DWM_COLOR_NONE: u32 = 0xFFFFFFFE;
-
-    if let Ok(hwnd) = window.hwnd() {
-        let raw_hwnd = hwnd.0;
-        match dwm::set_dwm_attribute(raw_hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND) {
-            Ok(()) => eprintln!(
-                "[FromZero] ✓ Native DWM window rounding disabled (letting WebGL shape corners)"
-            ),
-            Err(e) => eprintln!("[FromZero] DWM disable rounding failed: {e}"),
-        }
-        match dwm::set_dwm_attribute(raw_hwnd, DWMWA_BORDER_COLOR, DWM_COLOR_NONE) {
-            Ok(()) => eprintln!("[FromZero] ✓ Native DWM border color removed"),
-            Err(e) => eprintln!("[FromZero] DWM border color removal failed: {e}"),
+    use windows::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+    };
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+    for (what, attribute, value) in [
+        (
+            "rounding",
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            DWMWCP_DONOTROUND.0 as u32,
+        ),
+        ("border color", DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE),
+    ] {
+        // SAFETY: `value` outlives the call, and its real length is given.
+        // Windows 10 knows neither attribute, and says so.
+        match unsafe { DwmSetWindowAttribute(hwnd, attribute, (&raw const value).cast(), 4) } {
+            Ok(()) => eprintln!("[FromZero] ✓ Native DWM {what} removed"),
+            Err(e) => eprintln!("[FromZero] DWM {what} removal failed: {e}"),
         }
     }
 }
@@ -443,23 +446,19 @@ fn remove_dwm_border(window: &WebviewWindow) {
 /// Setting it anew before it is shown helps, if it was off in between.
 #[cfg(target_os = "windows")]
 fn exclude_from_capture(window: &WebviewWindow) {
-    use std::ffi::c_void;
-    extern "system" {
-        fn SetWindowDisplayAffinity(hwnd: *mut c_void, affinity: u32) -> i32;
-    }
-    const WDA_NONE: u32 = 0;
-    const WDA_EXCLUDEFROMCAPTURE: u32 = 0x11;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    };
     if let Ok(hwnd) = window.hwnd() {
-        // SAFETY: hwnd is a valid window handle obtained from Tauri's WebviewWindow.
-        // SetWindowDisplayAffinity is safe to call with these values on any valid HWND.
+        // SAFETY: plain calls on the launcher's own window.
         let result = unsafe {
             if native_glass::is_windows_10() {
-                SetWindowDisplayAffinity(hwnd.0, WDA_NONE);
+                let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
             }
-            SetWindowDisplayAffinity(hwnd.0, WDA_EXCLUDEFROMCAPTURE)
+            SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
         };
-        if result == 0 {
-            eprintln!("[FromZero] Warning: SetWindowDisplayAffinity failed");
+        if let Err(e) = result {
+            eprintln!("[FromZero] Warning: SetWindowDisplayAffinity failed: {e}");
         }
     }
 }
