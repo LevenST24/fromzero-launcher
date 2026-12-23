@@ -875,7 +875,7 @@ test("a launcher left from inside a PDF is ready to type in at the next summon",
     listeners["tauri://blur"]({});
   });
   await page.clock.runFor(500);
-  assert.equal((await calls("hide")).length, 1);
+  assert.equal((await calls("hide_if_left")).length, 1);
   assert.equal(await page.evaluate(() => document.activeElement.id), "search-input");
 });
 
@@ -1122,6 +1122,32 @@ test("a screen reader hears each row once and no closed preview", async (t) => {
   assert.equal(await page.locator("#preview-header").isVisible(), false);
 });
 
+test("a click elsewhere right after summoning hides the launcher too", async (t) => {
+  const { page, calls } = await launcher(t);
+  await page.clock.runFor(1000);
+  // Once after the page has heard of the focus, once before.
+  for (const heard of [true, false]) {
+    const before = (await calls("hide_if_left")).length;
+    await page.evaluate((heard) => {
+      if (heard) window.dispatchEvent(new Event("focus"));
+      document.hasFocus = () => false;
+      window.dispatchEvent(new Event("blur"));
+      listeners["tauri://blur"]({});
+    }, heard);
+    await page.clock.runFor(500);
+    assert.equal((await calls("hide_if_left")).length, before + 1);
+  }
+  // Summoned again at once, it stays.
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event("focus"));
+    window.dispatchEvent(new Event("blur"));
+    delete document.hasFocus;
+    window.dispatchEvent(new Event("focus"));
+  });
+  await page.clock.runFor(500);
+  assert.equal((await calls("hide_if_left")).length, 2);
+});
+
 test("an app list refresh while hidden waits for the next summon", async (t) => {
   const { page, input, calls, resolve } = await launcher(t);
   await input.fill("wx");
@@ -1164,14 +1190,14 @@ test("a click into the PDF is no blur; leaving the launcher from there hides it"
   await page.evaluate(() => window.dispatchEvent(new Event("blur")));
   await page.clock.runFor(500);
   assert.deepEqual(await calls("stop_bg_capture"), []);
-  assert.deepEqual(await calls("hide"), []);
+  assert.deepEqual(await calls("hide_if_left"), []);
   await page.evaluate(() => {
     document.hasFocus = () => false;
     listeners["tauri://blur"]({});
   });
   await page.clock.runFor(500);
   assert.equal((await calls("stop_bg_capture")).length, 1);
-  assert.equal((await calls("hide")).length, 1);
+  assert.equal((await calls("hide_if_left")).length, 1);
 });
 
 test("a press on an app's icon that moves a little still opens the app", async (t) => {
