@@ -146,9 +146,10 @@ fn is_url_file(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("url"))
 }
 
-/// The value of `key` in a .url file, which is an ini file.
+/// The value of `key` in a .url file, which is an ini file: Windows writes those
+/// in the system's own encoding, GBK in China.
 fn url_file_value(file: &Path, key: &str) -> Option<String> {
-    let text = String::from_utf8_lossy(&fs::read(file).ok()?).into_owned();
+    let text = crate::preview::decode_text(&fs::read(file).ok()?, false)?;
     text.lines().find_map(|line| {
         let (name, value) = line.split_once('=')?;
         (name.trim().eq_ignore_ascii_case(key) && !value.trim().is_empty())
@@ -988,6 +989,22 @@ mod tests {
         assert_eq!(icon_file(no_icon.to_str().unwrap()), no_icon);
         assert!(url_shortcut(&web).is_none());
         assert!(url_shortcut(&empty).is_none());
+        // A folder with a Chinese name, as Windows writes it on a Chinese system.
+        #[cfg(target_os = "windows")]
+        {
+            let icon = dir.join("游戏.ico");
+            fs::write(&icon, b"x").unwrap();
+            let text = format!("URL=steam://rungameid/1\r\nIconFile={}\\", dir.display());
+            let mut bytes = text.into_bytes();
+            bytes.extend(b"\xD3\xCE\xCF\xB7.ico\r\n");
+            let game = dir.join("gbk.url");
+            fs::write(&game, bytes).unwrap();
+            assert_eq!(
+                url_shortcut(&game).unwrap().arguments,
+                "steam://rungameid/1"
+            );
+            assert_eq!(icon_file(game.to_str().unwrap()), icon);
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 
