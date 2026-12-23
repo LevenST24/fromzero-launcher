@@ -370,7 +370,7 @@ pub async fn launch_app(path: String, state: State<'_, AppState>) -> Result<(), 
     let path = clean_path_str(path);
     let path_buf = std::path::PathBuf::from(&path);
     if !indexer::is_packaged(&path) && !path_buf.exists() {
-        return Err(format!("应用文件路径不存在: {}", path));
+        return Err("找不到这个程序，可能已经卸载".to_string());
     }
 
     // Security verification: Whitelist execution to only allow files in scanned apps cache
@@ -381,7 +381,7 @@ pub async fn launch_app(path: String, state: State<'_, AppState>) -> Result<(), 
     };
 
     if !is_whitelisted {
-        return Err("Security Error: Target application is not in the whitelist".to_string());
+        return Err("这个程序不在应用列表里".to_string());
     }
 
     tokio::task::spawn_blocking(move || {
@@ -406,7 +406,7 @@ pub async fn launch_app(path: String, state: State<'_, AppState>) -> Result<(), 
                 }
             }
         }
-        shell_open(&path, folder).map_err(|e| format!("Failed to launch app: {}", e))
+        shell_open(&path, folder)
     })
     .await
     .map_err(|e| format!("Launch thread failed: {}", e))?
@@ -443,11 +443,11 @@ pub async fn open_folder(path: String) -> Result<(), String> {
 
         // Security restriction: Force path to be a directory, preventing EXE execution
         if !path_buf.is_dir() {
-            return Err("Security Error: The path is not a folder directory".to_string());
+            return Err("这不是文件夹".to_string());
         }
 
         let folder = clean_path_str(path_buf.to_string_lossy().into_owned());
-        shell_open(&folder, None).map_err(|e| format!("Failed to open folder: {}", e))
+        shell_open(&folder, None)
     })
     .await
     .map_err(|e| format!("Open thread failed: {}", e))?
@@ -483,7 +483,6 @@ pub async fn open_search(url: String) -> Result<(), String> {
     tokio::task::spawn_blocking(move || shell_open(&url, None))
         .await
         .map_err(|e| format!("Open thread failed: {}", e))?
-        .map_err(|e| format!("Failed to open search: {}", e))
 }
 
 #[tauri::command]
@@ -1301,8 +1300,9 @@ pub async fn open_file(app: AppHandle, path: String, confirmed: bool) -> Result<
         }
 
         // Through the shell, like a double click in Explorer: Windows still
-        // warns about files from the internet and asks for administrator rights.
-        open::that(&path_clean).map_err(|e| format!("无法打开文件: {}", e))?;
+        // warns about files from the internet and asks for administrator
+        // rights, and a script starts in its own folder.
+        shell_open(&path_clean, std::path::Path::new(&path_clean).parent())?;
         Ok(true)
     })
     .await

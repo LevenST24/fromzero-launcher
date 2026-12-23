@@ -5,7 +5,7 @@
 
 use std::path::Path;
 use windows::core::{Interface, Result, PCWSTR, PWSTR};
-use windows::Win32::Foundation::SIZE;
+use windows::Win32::Foundation::{ERROR_CANCELLED, SIZE};
 use windows::Win32::Graphics::Gdi::{
     DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER,
     BI_RGB, DIB_RGB_COLORS, HBITMAP,
@@ -62,7 +62,11 @@ pub fn open(target: &str, directory: Option<&Path>) -> Result<()> {
         ..Default::default()
     };
     // SAFETY: the strings are NUL-terminated and outlive the call.
-    unsafe { ShellExecuteExW(&mut info) }
+    match unsafe { ShellExecuteExW(&mut info) } {
+        // The user said no to Windows' question for administrator rights.
+        Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => Ok(()),
+        result => result,
+    }
 }
 
 /// Opens the folder that holds `item` in Explorer, with the item selected.
@@ -426,6 +430,22 @@ mod tests {
             straight_alpha(vec![64, 128, 0, 128, 9, 9, 9, 0, 200, 10, 0, 255]),
             [128, 255, 0, 128, 9, 9, 9, 0, 200, 10, 0, 255]
         );
+    }
+
+    #[test]
+    fn scripts_start_in_their_own_folder() {
+        let dir = std::env::temp_dir().join(format!("fz open & run {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("write here.cmd");
+        std::fs::write(&script, "@echo off\r\necho done> ran.txt\r\n").unwrap();
+        open(script.to_str().unwrap(), script.parent()).unwrap();
+        let ran = dir.join("ran.txt");
+        let found = (0..100).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            ran.is_file()
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(found);
     }
 
     #[test]
