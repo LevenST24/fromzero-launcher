@@ -86,6 +86,14 @@ function bindCoreUiEvents() {
   }
 
   window.addEventListener("keydown", handleGlobalKeys);
+  // A click on a result or on an empty spot would take the focus out of the
+  // search box, and typing would go nowhere.
+  window.addEventListener("mousedown", (event) => {
+    if (settingsOverlay?.classList.contains("active")) return;
+    if (!event.target.closest("button, input, .preview-content")) {
+      event.preventDefault();
+    }
+  });
   window.addEventListener("blur", () => {
     // Focusing the embedded PDF can blur the top-level window too.
     if (document.hasFocus()) return;
@@ -220,8 +228,17 @@ async function handleGlobalKeys(e) {
     if (e.key === "Escape") closeSettings();
     return;
   }
+  // Typing always searches, also after a click into the preview or with Tab on
+  // a button. The key itself lands in the box, as the focus moves before that.
+  const button = e.target instanceof HTMLButtonElement;
+  if (
+    e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey &&
+    !(button && e.key === " ")
+  ) {
+    searchInput?.focus();
+  }
   // Enter on a focused button (reached with Tab) presses that button.
-  if (e.key === "Enter" && e.target instanceof HTMLButtonElement) return;
+  if (e.key === "Enter" && button) return;
   if (isHome() && !e.shiftKey && !e.ctrlKey && !e.altKey) {
     if (!(e.key === "Enter" && e.repeat) && handleHomeKey(e.key)) {
       e.preventDefault();
