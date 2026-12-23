@@ -435,7 +435,9 @@ async function showPreview(item) {
   try {
     const preview = await invoke("get_file_preview", { path: requestedPath });
     if (requestId !== previewRequestId) return;
-    cachePreview(requestedPath, preview);
+    // Why there is none can change without the file: it was only in the cloud, or
+    // another program was using it.
+    if (preview.file_type !== "binary") cachePreview(requestedPath, preview);
     applyPreview(preview);
   } catch (e) {
     if (requestId !== previewRequestId) return;
