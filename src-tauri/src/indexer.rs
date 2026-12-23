@@ -1,4 +1,4 @@
-use crate::libraries::{is_link, Game};
+use crate::libraries::{self, Game};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
@@ -312,11 +312,11 @@ pub fn scan_start_menu(app_handle: &AppHandle) -> Result<Vec<AppItem>, String> {
     Ok(apps)
 }
 
-/// What the game stores' own shortcuts among `apps` open.
-fn shortcut_links(apps: &[AppItem]) -> HashSet<String> {
+/// The games that the stores' own shortcuts among `apps` open.
+fn shortcut_games(apps: &[AppItem]) -> HashSet<String> {
     apps.iter()
         .filter(|app| is_url_file(Path::new(&app.path)))
-        .filter_map(|app| url_file_value(Path::new(&app.path), "URL"))
+        .filter_map(|app| libraries::id(&url_file_value(Path::new(&app.path), "URL")?))
         .collect()
 }
 
@@ -328,18 +328,24 @@ fn add_games(
     seen: &mut HashSet<String>,
     icons_dir: &Path,
 ) {
-    let links = shortcut_links(apps);
+    let with_shortcut = shortcut_games(apps);
     // Some games share a folder, like those of Half-Life 2.
     let mut programs = HashSet::new();
     for game in games {
         let mut state = ScanState::new(icons_dir, HashSet::new());
         let library = game.folder.parent().unwrap_or(&game.folder);
         state.detect(&game.folder, 0, library);
-        let listed = links.contains(&game.link) || !state.seen.is_disjoint(seen);
+        // Another one than the drive walk would take, perhaps.
+        let program = game.program.map(|file| file.to_string_lossy().into_owned());
+        state
+            .seen
+            .extend(program.iter().map(|file| file.to_lowercase()));
+        let listed = libraries::id(&game.link).is_some_and(|id| with_shortcut.contains(&id))
+            || !state.seen.is_disjoint(seen);
         if !listed {
             let folder = || game.folder.to_string_lossy().into_owned();
-            let program = state.apps.into_iter().next();
-            let target = program.map_or_else(folder, |app| app.target);
+            let found = || state.apps.into_iter().next().map(|app| app.target);
+            let target = program.or_else(found).unwrap_or_else(folder);
             apps.push(make_app_item(game.name, game.link, target, icons_dir));
         }
         programs.extend(state.seen);
@@ -351,14 +357,14 @@ fn add_games(
 /// found before, unless the Start Menu has them now.
 pub fn keep_libraries(apps: &mut Vec<AppItem>, previous: &[AppItem]) {
     let known: HashSet<String> = apps.iter().map(|a| a.target.to_lowercase()).collect();
-    let links = shortcut_links(apps);
+    let with_shortcut = shortcut_games(apps);
     apps.extend(
         previous
             .iter()
             // Found by the drive walk: the program itself, not a shortcut.
             .filter(|a| {
                 a.path == a.target && a.path.to_lowercase().ends_with(".exe")
-                    || is_link(&a.path) && !links.contains(&a.path)
+                    || libraries::id(&a.path).is_some_and(|id| !with_shortcut.contains(&id))
             })
             .filter(|a| !known.contains(&a.target.to_lowercase()))
             .cloned(),
@@ -995,7 +1001,7 @@ pub fn scan_libraries(app_handle: &AppHandle, apps: &mut Vec<AppItem>, previous:
     // Seed dedup with Start Menu targets so a game already pinned there isn't
     // duplicated by the drive walk.
     let mut seen: HashSet<String> = apps.iter().map(|a| a.target.to_lowercase()).collect();
-    add_games(apps, crate::libraries::installed(), &mut seen, &icons_dir);
+    add_games(apps, libraries::installed(), &mut seen, &icons_dir);
     let mut state = ScanState::new(&icons_dir, seen);
 
     state.auto_scan();
@@ -1371,7 +1377,7 @@ mod tests {
     #[test]
     fn a_steam_game_is_listed_once_and_started_by_steam() {
         let top = std::env::temp_dir().join(format!("fz-games-{}", std::process::id()));
-        crate::libraries::tests::install(
+        libraries::tests::install(
             &top,
             &[
                 ("Steam", 367520, "Hollow Knight", "Hollow Knight", 4),
@@ -1409,7 +1415,7 @@ mod tests {
 
         let mut apps = start_menu.to_vec();
         let mut seen = apps.iter().map(|a| a.target.to_lowercase()).collect();
-        let games = crate::libraries::steam_games(&top.join("Steam"));
+        let games = libraries::steam_games(&top.join("Steam"));
         add_games(&mut apps, games, &mut seen, &top);
         let mut state = ScanState::new(&top, seen);
         for folder in ["Steam", "Library"] {
