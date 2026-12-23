@@ -118,13 +118,18 @@ function bindCoreUiEvents() {
       searchInput?.focus();
     }
   });
-  window.addEventListener("blur", () => {
+  const leave = () => {
     // Focusing the embedded PDF can blur the top-level window too.
     if (document.hasFocus()) return;
     suspendSearch();
     pausePreview();
     clearHomeSelection();
-  });
+  };
+  window.addEventListener("blur", leave);
+  // The page hears nothing when the PDF loses the focus to another program.
+  listen("tauri://blur", leave).catch((e) =>
+    console.warn("[FromZero] No window blur events:", e),
+  );
   window.addEventListener("pagehide", cancelSearch);
   // The browser's own menu (back, reload, print) is only of use where there
   // is text to copy or paste.
