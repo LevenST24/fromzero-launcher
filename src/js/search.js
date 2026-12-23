@@ -376,7 +376,8 @@ async function loadFiles(search) {
         badge: "错误",
         data: path,
       }];
-      search.done = true;
+      // Never done, so that the next summon looks again: the drive may have
+      // been plugged in or unlocked meanwhile.
       renderResults({ reveal: true });
       return;
     }
