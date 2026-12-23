@@ -20,13 +20,26 @@ import {
 } from "./icons.js";
 import { getFileIcon, triggerPreview, hidePreview } from "./preview.js";
 
-// System commands. `alias` keeps the English names searchable.
+// System commands. `words` are what people call them; the exact word also finds
+// the command without the ">".
 const SYSTEM_COMMANDS = [
-  { key: "lock", name: "锁定屏幕", alias: "lock screen", desc: "锁定当前的 Windows 会话" },
-  { key: "sleep", name: "休眠系统", alias: "sleep", desc: "使计算机进入低功耗睡眠状态" },
-  { key: "shutdown", name: "关闭计算机", alias: "shutdown", desc: "关闭电源并退出所有应用" },
-  { key: "restart", name: "重启计算机", alias: "restart", desc: "重新启动操作系统" },
+  { key: "lock", name: "锁定屏幕", words: ["锁屏", "锁定", "lock screen", "suoping"], desc: "锁定当前的 Windows 会话" },
+  { key: "sleep", name: "休眠系统", words: ["睡眠", "休眠", "待机", "sleep", "shuimian", "xiumian"], desc: "使计算机进入低功耗睡眠状态" },
+  { key: "shutdown", name: "关闭计算机", words: ["关机", "关闭电脑", "shutdown", "guanji"], desc: "关闭电源并退出所有应用" },
+  { key: "restart", name: "重启计算机", words: ["重启", "重新启动", "重启电脑", "restart", "reboot", "chongqi"], desc: "重新启动操作系统" },
 ];
+
+function commandResults(matches) {
+  return SYSTEM_COMMANDS.filter((cmd) => [cmd.name, ...cmd.words].some(matches))
+    .map((cmd) => ({
+      type: "sys",
+      title: cmd.name,
+      subtitle: cmd.desc,
+      icon: iconRef(cmd.key),
+      badge: "系统",
+      data: cmd.key,
+    }));
+}
 
 // Helper: generate engine display name from prefix
 export function getEngineName(prefix) {
@@ -239,7 +252,8 @@ export function cancelSearch() {
 // stops (no disk scan while hidden) and focus reruns it. System commands are
 // never marked done: a half-confirmed shutdown must not survive hiding.
 export function suspendSearch() {
-  if (!activeSearch?.done) cancelSearch();
+  const asked = state.filteredItems.some((item) => item.confirmed);
+  if (!activeSearch?.done || asked) cancelSearch();
 }
 
 export function resumeSearch() {
@@ -431,17 +445,7 @@ async function startSearch(search, deferFiles) {
   if (query.startsWith(">")) {
     setIndicator("command");
     const subQuery = query.slice(1).trim().toLowerCase();
-    state.filteredItems = SYSTEM_COMMANDS.filter(
-      (cmd) =>
-        cmd.alias.includes(subQuery) || cmd.name.includes(subQuery),
-    ).map((cmd) => ({
-      type: "sys",
-      title: cmd.name,
-      subtitle: cmd.desc,
-      icon: iconRef(cmd.key),
-      badge: "系统",
-      data: cmd.key,
-    }));
+    state.filteredItems = commandResults((word) => word.includes(subQuery));
     renderResults({ reveal: true });
     return; // never done: see suspendSearch
   }
@@ -503,6 +507,11 @@ async function startSearch(search, deferFiles) {
   } catch (error) {
     if (activeSearch !== search) return;
     console.error("[FromZero] App search failed:", error);
+  }
+  // Only the Chinese words: a file may well be called "sleep".
+  const word = query.trim();
+  if (/^\p{Script=Han}+$/u.test(word)) {
+    state.filteredItems.push(...commandResults((w) => w === word));
   }
   if (Array.from(query.trim()).length < 2) {
     appendFallback(query);
@@ -690,14 +699,12 @@ export function updateSelectionVisual() {
   }
 }
 
-// Turn a row into a question. It must not survive hiding, so the finished
-// list no longer counts as done (see suspendSearch).
+// Turn a row into a question. It must not survive hiding (see suspendSearch).
 function askInRow(item, title, subtitle) {
   item.confirmed = true;
   item.title = title;
   item.subtitle = subtitle;
   item.icon = iconRef("warning");
-  if (activeSearch) activeSearch.done = false;
   renderResults();
 }
 
