@@ -1,6 +1,6 @@
 // === Liquid Glass: WebGL pipeline, frame pump & capture lifecycle ===
 
-import { invoke, appWindow } from "./tauri.js";
+import { invoke, listen, appWindow } from "./tauri.js";
 import { launcherContainer, bgCanvas, searchInput, settingsOverlay } from "./dom.js";
 import { renderRecentApps } from "./search.js";
 
@@ -137,7 +137,7 @@ function startWatchdog() {
         lastFrameTime = Date.now(); // Reset time to avoid multiple triggers
         try {
           const gen = ++captureGeneration;
-          await invoke("stop_bg_capture");
+          await invoke("stop_bg_capture", { restart: true });
           if (gen === captureGeneration && pumping) {
             await invoke("start_bg_capture");
           }
@@ -156,7 +156,17 @@ function stopWatchdog() {
   }
 }
 
+// The launcher is ready to type in at once. Selecting the old query replaces
+// it with the first key, so this must not come later: by then the first
+// letters of the new query are in the box, and they would be replaced.
+function focusSearch() {
+  if (!searchInput || settingsOverlay?.classList.contains("active")) return;
+  searchInput.focus();
+  searchInput.select();
+}
+
 export async function handleWindowFocus() {
+  focusSearch();
   if (backendReady) await backendReady;
   if (backend === "native") return startNativeGlass();
   // Guard against redundant re-entry: on startup this is called once early
@@ -204,13 +214,6 @@ export async function handleWindowFocus() {
       container.classList.remove("liquid-glass-active");
     }
   }
-
-  setTimeout(() => {
-    if (searchInput) {
-      searchInput.focus();
-      searchInput.select();
-    }
-  }, 50);
 }
 
 // Native glass: the layer is already on screen (lights only until the first
@@ -224,16 +227,11 @@ async function startNativeGlass() {
   } catch (e) {
     console.warn("[FromZero] Native glass capture unavailable:", e);
   }
-  setTimeout(() => {
-    if (searchInput) {
-      searchInput.focus();
-      searchInput.select();
-    }
-  }, 50);
 }
 
 async function handleWindowBlur() {
-  const gen = ++captureGeneration;
+  if (glassState === "Stopping") return;
+  ++captureGeneration;
   glassState = "Stopping";
   pumping = false;
   stopWatchdog();
@@ -275,7 +273,15 @@ export function initGlassLifecycle() {
       else initSharedFrameTransport();
     });
   window.addEventListener("focus", handleWindowFocus);
-  window.addEventListener("blur", handleWindowBlur);
+  // Clicking into the PDF preview blurs the page, but the launcher is still in
+  // use. The page hears nothing when the PDF then loses the focus to another
+  // program; the window does.
+  window.addEventListener("blur", () => {
+    if (!document.hasFocus()) handleWindowBlur();
+  });
+  listen("tauri://blur", handleWindowBlur).catch((e) =>
+    console.warn("[FromZero] No window blur events:", e),
+  );
   lastShowTime = Date.now();
 }
 
