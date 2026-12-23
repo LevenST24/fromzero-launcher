@@ -35,6 +35,7 @@ enum PreviewKind {
     ArchiveZip,
     ArchiveTar,
     ArchiveGzip,
+    ArchiveRar,
     Binary,
 }
 
@@ -87,6 +88,7 @@ fn classify(ext: &str) -> PreviewKind {
         "zip" | "jar" | "apk" | "epub" | "whl" | "nupkg" | "vsix" => PreviewKind::ArchiveZip,
         "tar" => PreviewKind::ArchiveTar,
         "gz" | "tgz" => PreviewKind::ArchiveGzip,
+        "rar" => PreviewKind::ArchiveRar,
 
         // Plain / source text
         "txt" | "md" | "markdown" | "json" | "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "rs"
@@ -111,7 +113,8 @@ fn kind_label(kind: PreviewKind) -> &'static str {
         PreviewKind::Archive7z
         | PreviewKind::ArchiveZip
         | PreviewKind::ArchiveTar
-        | PreviewKind::ArchiveGzip => "archive",
+        | PreviewKind::ArchiveGzip
+        | PreviewKind::ArchiveRar => "archive",
         PreviewKind::Binary => "binary",
     }
 }
@@ -297,6 +300,9 @@ pub fn build_preview(
             extract_or_err(label, office::preview_xlsx(path), size, modified)
         }
         PreviewKind::Archive7z => extract_or_err(label, archive::preview_7z(path), size, modified),
+        PreviewKind::ArchiveRar => {
+            extract_or_err(label, archive::preview_rar(path), size, modified)
+        }
         PreviewKind::ArchiveZip => {
             extract_or_err(label, archive::preview_zip(path), size, modified)
         }
@@ -305,7 +311,7 @@ pub fn build_preview(
         }
         PreviewKind::ArchiveGzip => ok(
             label,
-            archive::preview_gzip_hint(path, size),
+            archive::list_tar_gz_or_hint(path, size),
             size,
             modified,
         ),
