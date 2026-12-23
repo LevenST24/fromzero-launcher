@@ -25,7 +25,7 @@ impl AppIndex {
             items: Arc::from(apps),
             keys: apps
                 .iter()
-                .map(|app| AppKeys::new(&app.name, &app.program))
+                .map(|app| AppKeys::new(&app.name, &app.program).or_name(app.file_name()))
                 .collect(),
         }
     }

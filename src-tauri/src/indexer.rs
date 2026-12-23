@@ -21,6 +21,15 @@ pub struct AppItem {
     pub icon_path: String,
 }
 
+impl AppItem {
+    /// The file name of the shortcut where Windows shows another one: "Command
+    /// Prompt" for 命令提示符.
+    pub fn file_name(&self) -> Option<&str> {
+        let (stem, extension) = self.path.rsplit(['\\', '/']).next()?.rsplit_once('.')?;
+        (extension.eq_ignore_ascii_case("lnk") && stem != self.name).then_some(stem)
+    }
+}
+
 /// Opens packaged apps (Microsoft Store and many of Windows' own) by id.
 const PACKAGED: &str = "shell:AppsFolder\\";
 
@@ -202,11 +211,17 @@ fn read_shortcuts(files: &[PathBuf]) -> Result<Vec<Shortcut>, String> {
             // file; the shell opens the .lnk itself.
             let (target, arguments) = reader.read(file).unwrap_or_default();
             let path = file.to_string_lossy().into_owned();
+            // Windows' own shortcuts have English file names in every language.
+            let shown = file
+                .with_file_name("desktop.ini")
+                .exists()
+                .then(|| reader.shown_name(file).ok())
+                .flatten();
             Some(Shortcut {
-                name: file
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
+                name: shown.unwrap_or_else(|| {
+                    let stem = file.file_stem().unwrap_or_default();
+                    stem.to_string_lossy().into_owned()
+                }),
                 target: if target.is_empty() {
                     path.clone()
                 } else {
@@ -1039,6 +1054,19 @@ mod tests {
             .map(|app| app.program)
             .collect();
         assert_eq!(programs, ["cmd", ""]);
+    }
+
+    #[test]
+    fn a_shortcut_shown_under_another_name_keeps_its_own() {
+        let item = |name: &str, path: &str| {
+            make_app_item(name.into(), path.into(), String::new(), Path::new(""))
+        };
+        let path = "C:\\Menu\\System Tools\\Command Prompt.lnk";
+        assert_eq!(item("命令提示符", path).file_name(), Some("Command Prompt"));
+        assert_eq!(item("Command Prompt", path).file_name(), None);
+        assert_eq!(item("Game", "D:\\Game\\start.exe").file_name(), None);
+        let calculator = "shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App";
+        assert_eq!(item("计算器", calculator).file_name(), None);
     }
 
     #[test]
