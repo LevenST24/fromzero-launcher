@@ -29,7 +29,7 @@ impl Launches {
 }
 
 /// App path -> launches.
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Usage(HashMap<String, Launches>);
 
