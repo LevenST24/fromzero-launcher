@@ -749,6 +749,66 @@ test("clear the search while files are loading without restoring results", async
   assert.equal(await page.locator("#welcome-screen").isVisible(), true);
 });
 
+// A file list whose first preview holds a frame with the keyboard, as a PDF
+// has after a click.
+async function keyboardInPdf({ page, input, resolve }) {
+  await input.fill("C:\\");
+  await page.clock.runFor(180);
+  await resolve([file("notes.txt"), file("more.txt")]);
+  await page.clock.runFor(80);
+  await page.getByText("Text of C:\\notes.txt").waitFor();
+  await page.evaluate(() => new Promise((done) => {
+    const frame = document.createElement("iframe");
+    frame.srcdoc = "PDF";
+    frame.onload = done;
+    document.getElementById("preview-content").replaceChildren(frame);
+  }));
+  await page.locator("#preview-content iframe").click();
+  assert.equal(await page.evaluate(() => document.activeElement.tagName), "IFRAME");
+}
+
+test("a click on a result takes the keyboard back from a PDF", async (t) => {
+  const { page, input, calls, resolve } = await launcher(t);
+  await keyboardInPdf({ page, input, resolve });
+  await page.locator(".result-item").nth(1).click();
+  await page.keyboard.press("Enter");
+  assert.deepEqual((await calls("open_file")).map((c) => c.path), ["C:\\more.txt"]);
+});
+
+test("a launcher left from inside a PDF is ready to type in at the next summon", async (t) => {
+  const { page, input, calls, resolve } = await launcher(t);
+  await page.clock.runFor(1000);
+  await keyboardInPdf({ page, input, resolve });
+  await page.evaluate(() => {
+    document.hasFocus = () => false;
+    listeners["tauri://blur"]({});
+  });
+  await page.clock.runFor(500);
+  assert.equal((await calls("hide")).length, 1);
+  assert.equal(await page.evaluate(() => document.activeElement.id), "search-input");
+});
+
+test("Space in a player is for the player, letters still search", async (t) => {
+  const { page, input, resolve } = await launcher(t);
+  await input.fill("f a");
+  await page.clock.runFor(180);
+  await resolve([file("a.txt")]);
+  await page.clock.runFor(80);
+  await page.getByText("Text of C:\\a.txt").waitFor();
+  await page.evaluate(() => {
+    const player = document.createElement("audio");
+    player.controls = true;
+    document.getElementById("preview-content").replaceChildren(player);
+    player.focus();
+  });
+  assert.equal(await page.evaluate(() => document.activeElement.tagName), "AUDIO");
+  await page.keyboard.press("Space");
+  assert.equal(await page.evaluate(() => document.activeElement.tagName), "AUDIO");
+  assert.equal(await input.inputValue(), "f a");
+  await page.keyboard.type("b");
+  assert.equal(await input.inputValue(), "f ab");
+});
+
 test("files from deeper folders join the list until the user chooses", async (t) => {
   const { page, input, titles, calls, resolve } = await launcher(t);
   const search = async (query, files) => {
