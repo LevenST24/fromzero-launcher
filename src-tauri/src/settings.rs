@@ -250,33 +250,57 @@ pub fn get_settings_path(app_handle: &AppHandle) -> Option<PathBuf> {
     Some(config_dir)
 }
 
-pub fn load_settings(app_handle: &AppHandle) -> Settings {
-    if let Some(path) = get_settings_path(app_handle) {
-        if path.exists() {
-            if let Ok(content) = fs::read_to_string(&path) {
-                if let Ok(mut settings) = serde_json::from_str::<Settings>(&content) {
-                    settings.glass_settings.glass_fps =
-                        settings.glass_settings.glass_fps.clamp(15, 60);
-                    settings.glass_settings.migrate_style();
-                    if settings.shortcut == "Shift+Q" {
-                        settings.shortcut = default_shortcut();
-                    }
-                    // Older recordings stored "Control"; normalize to "Ctrl" for
-                    // consistent display (both parse identically for registration).
-                    if settings.shortcut.split('+').any(|p| p == "Control") {
-                        settings.shortcut = settings
-                            .shortcut
-                            .split('+')
-                            .map(|p| if p == "Control" { "Ctrl" } else { p })
-                            .collect::<Vec<_>>()
-                            .join("+");
-                    }
-                    return settings;
-                }
+/// Reads a settings file, which people also edit by hand: with a byte order
+/// mark, as some editors write, and leaving out the entries that make no
+/// sense. False if something was left out.
+fn parse_settings(content: &str) -> (Settings, bool) {
+    let content = content.trim_start_matches('\u{FEFF}');
+    if let Ok(settings) = serde_json::from_str(content) {
+        return (settings, true);
+    }
+    let mut good = serde_json::Map::new();
+    if let Ok(serde_json::Value::Object(entries)) = serde_json::from_str(content) {
+        for (key, value) in entries {
+            let entry = serde_json::Map::from_iter([(key.clone(), value.clone())]);
+            if serde_json::from_value::<Settings>(entry.into()).is_ok() {
+                good.insert(key, value);
             }
         }
     }
-    Settings::default()
+    let settings = serde_json::from_value(good.into()).unwrap_or_default();
+    (settings, false)
+}
+
+pub fn load_settings(app_handle: &AppHandle) -> Settings {
+    let Some(path) = get_settings_path(app_handle) else {
+        return Settings::default();
+    };
+    let Ok(content) = fs::read(&path) else {
+        return Settings::default();
+    };
+    let (mut settings, complete) = parse_settings(&String::from_utf8_lossy(&content));
+    if !complete {
+        // The next save replaces the file. Keep what the user wrote.
+        let copy = path.with_file_name("settings.broken.json");
+        eprintln!("[FromZero] Settings file has errors, kept as {copy:?}");
+        let _ = fs::write(copy, &content);
+    }
+    settings.glass_settings.glass_fps = settings.glass_settings.glass_fps.clamp(15, 60);
+    settings.glass_settings.migrate_style();
+    if settings.shortcut == "Shift+Q" {
+        settings.shortcut = default_shortcut();
+    }
+    // Older recordings stored "Control"; normalize to "Ctrl" for
+    // consistent display (both parse identically for registration).
+    if settings.shortcut.split('+').any(|p| p == "Control") {
+        settings.shortcut = settings
+            .shortcut
+            .split('+')
+            .map(|p| if p == "Control" { "Ctrl" } else { p })
+            .collect::<Vec<_>>()
+            .join("+");
+    }
+    settings
 }
 
 #[cfg(target_os = "windows")]
@@ -360,6 +384,31 @@ pub fn save_settings(app_handle: &AppHandle, settings: &Settings) -> Result<(), 
     }
 }
 
+/// Whether the user switched the launcher off under Windows' own startup apps
+/// (Task Manager, or Settings > Apps > Startup).
+#[cfg(target_os = "windows")]
+pub fn startup_disabled_in_windows(app_name: &str) -> bool {
+    use windows::core::{w, HSTRING};
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_BINARY};
+    let mut state = [0u8; 12];
+    let mut len = state.len() as u32;
+    // SAFETY: the buffer and its length outlive the call.
+    let found = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"),
+            &HSTRING::from(app_name),
+            RRF_RT_REG_BINARY,
+            None,
+            Some(state.as_mut_ptr().cast()),
+            Some(&mut len),
+        )
+    };
+    // The first byte is even while the entry is on; the last eight say when
+    // it was switched off.
+    found.is_ok() && state[0] % 2 == 1
+}
+
 pub fn apply_autostart_setting(app_handle: &tauri::AppHandle, enabled: bool) -> Result<(), String> {
     use tauri_plugin_autostart::ManagerExt;
     let autostart_manager = app_handle.autolaunch();
@@ -394,6 +443,61 @@ mod tests {
         assert!(settings.recent_apps.is_empty());
         assert!(settings.web_engines.contains_key("g"));
         assert_eq!(settings.web_engines["g"], "https://google.com/search?q={}");
+    }
+
+    /// Reads what Windows itself writes, so it needs the real registry.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn startup_switched_off_in_task_manager() {
+        use windows::core::{w, HSTRING};
+        use windows::Win32::System::Registry::{
+            RegDeleteKeyValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_BINARY,
+        };
+        let name = format!("fromzero-test-{}", std::process::id());
+        let key = w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run");
+        let set = |first: u8| {
+            let state = [
+                first, 0, 0, 0, 0x4F, 0x5E, 0xA1, 0x2B, 0x11, 0x5C, 0xDC, 0x01,
+            ];
+            // SAFETY: the value is as long as said.
+            let done = unsafe {
+                RegSetKeyValueW(
+                    HKEY_CURRENT_USER,
+                    key,
+                    &HSTRING::from(&name),
+                    REG_BINARY.0,
+                    Some(state.as_ptr().cast()),
+                    state.len() as u32,
+                )
+            };
+            assert!(done.is_ok(), "{done:?}");
+        };
+        assert!(!startup_disabled_in_windows(&name));
+        set(3);
+        assert!(startup_disabled_in_windows(&name));
+        set(2);
+        assert!(!startup_disabled_in_windows(&name));
+        // SAFETY: plain call; removes only this test's value.
+        let _ = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key, &HSTRING::from(&name)) };
+    }
+
+    #[test]
+    fn a_settings_file_edited_by_hand_keeps_what_is_right() {
+        let (settings, complete) = parse_settings("\u{FEFF}{\"theme\": \"light\"}");
+        assert_eq!((settings.theme.as_str(), complete), ("light", true));
+
+        let (settings, complete) = parse_settings(
+            r#"{"theme": "light", "autostart": "yes", "recent_apps": ["a.lnk"],
+                "web_engines": {"z": "https://zhihu.com/search?q={}"}}"#,
+        );
+        assert!(!complete && !settings.autostart);
+        assert_eq!(settings.theme, "light");
+        assert_eq!(settings.recent_apps, ["a.lnk"]);
+        assert!(settings.web_engines.contains_key("z"));
+
+        // A missing comma: nothing can be read.
+        let (settings, complete) = parse_settings(r#"{"theme": "light" "autostart": true}"#);
+        assert_eq!((settings.theme.as_str(), complete), ("dark", false));
     }
 
     #[test]

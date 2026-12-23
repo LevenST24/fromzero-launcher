@@ -35,6 +35,7 @@ enum PreviewKind {
     ArchiveZip,
     ArchiveTar,
     ArchiveGzip,
+    ArchiveRar,
     Binary,
 }
 
@@ -72,7 +73,9 @@ fn asset_or_too_large(size: u64, max: u64) -> String {
 fn classify(ext: &str) -> PreviewKind {
     match ext {
         // Media (asset protocol)
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "svg" => PreviewKind::Image,
+        "png" | "jpg" | "jpeg" | "jfif" | "gif" | "webp" | "avif" | "bmp" | "ico" | "svg" => {
+            PreviewKind::Image
+        }
         "pdf" => PreviewKind::Pdf,
         "mp3" | "wav" | "ogg" | "flac" | "aac" | "m4a" | "wma" | "opus" => PreviewKind::Audio,
         "mp4" | "webm" | "ogv" | "mov" | "mkv" | "avi" => PreviewKind::Video,
@@ -87,6 +90,7 @@ fn classify(ext: &str) -> PreviewKind {
         "zip" | "jar" | "apk" | "epub" | "whl" | "nupkg" | "vsix" => PreviewKind::ArchiveZip,
         "tar" => PreviewKind::ArchiveTar,
         "gz" | "tgz" => PreviewKind::ArchiveGzip,
+        "rar" => PreviewKind::ArchiveRar,
 
         // Plain / source text
         "txt" | "md" | "markdown" | "json" | "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "rs"
@@ -111,7 +115,8 @@ fn kind_label(kind: PreviewKind) -> &'static str {
         PreviewKind::Archive7z
         | PreviewKind::ArchiveZip
         | PreviewKind::ArchiveTar
-        | PreviewKind::ArchiveGzip => "archive",
+        | PreviewKind::ArchiveGzip
+        | PreviewKind::ArchiveRar => "archive",
         PreviewKind::Binary => "binary",
     }
 }
@@ -215,6 +220,15 @@ fn preview_text_file(path: &Path, size: u64, modified: u64) -> FilePreview {
     ok("text", body, size, modified)
 }
 
+/// Whether a file of an unknown kind was read as text and not by chance: no
+/// control characters and nothing that could not be decoded.
+fn looks_like_text(content: &str) -> bool {
+    !content.is_empty()
+        && !content
+            .chars()
+            .any(|c| c == '\u{FFFD}' || c.is_control() && !"\t\r\n\u{C}".contains(c))
+}
+
 fn extract_or_err(
     label: &str,
     result: Result<String, String>,
@@ -224,6 +238,19 @@ fn extract_or_err(
     match result {
         Ok(content) => ok(label, content, size, modified),
         Err(e) => ok(label, format!("预览失败: {}", e), size, modified),
+    }
+}
+
+/// A result can be older than the file.
+pub const GONE: &str = "文件不在了，可能已移走或删除";
+
+/// Why a file or folder cannot be read, for the user; `missing` if it does
+/// not exist.
+pub fn read_error(e: &std::io::Error, missing: &str) -> String {
+    match e.kind() {
+        std::io::ErrorKind::NotFound => missing.to_string(),
+        std::io::ErrorKind::PermissionDenied => "没有权限查看".to_string(),
+        _ => format!("读取失败：{e}"),
     }
 }
 
@@ -288,6 +315,9 @@ pub fn build_preview(
             extract_or_err(label, office::preview_xlsx(path), size, modified)
         }
         PreviewKind::Archive7z => extract_or_err(label, archive::preview_7z(path), size, modified),
+        PreviewKind::ArchiveRar => {
+            extract_or_err(label, archive::preview_rar(path), size, modified)
+        }
         PreviewKind::ArchiveZip => {
             extract_or_err(label, archive::preview_zip(path), size, modified)
         }
@@ -296,11 +326,20 @@ pub fn build_preview(
         }
         PreviewKind::ArchiveGzip => ok(
             label,
-            archive::preview_gzip_hint(path, size),
+            archive::list_tar_gz_or_hint(path, size),
             size,
             modified,
         ),
-        PreviewKind::Binary => ok(label, String::new(), size, modified),
+        PreviewKind::Binary => {
+            // Subtitles, lyrics, source code, a LICENSE…: far more kinds of
+            // text files exist than `classify` can list.
+            let preview = preview_text_file(path, size, modified);
+            if ext != "rtf" && looks_like_text(&preview.content) {
+                preview
+            } else {
+                ok(label, String::new(), size, modified)
+            }
+        }
     };
 
     Ok(preview)
@@ -312,9 +351,7 @@ pub fn resolve_preview_path(raw: &str, is_safe: &dyn Fn(&Path) -> bool) -> Resul
     if !is_safe(&path) {
         return Err("安全限制: 不允许访问网络或共享(UNC)路径。".to_string());
     }
-    let path = path
-        .canonicalize()
-        .map_err(|e| format!("路径解析失败: {}", e))?;
+    let path = path.canonicalize().map_err(|e| read_error(&e, GONE))?;
     if !is_safe(&path) {
         return Err("安全限制: 路径解析后指向网络、共享或设备路径。".to_string());
     }
@@ -361,6 +398,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_file_that_is_gone_is_called_gone() {
+        let gone = std::env::temp_dir().join("fz-never-existed.txt");
+        let error = resolve_preview_path(gone.to_str().unwrap(), &|_| true).unwrap_err();
+        assert_eq!(error, GONE);
+    }
+
+    #[test]
     fn text_encodings() {
         let text = |bytes: &[u8]| decode_text(bytes, false);
         assert_eq!(text("说明\r\n".as_bytes()).unwrap(), "说明\r\n");
@@ -384,8 +428,31 @@ mod tests {
     }
 
     #[test]
+    fn unknown_files_are_shown_if_they_are_text() {
+        let preview = |name: &str, bytes: &[u8]| {
+            let path = std::env::temp_dir().join(format!("fz-{}-{name}", std::process::id()));
+            std::fs::write(&path, bytes).unwrap();
+            let preview = build_preview(&path, &|_| false).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            (preview.file_type, preview.content)
+        };
+        let text = |content: &str| ("text".to_string(), content.to_string());
+        let nothing = ("binary".to_string(), String::new());
+        let subtitles = "1\n00:00:01,000 --> 00:00:02,000\n你好";
+        assert_eq!(preview("a.srt", subtitles.as_bytes()), text(subtitles));
+        assert_eq!(preview("LICENSE", b"MIT"), text("MIT"));
+        assert_eq!(preview("a.dat", b"MZ\x90\0\x03"), nothing);
+        assert_eq!(preview("b.dat", b"\x01\x02abc"), nothing);
+        assert_eq!(preview("c.dat", b"ab\xFF\xFF\x80c"), nothing);
+        assert_eq!(preview("empty", b""), nothing);
+        assert_eq!(preview("a.rtf", b"{\\rtf1 x}"), nothing);
+    }
+
+    #[test]
     fn classify_common_exts() {
         assert_eq!(classify("png"), PreviewKind::Image);
+        assert_eq!(classify("jfif"), PreviewKind::Image);
+        assert_eq!(classify("avif"), PreviewKind::Image);
         assert_eq!(classify("pdf"), PreviewKind::Pdf);
         assert_eq!(classify("pptx"), PreviewKind::OfficePptx);
         assert_eq!(classify("7z"), PreviewKind::Archive7z);

@@ -13,7 +13,7 @@ Windows 10/11 上的启动器：按 `Ctrl+Alt+Space` 呼出，输入几个字就
 ### 打开应用
 
 - 输入名字、全拼或首字母：`wx` 能找到“微信”，`vsc` 能找到 “Visual Studio Code”。常用的应用排在前面。
-- 应用来自开始菜单、Windows 自带和应用商店的应用、Steam 等平台的游戏快捷方式，以及其他盘上的绿色软件和游戏。
+- 应用来自开始菜单和桌面上的快捷方式、Windows 自带和应用商店的应用、Steam 等平台的游戏快捷方式，以及其他盘上的绿色软件和游戏。
 - 没有输入内容时，首页显示最近用过的应用，用方向键选，回车打开。
 
 ### 找文件
@@ -21,6 +21,7 @@ Windows 10/11 上的启动器：按 `Ctrl+Alt+Space` 呼出，输入几个字就
 - 直接输入文件名，会在桌面、下载、文档等常用文件夹里找；`f 关键词` 或 `find 关键词` 还会找其他盘。
 - 输入 `D:\` 这样的路径可以逐层浏览，`Backspace` 回到上一级。
 - 单击选中并预览，双击或回车打开。安装包和其他程序会先问一次再运行，脚本不会直接运行。
+- Shift+回车打开所在的文件夹，对应用也有效。
 
 ### 预览
 
@@ -28,7 +29,7 @@ Windows 10/11 上的启动器：按 `Ctrl+Alt+Space` 呼出，输入几个字就
 |---|---|
 | 图片、PDF、音频、视频 | 直接查看或播放，能播放的格式取决于系统 |
 | Word、PowerPoint、Excel | 文字内容；Excel 显示第一张表的前 40 行、12 列 |
-| 压缩包（zip、7z、tar、gz） | 里面的文件列表 |
+| 压缩包（zip、rar、7z、tar、tar.gz） | 里面的文件列表 |
 | 代码和文本 | 前 40 行，支持 UTF-8、UTF-16 和 GBK |
 | 文件夹 | 前 20 项 |
 
@@ -72,6 +73,7 @@ npm run tauri build   # 生成 exe 和安装包，在 src-tauri/target/release �
 npm run check                                      # JS 语法、Rust 格式和 clippy
 cargo test --manifest-path src-tauri/Cargo.toml
 npm run test:browser                               # 在 Edge 里测搜索界面
+pwsh tests/smoke.ps1 <exe>                         # 打开编译好的启动器，真的按键用一遍
 ```
 
 界面是原生 JS，没有打包步骤，在 `src/`；其余都在 `src-tauri/src/`：

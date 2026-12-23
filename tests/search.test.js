@@ -42,6 +42,7 @@ async function launcher(t, { delayScan = false, shortcut = {}, status = "已成�
     window.iconFiles = {};
     const invoke = async (cmd, args) => {
       calls.push({ cmd, ...args });
+      if (window.failures?.[cmd]) throw window.failures[cmd];
       if (cmd === "get_settings") return { web_engines: { g: "https://example.org/?q={}" } };
       if (cmd === "shortcut_status") return window.shortcut;
       if (cmd === "glass_backend") return "native";
@@ -59,15 +60,20 @@ async function launcher(t, { delayScan = false, shortcut = {}, status = "已成�
           "f lux": ["F lux"],
         }[args.query];
         if (names) {
-          return names.map((name) => ({ name, path: name + ".lnk", target: name, icon_path: iconPaths[name] }));
+          return names.map((name) => ({ name, path: name + ".lnk", target: window.targets?.[name] ?? name, icon_path: iconPaths[name] }));
         }
         return [];
       }
+      if (cmd === "expand_variables") return args.text.replace(/%appdata%/i, "C:\\Users\\me\\AppData\\Roaming");
       if (cmd === "open_file") return window.answers?.shift() ?? true;
       if (["search_files", "list_directory", "read_preview_bytes"].includes(cmd)) {
-        return new Promise((resolve) => pending.push(resolve));
+        const answer = await new Promise((resolve) => pending.push(resolve));
+        const whole = cmd === "search_files" && Array.isArray(answer);
+        return whole ? { files: answer, complete: true } : answer;
       }
       if (cmd === "get_file_preview") {
+        const media = /\.(wav|wma)$/.test(args.path);
+        if (media) return { file_type: "audio", content: "asset" };
         return args.path.endsWith(".pdf")
           ? { file_type: "pdf", content: "blob" }
           : { file_type: "text", content: "Text of " + args.path };
@@ -115,6 +121,18 @@ test("apps are selectable before disk I/O; late files preserve selection and DOM
   assert.equal((await calls("launch_app"))[0].path, "微信助手.lnk");
 });
 
+test("the browser menu only opens where there is text to copy or paste", async (t) => {
+  const { page, input } = await launcher(t);
+  const opens = (selector) => page.evaluate((selector) =>
+    document.querySelector(selector).dispatchEvent(
+      new MouseEvent("contextmenu", { bubbles: true, cancelable: true }),
+    ), selector);
+  await input.fill("wx");
+  assert.equal(await opens(".result-item"), false);
+  assert.equal(await opens(".footer"), false);
+  assert.equal(await opens("#search-input"), true);
+});
+
 test("Enter on a matching app bypasses the inline scan", async (t) => {
   const { page, input, calls } = await launcher(t);
   await input.fill("wx");
@@ -126,6 +144,35 @@ test("Enter on a matching app bypasses the inline scan", async (t) => {
   const order = await page.evaluate(() =>
     window.calls.map((c) => c.cmd).filter((cmd) => ["launch_app", "hide", "bump_recent_app"].includes(cmd)));
   assert.deepEqual(order, ["launch_app", "hide", "bump_recent_app"]);
+});
+
+test("pasted paths and addresses are understood", async (t) => {
+  const { page, input, titles, calls, resolve } = await launcher(t);
+  const listed = async (query) => {
+    await input.fill(query);
+    await page.clock.runFor(180);
+    await resolve([]);
+    const { path, searchTerm } = (await calls("list_directory")).at(-1);
+    return [path, searchTerm];
+  };
+  assert.deepEqual(await listed('"C:\\My Files\\a b.txt"'), ["C:\\My Files\\", "a b.txt"]);
+  assert.deepEqual(await listed("%appdata%"), ["C:\\Users\\me\\AppData\\Roaming\\", ""]);
+  assert.deepEqual(await listed("%APPDATA%\\Code"), ["C:\\Users\\me\\AppData\\Roaming\\", "Code"]);
+
+  await input.fill("https://example.org/a?b=1");
+  assert.deepEqual(await titles(), ["打开 https://example.org/a?b=1"]);
+  await input.press("Enter");
+  assert.equal((await calls("open_search"))[0].url, "https://example.org/a?b=1");
+
+  // Files first; a bare address comes before the web search.
+  await input.fill("github.com/tauri");
+  await page.clock.runFor(180);
+  await resolve([]);
+  assert.deepEqual(await titles(), ["打开 github.com/tauri", "在百度搜索“github.com/tauri”"]);
+  await input.fill("notes.md");
+  await page.clock.runFor(180);
+  await resolve([]);
+  assert.deepEqual(await titles(), ["在百度搜索“notes.md”"]);
 });
 
 test("a new query cancels a pending Enter even during debounce", async (t) => {
@@ -192,6 +239,43 @@ test("an app named like a search prefix comes before the web and file results", 
   assert.equal(await input.getAttribute("aria-activedescendant"), "result-option-0");
 });
 
+test("system commands are found by what people call them", async (t) => {
+  const { page, input, titles, calls } = await launcher(t);
+  for (const [query, title] of [
+    ["> 关机", "关闭计算机"],
+    [">锁屏", "锁定屏幕"],
+    ["> 睡眠", "睡眠"],
+    ["> reb", "重启计算机"],
+  ]) {
+    await input.fill(query);
+    assert.deepEqual(await titles(), [title], query);
+  }
+  // Without the ">" the whole word is needed.
+  await input.fill("sleep");
+  assert.equal(await page.locator(".result-item", { hasText: "睡眠" }).count(), 0);
+  await input.fill("关机");
+  assert.deepEqual(await titles(), ["关闭计算机"]);
+  await input.press("Enter");
+  assert.deepEqual(await titles(), ["确认关闭计算机？"]);
+  // Files that arrive later leave the question alone, and it does not survive
+  // hiding.
+  await page.clock.runFor(180);
+  await page.evaluate(() => pending.at(-1)([]));
+  await page.locator(".result-item").nth(1).waitFor();
+  assert.equal((await titles())[0], "确认关闭计算机？");
+  await page.evaluate(() => {
+    document.hasFocus = () => false;
+    window.dispatchEvent(new Event("blur"));
+    document.hasFocus = () => true;
+    window.dispatchEvent(new Event("focus"));
+  });
+  await page.locator(".result-title", { hasText: /^关闭计算机$/ }).waitFor();
+  assert.equal((await calls("execute_sys_command")).length, 0);
+  await input.press("Enter");
+  await input.press("Enter");
+  assert.deepEqual(await calls("execute_sys_command"), [{ cmd: "execute_sys_command", command: "shutdown" }]);
+});
+
 test("directory filtering keeps the drive root and ignores unrelated app refreshes", async (t) => {
   const { page, input, calls, resolve } = await launcher(t);
   await input.fill("C:/doc");
@@ -199,7 +283,34 @@ test("directory filtering keeps the drive root and ignores unrelated app refresh
   await page.evaluate(() => listeners["apps-updated"]({ payload: [] }));
   await resolve([file("document.txt")]);
   assert.deepEqual(await calls("list_directory"), [{ cmd: "list_directory", path: "C:\\", searchTerm: "doc" }]);
-  assert.equal((await calls("open_folder"))[0].path, "C:\\");
+  assert.equal((await calls("show_in_folder"))[0].path, "C:\\document.txt");
+});
+
+test("Shift+Enter on the parent row opens the folder shown; a failure is told", async (t) => {
+  const { page, input, calls, resolve } = await launcher(t);
+  await input.fill("D:\\Foo\\");
+  await page.clock.runFor(180);
+  await resolve([{ name: "..", path: "D:\\", is_dir: true }, file("a.txt")]);
+  await page.locator("#footer-hints", { hasText: "打开此文件夹" }).waitFor();
+  await input.press("Shift+Enter");
+  assert.deepEqual(await calls("open_folder"), [{ cmd: "open_folder", path: "D:\\Foo\\" }]);
+  await page.evaluate(() => { window.failures = { show_in_folder: "文件不存在" }; });
+  await input.press("ArrowDown");
+  await input.press("Shift+Enter");
+  await page.locator("#footer-status", { hasText: "打开失败: 文件不存在" }).waitFor();
+});
+
+test("a screen reader is not made to read every file it passes", async (t) => {
+  const { page, input, resolve } = await launcher(t);
+  await input.fill("C:\\");
+  await page.clock.runFor(180);
+  await resolve([file("notes.txt"), file("more.txt")]);
+  await page.clock.runFor(80);
+  await page.getByText("Text of C:\\notes.txt").waitFor();
+  // Only the row itself is announced; the text is there to go and read.
+  assert.equal(await input.getAttribute("aria-activedescendant"), "result-option-0");
+  assert.equal(await page.locator("[aria-live] #preview-content").count(), 0);
+  assert.equal(await page.getByRole("region", { name: "预览" }).count(), 1);
 });
 
 test("a delayed PDF cannot replace the next file's preview", async (t) => {
@@ -214,6 +325,54 @@ test("a delayed PDF cannot replace the next file's preview", async (t) => {
   await resolve([1, 2, 3]);
   assert.equal(await page.locator("#preview-content").textContent(), "Text of C:\\doc.txt");
   assert.equal(await page.locator("iframe").count(), 0);
+});
+
+test("a playing preview stops when the launcher hides; an unplayable one says so", async (t) => {
+  const { page, input, resolve } = await launcher(t);
+  await page.evaluate(() => {
+    // One second of silence.
+    const bytes = new Uint8Array(44 + 8000).fill(128);
+    const view = new DataView(bytes.buffer);
+    const text = (at, s) => [...s].forEach((c, i) => view.setUint8(at + i, c.charCodeAt(0)));
+    text(0, "RIFF"); text(8, "WAVEfmt "); text(36, "data");
+    view.setUint32(4, 36 + 8000, true);
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
+    view.setUint32(24, 8000, true);
+    view.setUint32(28, 8000, true);
+    view.setUint16(32, 1, true);
+    view.setUint16(34, 8, true);
+    view.setUint32(40, 8000, true);
+    const url = (data, type) => URL.createObjectURL(new Blob([data], { type }));
+    iconFiles["C:\\a.wav"] = url(bytes, "audio/wav");
+    iconFiles["C:\\b.wma"] = url(new Uint8Array(64), "audio/x-ms-wma");
+  });
+  await input.fill("f a");
+  await page.clock.runFor(180);
+  await resolve([file("a.wav"), file("b.wma")]);
+  await page.clock.runFor(100);
+  const player = page.locator("#preview-content audio");
+  await player.evaluate(async (audio) => { audio.loop = true; await audio.play(); });
+  assert.equal(await player.evaluate((audio) => audio.paused), false);
+  await page.evaluate(() => {
+    document.hasFocus = () => false;
+    window.dispatchEvent(new Event("blur"));
+  });
+  assert.equal(await player.evaluate((audio) => audio.paused), true);
+  await input.press("ArrowDown");
+  await page.clock.runFor(100);
+  await page.locator("#preview-content", { hasText: "无法在这里播放" }).waitFor();
+});
+
+test("the preview says why there is none", async (t) => {
+  const { page, input, resolve } = await launcher(t);
+  await page.evaluate(() => { window.failures = { get_file_preview: "文件不在了，可能已移走或删除" }; });
+  await input.fill("C:\\");
+  await page.clock.runFor(180);
+  await resolve([file("notes.txt")]);
+  await page.clock.runFor(80);
+  await page.locator("#preview-content").filter({ hasText: "文件不在了" }).waitFor();
 });
 
 test("late app results do not replace a newer query or schedule another crawl", async (t) => {
@@ -252,6 +411,34 @@ test("empty file prefixes and clearing the input leave no actionable results", a
   await input.fill("");
   assert.equal(await input.getAttribute("aria-expanded"), "false");
   assert.equal(await input.getAttribute("aria-activedescendant"), null);
+});
+
+test("typing reaches the search box after a click and after the settings", async (t) => {
+  const { page, input, resolve } = await launcher(t);
+  const typed = async (keys) => {
+    await page.keyboard.type(keys);
+    return input.inputValue();
+  };
+  await input.fill("wx");
+  await page.locator(".result-item").first().click();
+  assert.equal(await typed("y"), "wxy");
+  await page.locator(".footer").click();
+  assert.equal(await typed("z"), "wxyz");
+
+  await page.locator("#settings-toggle").click();
+  await page.locator("#settings-cancel").click();
+  assert.equal(await typed("!"), "wxyz!");
+  await page.locator("#settings-toggle").focus();
+  assert.equal(await typed("?"), "wxyz!?");
+
+  // Text in the preview can still be selected.
+  await input.fill("C:\\");
+  await page.clock.runFor(180);
+  await resolve([file("notes.txt")]);
+  await page.clock.runFor(80);
+  await page.getByText("Text of C:\\notes.txt").dblclick();
+  assert.notEqual(await page.evaluate(() => getSelection().toString()), "");
+  assert.equal(await typed("a"), "C:\\a");
 });
 
 test("holding Enter does not confirm a system action", async (t) => {
@@ -340,6 +527,38 @@ test("clear the search while files are loading without restoring results", async
   assert.equal(await page.locator("#welcome-screen").isVisible(), true);
 });
 
+test("files from deeper folders join the list until the user chooses", async (t) => {
+  const { page, input, titles, calls, resolve } = await launcher(t);
+  const search = async (query, files) => {
+    await input.fill(query);
+    await page.clock.runFor(180);
+    await resolve({ files, complete: false });
+  };
+  await search("report", [file("old report.txt")]);
+  await page.waitForFunction(() => pending.length === 1);
+  assert.deepEqual((await calls("search_files")).at(-1), {
+    cmd: "search_files", query: "report", isInline: true, wait: true,
+  });
+  await resolve({ files: [file("report.txt"), file("old report.txt")], complete: true });
+  await page.locator(".result-title", { hasText: /^report.txt$/ }).waitFor();
+  assert.deepEqual(await titles(), ["report.txt", "old report.txt", "在百度搜索“report”"]);
+  assert.equal(await input.getAttribute("aria-activedescendant"), "result-option-0");
+
+  // The web search that Enter was going to open stays selected.
+  await search("budget", []);
+  await page.waitForFunction(() => pending.length === 1);
+  await resolve({ files: [file("budget.txt")], complete: true });
+  await page.locator(".result-title", { hasText: "budget.txt" }).waitFor();
+  assert.equal(await input.getAttribute("aria-activedescendant"), "result-option-1");
+
+  await search("notes", [file("a notes.txt"), file("b notes.txt")]);
+  await input.press("ArrowDown");
+  await page.waitForFunction(() => pending.length === 1);
+  await resolve({ files: [file("notes.txt")], complete: true });
+  await page.clock.runFor(100);
+  assert.deepEqual((await titles()).slice(0, 2), ["a notes.txt", "b notes.txt"]);
+});
+
 test("web fallback runs only after a completed inline search with no hits", async (t) => {
   const { input, calls, resolve } = await launcher(t);
   await input.fill("未找到 & more");
@@ -350,6 +569,21 @@ test("web fallback runs only after a completed inline search with no hits", asyn
     cmd: "open_search",
     url: "https://baidu.com/s?wd=" + encodeURIComponent("未找到 & more"),
   }]);
+});
+
+test("Shift+Enter shows where an app's program is; a store app just opens", async (t) => {
+  const { page, input, calls } = await launcher(t);
+  const hints = page.locator("#footer-hints");
+  await page.evaluate(() => { window.targets = { 微信: "D:\\WeChat\\WeChat.exe" }; });
+  await input.fill("wx");
+  assert.match(await hints.textContent(), /所在文件夹/);
+  await input.press("Shift+Enter");
+  assert.equal((await calls("show_in_folder"))[0].path, "D:\\WeChat\\WeChat.exe");
+  assert.deepEqual(await calls("launch_app"), []);
+  await input.press("ArrowDown");
+  assert.doesNotMatch(await hints.textContent(), /所在文件夹/);
+  await input.press("Shift+Enter");
+  assert.equal((await calls("launch_app"))[0].path, "微信助手.lnk");
 });
 
 test("typing patches the rows in place instead of rebuilding the list", async (t) => {
@@ -444,6 +678,19 @@ test("hiding before the files arrive stops the scan and focus reruns the query",
   assert.deepEqual(await titles(), ["微信", "微信助手", "wx.txt", '在百度搜索“wx”']);
 });
 
+test("a screen reader hears each row once and no closed preview", async (t) => {
+  const { page, input, resolve } = await launcher(t);
+  await input.fill("C:\\");
+  await page.clock.runFor(180);
+  await resolve([file("notes.txt")]);
+  await page.clock.runFor(80);
+  await page.locator("#preview-meta").filter({ hasText: "文本" }).waitFor();
+  await input.fill("wx");
+  const row = page.getByRole("option", { name: "微信 微信 应用", exact: true });
+  assert.equal(await row.count(), 1);
+  assert.equal(await page.locator("#preview-header").isVisible(), false);
+});
+
 test("an app list refresh while hidden waits for the next summon", async (t) => {
   const { page, input, calls, resolve } = await launcher(t);
   await input.fill("wx");
@@ -511,7 +758,7 @@ test("a late icon replaces the placeholder in a kept row and on the home page", 
   });
   await placeholder(".recent-icon").waitFor();
   await input.fill("wx");
-  await placeholder(".result-icon").waitFor();
+  await placeholder('.result-icon[data-app-path="微信.lnk"]').waitFor();
   await page.evaluate(() => { window.row = document.querySelector(".result-item"); });
   await input.fill("w");
   assert.equal(await placeholder('.result-icon[data-app-path="微信.lnk"]').count(), 1);
@@ -580,6 +827,22 @@ test("footer hints follow the selection", async (t) => {
   assert.match(await hints(), /系统命令/);
 });
 
+test("a file that does not open is reported until the user goes on", async (t) => {
+  const { page, input, resolve } = await launcher(t);
+  const footer = page.locator("#footer-status");
+  const before = await footer.textContent();
+  await page.evaluate(() => {
+    window.answers = { shift: () => Promise.reject("找不到文件") };
+  });
+  await input.fill("C:\\");
+  await page.clock.runFor(180);
+  await resolve([file("a.txt")]);
+  await input.press("Enter");
+  await footer.filter({ hasText: "没能打开：找不到文件" }).waitFor();
+  await input.fill("w");
+  assert.equal(await footer.textContent(), before);
+});
+
 test("the theme previews at once and cancelling restores it", async (t) => {
   const { page } = await launcher(t);
   const theme = () => page.locator("html").getAttribute("data-theme");
@@ -588,6 +851,31 @@ test("the theme previews at once and cancelling restores it", async (t) => {
   assert.equal(await theme(), "light");
   await page.locator("#settings-cancel").click();
   assert.equal(await theme(), "dark");
+});
+
+test("recorded hotkeys have the names Windows registers", async (t) => {
+  const { page } = await launcher(t);
+  await page.locator("#settings-toggle").click();
+  const shown = page.locator("#shortcut-display");
+  const record = async (init) => {
+    await page.locator("#record-btn").click();
+    await page.evaluate((init) => {
+      document.body.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init }));
+    }, init);
+    return shown.textContent();
+  };
+  const alt = { altKey: true };
+  assert.equal(await record({ key: "@", code: "Digit2", ctrlKey: true, shiftKey: true }), "Ctrl+Shift+2");
+  assert.equal(await record({ key: "?", code: "Slash", shiftKey: true, ...alt }), "Alt+Shift+/");
+  assert.equal(await record({ key: "+", code: "NumpadAdd", ...alt }), "Alt+NumAdd");
+  assert.equal(await record({ key: "Process", code: "KeyQ", ...alt }), "Alt+Q");
+  assert.equal(await record({ key: "a", code: "KeyQ", ...alt }), "Alt+A");
+  assert.equal(await record({ key: " ", code: "Space", ...alt }), "Alt+Space");
+  assert.equal(await record({ key: "F9", code: "F9" }), "F9");
+  // A key that cannot be used says so, and giving up brings the old one back.
+  assert.equal(await record({ key: "x", code: "KeyX" }), "需含 Ctrl/Alt/Win");
+  await page.locator("#record-btn").click();
+  assert.equal(await shown.textContent(), "F9");
 });
 
 test("the system theme follows Windows until another one is chosen", async (t) => {
@@ -608,6 +896,15 @@ test("the system theme follows Windows until another one is chosen", async (t) =
   await page.emulateMedia({ colorScheme: "light" });
   await page.emulateMedia({ colorScheme: "dark" });
   assert.equal(await theme(), "light");
+});
+
+test("settings that cannot be applied stay open and say why", async (t) => {
+  const { page, calls } = await launcher(t);
+  await page.evaluate(() => { window.failures = { update_settings: "无法更改开机自启动：拒绝访问" }; });
+  await page.locator("#settings-toggle").click();
+  await page.locator("#settings-save").click();
+  await page.getByText("保存失败：无法更改开机自启动：拒绝访问").waitFor();
+  assert.deepEqual(await calls("hide"), []);
 });
 
 test("dragging a slider leaves only its own row over the launcher", async (t) => {

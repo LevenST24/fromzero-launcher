@@ -47,8 +47,10 @@ const IMAGE_EXTS = new Set([
   "png",
   "jpg",
   "jpeg",
+  "jfif",
   "gif",
   "webp",
+  "avif",
   "bmp",
   "ico",
   "svg",
@@ -143,6 +145,24 @@ function assetSrcForPath(filePath) {
     console.warn("[FromZero] convertFileSrc failed:", e);
     return null;
   }
+}
+
+// Not every format that has a player can be decoded by the webview, such as
+// WMA and AVI. The player itself then only stays grey.
+function showPlayer(el, player) {
+  player.onerror = () => {
+    if (!el.contains(player)) return;
+    clearChildren(el);
+    appendPreviewEmpty(el, "无法在这里播放，双击可用默认程序打开");
+  };
+  el.appendChild(player);
+}
+
+/** A hidden launcher must not go on playing. */
+export function pausePreview() {
+  document
+    .querySelectorAll("#preview-content :is(audio, video)")
+    .forEach((player) => player.pause());
 }
 
 /**
@@ -257,7 +277,7 @@ const PREVIEW_RENDERERS = {
     audio.preload = "metadata";
     audio.setAttribute("controlsList", "nodownload");
     audio.className = "preview-audio";
-    el.appendChild(audio);
+    showPlayer(el, audio);
   },
   video(el, item, preview) {
     if (preview.content !== "asset") {
@@ -271,7 +291,7 @@ const PREVIEW_RENDERERS = {
     video.controls = true;
     video.preload = "metadata";
     video.className = "preview-video";
-    el.appendChild(video);
+    showPlayer(el, video);
   },
   text(el, _item, preview) {
     if (!preview.content) return appendPreviewEmpty(el, "无文本内容");
@@ -401,9 +421,9 @@ async function showPreview(item) {
     applyPreview(preview);
   } catch (e) {
     if (requestId !== previewRequestId) return;
-    previewMeta.textContent = "预览失败";
+    previewMeta.textContent = "";
     clearChildren(previewContent);
-    appendPreviewEmpty(previewContent, "无法加载预览");
+    appendPreviewEmpty(previewContent, typeof e === "string" ? e : "无法加载预览");
     activePreviewPath = null;
   }
 }

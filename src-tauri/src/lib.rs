@@ -8,33 +8,48 @@ mod matching;
 #[cfg(target_os = "windows")]
 mod native_glass;
 mod preview;
+#[cfg(target_os = "windows")]
+mod revive;
 mod settings;
 mod shared_frame;
 #[cfg(target_os = "windows")]
 mod shell;
 mod usage;
+mod walk;
 
 use crate::commands::AppState;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Manager, WebviewWindow};
 
-fn should_toggle_from_tray_event(event: &TrayIconEvent) -> bool {
-    match event {
-        // DoubleClick is Windows-only; prefer it to avoid duplicate Click events on that platform.
-        TrayIconEvent::DoubleClick {
-            button: MouseButton::Left,
-            ..
-        } => true,
-        TrayIconEvent::Click {
-            button: MouseButton::Left,
-            button_state: MouseButtonState::Up,
-            ..
-        } => !cfg!(target_os = "windows"),
-        _ => false,
+/// What a left click on the tray icon does. A click takes the focus from the
+/// launcher, which then puts itself away: that click was meant to close it.
+#[derive(Default)]
+struct TrayClicks {
+    focus_lost: Option<Instant>,
+    double: bool,
+}
+
+impl TrayClicks {
+    /// Whether to show the launcher (true) or put it away.
+    fn released(&mut self, focused: bool) -> bool {
+        // Windows reports a double click as click, double click, click.
+        if std::mem::take(&mut self.double) {
+            return true;
+        }
+        let just_open = self
+            .focus_lost
+            .is_some_and(|at| at.elapsed() < Duration::from_millis(500));
+        !(focused || just_open)
     }
 }
+
+static TRAY_CLICKS: Mutex<TrayClicks> = Mutex::new(TrayClicks {
+    focus_lost: None,
+    double: false,
+});
 
 fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let handle = app.handle();
@@ -67,22 +82,44 @@ fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
-            if !should_toggle_from_tray_event(&event) {
+            let Some(window) = tray.app_handle().get_webview_window("main") else {
                 return;
-            }
-
-            let app = tray.app_handle();
-            if let Some(window) = app.get_webview_window("main") {
-                if let Ok(visible) = window.is_visible() {
-                    if visible {
-                        let _ = window.hide();
-                    } else {
+            };
+            let Ok(mut clicks) = TRAY_CLICKS.lock() else {
+                return;
+            };
+            match event {
+                TrayIconEvent::DoubleClick {
+                    button: MouseButton::Left,
+                    ..
+                } => clicks.double = true,
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                } => {
+                    let show = clicks.released(window.is_focused().unwrap_or(false));
+                    drop(clicks);
+                    if show {
                         crate::commands::show_and_focus_window(&window);
+                    } else {
+                        let _ = window.hide();
                     }
                 }
+                _ => {}
             }
         })
         .build(app)?;
+
+    if let Some(window) = app.get_webview_window("main") {
+        window.on_window_event(|event| {
+            if let tauri::WindowEvent::Focused(false) = event {
+                if let Ok(mut clicks) = TRAY_CLICKS.lock() {
+                    clicks.focus_lost = Some(Instant::now());
+                }
+            }
+        });
+    }
 
     // Store tray icon in managed state to extend its lifetime and prevent garbage collection drop
     if let Ok(mut tray_guard) = state.tray.lock() {
@@ -90,6 +127,28 @@ fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+/// WebView2 is a browser and has its keys: F5 reloads the page, Ctrl+P prints
+/// it, Ctrl+F opens a find bar. Copy, paste and undo keep working.
+#[cfg(target_os = "windows")]
+fn turn_off_browser_keys(window: &WebviewWindow) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings3;
+    use windows::core::Interface;
+    let _ = window.with_webview(|webview| {
+        // SAFETY: runs on the UI thread that owns the webview.
+        let result = unsafe {
+            webview
+                .controller()
+                .CoreWebView2()
+                .and_then(|w| w.Settings())
+                .and_then(|s| s.cast::<ICoreWebView2Settings3>())
+                .and_then(|s| s.SetAreBrowserAcceleratorKeysEnabled(false))
+        };
+        if let Err(e) = result {
+            eprintln!("[FromZero] Browser keys stay on: {e}");
+        }
+    });
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -170,6 +229,7 @@ pub fn run() {
             refresh_lock: Mutex::new(()),
             scanned: Mutex::new(None),
             search_epoch: Default::default(),
+            walks: Mutex::default(),
             settings_lock: Mutex::new(()),
             shortcut: Mutex::default(),
             tray: Mutex::new(None),
@@ -184,10 +244,12 @@ pub fn run() {
             commands::search_apps,
             commands::launch_app,
             commands::open_folder,
+            commands::show_in_folder,
             commands::open_search,
             commands::execute_sys_command,
             commands::debug_log,
             commands::list_directory,
+            commands::expand_variables,
             commands::search_files,
             commands::cancel_file_search,
             commands::get_file_preview,
@@ -207,12 +269,13 @@ pub fn run() {
                 return Err(Box::from("Main window not found during setup"));
             };
 
-            #[cfg(target_os = "windows")]
             let main_window = window.clone();
+            let files_app = window.clone();
             window.on_window_event(move |event| match event {
                 tauri::WindowEvent::Focused(focused) => {
                     if !*focused {
                         crate::capture::stop();
+                        commands::forget_files(files_app.app_handle());
                     }
                     #[cfg(target_os = "windows")]
                     if !*focused {
@@ -223,14 +286,20 @@ pub fn run() {
                         idle::wake(&main_window);
                     }
                 }
-                tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed => {
-                    crate::capture::stop();
+                tauri::WindowEvent::CloseRequested { api, .. } => {
+                    // Alt+F4 puts the launcher away like Esc. Closing its only
+                    // window would end the program, and the hotkey with it;
+                    // that is what 退出 in the tray menu is for.
+                    api.prevent_close();
+                    let _ = main_window.hide();
                 }
+                tauri::WindowEvent::Destroyed => crate::capture::stop(),
                 _ => {}
             });
 
             // 1. Load settings
-            let settings = settings::load_settings(app.handle());
+            #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
+            let mut settings = settings::load_settings(app.handle());
             crate::capture::CAPTURE_FPS.store(
                 settings.glass_settings.glass_fps as u32,
                 std::sync::atomic::Ordering::Relaxed,
@@ -259,9 +328,21 @@ pub fn run() {
                 }
             }
 
-            // 2. Refresh registry autostart registration if enabled to cure path drifts
+            // 2. Refresh registry autostart registration if enabled to cure path
+            // drifts. Not when the user switched it off in Windows: registering
+            // again would switch it back on, so the setting follows Windows.
+            #[cfg(target_os = "windows")]
+            if settings.autostart && settings::startup_disabled_in_windows(&app.package_info().name)
+            {
+                settings.autostart = false;
+                if let Err(e) = settings::save_settings(app.handle(), &settings) {
+                    eprintln!("[FromZero] Failed to save settings: {e}");
+                }
+            }
             if settings.autostart {
-                let _ = settings::apply_autostart_setting(app.handle(), true);
+                if let Err(e) = settings::apply_autostart_setting(app.handle(), true) {
+                    eprintln!("[FromZero] ✗ {e}");
+                }
             }
 
             // 3. Register global shortcut from settings
@@ -278,6 +359,7 @@ pub fn run() {
             // on borderless windows).
             #[cfg(target_os = "windows")]
             {
+                turn_off_browser_keys(&window);
                 remove_dwm_border(&window);
                 exclude_from_capture(&window);
                 // The first glass; the page keeps it in step from then on.
@@ -293,6 +375,7 @@ pub fn run() {
                         eprintln!("[FromZero] Native glass unavailable, using WebGL glass: {e}")
                     }
                 }
+                revive::watch(&window);
             }
 
             // 5. Silent Boot/Tray Boot Implementation
@@ -353,5 +436,27 @@ fn exclude_from_capture(window: &WebviewWindow) {
         if result == 0 {
             eprintln!("[FromZero] Warning: SetWindowDisplayAffinity failed");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_click_on_the_tray_icon_opens_or_closes() {
+        let mut clicks = TrayClicks::default();
+        assert!(clicks.released(false));
+        assert!(!clicks.released(true));
+        // The click itself took the focus away.
+        clicks.focus_lost = Some(Instant::now());
+        assert!(!clicks.released(false));
+        clicks.focus_lost = Instant::now().checked_sub(Duration::from_secs(1));
+        assert!(clicks.released(false));
+        // Two clicks at once open it too, though the first already did.
+        clicks.double = true;
+        clicks.focus_lost = Some(Instant::now());
+        assert!(clicks.released(false));
+        assert!(!clicks.double);
     }
 }

@@ -20,13 +20,26 @@ import {
 } from "./icons.js";
 import { getFileIcon, triggerPreview, hidePreview } from "./preview.js";
 
-// System commands. `alias` keeps the English names searchable.
+// System commands. `words` are what people call them; the exact word also finds
+// the command without the ">".
 const SYSTEM_COMMANDS = [
-  { key: "lock", name: "锁定屏幕", alias: "lock screen", desc: "锁定当前的 Windows 会话" },
-  { key: "sleep", name: "休眠系统", alias: "sleep", desc: "使计算机进入低功耗睡眠状态" },
-  { key: "shutdown", name: "关闭计算机", alias: "shutdown", desc: "关闭电源并退出所有应用" },
-  { key: "restart", name: "重启计算机", alias: "restart", desc: "重新启动操作系统" },
+  { key: "lock", name: "锁定屏幕", words: ["锁屏", "锁定", "lock screen", "suoping"], desc: "锁定当前的 Windows 会话" },
+  { key: "sleep", name: "睡眠", words: ["睡眠", "休眠", "待机", "sleep", "shuimian", "xiumian"], desc: "使计算机进入低功耗睡眠状态" },
+  { key: "shutdown", name: "关闭计算机", words: ["关机", "关闭电脑", "shutdown", "guanji"], desc: "关闭电源并退出所有应用" },
+  { key: "restart", name: "重启计算机", words: ["重启", "重新启动", "重启电脑", "restart", "reboot", "chongqi"], desc: "重新启动操作系统" },
 ];
+
+function commandResults(matches) {
+  return SYSTEM_COMMANDS.filter((cmd) => [cmd.name, ...cmd.words].some(matches))
+    .map((cmd) => ({
+      type: "sys",
+      title: cmd.name,
+      subtitle: cmd.desc,
+      icon: iconRef(cmd.key),
+      badge: "系统",
+      data: cmd.key,
+    }));
+}
 
 // Helper: generate engine display name from prefix
 export function getEngineName(prefix) {
@@ -146,9 +159,11 @@ export function handleHomeKey(key) {
 // === Footer key hints ===
 const HINTS = {
   home: [["f", "搜文件"], ["C:\\", "浏览目录"], [">", "系统命令"], ["Esc", "隐藏"]],
-  app: [["↑↓", "选择"], ["Enter", "打开"], ["Esc", "隐藏"]],
+  app: [["↑↓", "选择"], ["Enter", "打开"], ["Shift+Enter", "所在文件夹"]],
+  store: [["↑↓", "选择"], ["Enter", "打开"], ["Esc", "隐藏"]],
   file: [["↑↓", "选择"], ["Enter", "打开"], ["Shift+Enter", "所在文件夹"]],
   dir: [["↑↓", "选择"], ["Enter", "进入"], ["Shift+Enter", "所在文件夹"]],
+  up: [["↑↓", "选择"], ["Enter", "返回"], ["Shift+Enter", "打开此文件夹"]],
   folder: [["Enter", "打开"], ["Esc", "隐藏"]],
   web: [["↑↓", "选择"], ["Enter", "搜索"], ["Esc", "隐藏"]],
   sys: [["↑↓", "选择"], ["Enter", "执行"], ["Esc", "隐藏"]],
@@ -159,7 +174,11 @@ let shownHints = null;
 /** Show the keys that work for what is selected right now. */
 export function updateHints() {
   const selected = state.filteredItems[state.selectedIndex];
-  const kind = isHome() ? "home" : selected?.type ?? "empty";
+  const kind = isHome()
+    ? "home"
+    : selected?.data?.name === ".." ? "up"
+    : selected?.type === "app" && !fileOf(selected) ? "store"
+    : selected?.type ?? "empty";
   if (kind === shownHints || !footerHints) return;
   shownHints = kind;
   footerHints.replaceChildren(
@@ -236,10 +255,12 @@ export function cancelSearch() {
 // stops (no disk scan while hidden) and focus reruns it. System commands are
 // never marked done: a half-confirmed shutdown must not survive hiding.
 export function suspendSearch() {
-  if (!activeSearch?.done) cancelSearch();
+  const asked = state.filteredItems.some((item) => item.confirmed);
+  if (!activeSearch?.done || asked) cancelSearch();
 }
 
 export function resumeSearch() {
+  clearProblem();
   if (!activeSearch && !state.isComposing && searchInput?.value.trim()) {
     handleSearch();
   }
@@ -268,8 +289,24 @@ function fileResult(file) {
   };
 }
 
+function webPage(url) {
+  return {
+    type: "web",
+    title: `打开 ${url}`,
+    subtitle: "在浏览器中打开",
+    icon: iconRef("web"),
+    badge: "网址",
+    data: /^https?:/i.test(url) ? url : `https://${url}`,
+  };
+}
+
+// An address without http://. Only common endings: "notes.md" is a file.
+const DOMAIN =
+  /^[\p{L}\d-]+(?:\.[\p{L}\d-]+)*\.(?:com|cn|net|org|io|dev|ai|app|top|cc|tv|me|edu|gov|xyz)(?::\d+)?(?:[/?#]\S*)?$/iu;
+
 function appendFallback(query) {
   if (state.filteredItems.length >= APP_LIMIT) return;
+  if (DOMAIN.test(query.trim())) state.filteredItems.push(webPage(query.trim()));
   const url = "https://baidu.com/s?wd=" + encodeURIComponent(query);
   state.filteredItems.push({
     type: "web",
@@ -288,8 +325,13 @@ async function loadFiles(search) {
   if (activeSearch !== search) return;
   search.scanning = true;
   let files = [];
+  let complete = true;
   try {
-    files = await invoke(command, args);
+    if (command === "search_files") {
+      ({ files, complete } = await invoke(command, args));
+    } else {
+      files = await invoke(command, args);
+    }
     if (activeSearch !== search) return;
     if (command === "list_directory") state.currentDirPath = args.path;
   } catch (error) {
@@ -315,13 +357,42 @@ async function loadFiles(search) {
 
   // The app rows (and the user's selection) stay as they are; only the file
   // rows are new. Without app rows this is the query's first render.
-  const appCount = state.filteredItems.length;
+  const apps = state.filteredItems.slice();
   const limit = includeApps ? 15 : command === "search_files" ? 20 : 50;
-  state.filteredItems.push(...files.slice(0, limit).map(fileResult));
-  if (includeApps) appendFallback(query);
+  const showFiles = (files) => {
+    state.filteredItems = [...apps, ...files.slice(0, limit).map(fileResult)];
+    if (includeApps) appendFallback(query);
+  };
+  showFiles(files);
   search.done = true;
-  renderResults({ reveal: !appCount });
-  if (!appCount && files.length) triggerPreview(state.filteredItems[0]);
+  renderResults({ reveal: !apps.length });
+  if (!apps.length && files.length) triggerPreview(state.filteredItems[0]);
+  if (!complete) void loadRemainingFiles(search, showFiles);
+}
+
+// Folders further down were still being read. Their files join the list,
+// unless the user has begun to choose from it.
+async function loadRemainingFiles(search, showFiles) {
+  let found;
+  search.scanning = true;
+  try {
+    found = await invoke(search.command, { ...search.args, wait: true });
+  } catch (error) {
+    console.warn("[FromZero] File search failed:", error);
+    return;
+  } finally {
+    search.scanning = false;
+  }
+  if (activeSearch !== search || search.userSelected) return;
+  const before = state.filteredItems[state.selectedIndex];
+  if (before?.confirmed) return;
+  showFiles(found.files);
+  // Enter may already be on its way to the web search that was selected.
+  const kept = state.filteredItems.findIndex((item) => item.data === before?.data);
+  state.selectedIndex = Math.max(kept, 0);
+  renderResults();
+  const selected = state.filteredItems[state.selectedIndex];
+  if (["file", "dir"].includes(selected?.type)) triggerPreview(selected);
 }
 
 function scheduleFiles(search, command, args, defer) {
@@ -370,6 +441,7 @@ export function handleSearch({ deferFiles = false } = {}) {
   const query = searchInput.value;
   // Some IMEs emit both compositionend and a final input for the same text.
   if (deferFiles && activeSearch?.query === query) return activeSearch.ready;
+  clearProblem();
   cancelSearch();
   state.selectedIndex = 0;
   state.filteredItems = [];
@@ -423,22 +495,27 @@ async function appsNamed(query) {
   }
 }
 
+// The path in the query, if it is one: also in quotes, as Explorer copies it,
+// or starting with a variable, as in %appdata%.
+async function typedPath(query) {
+  let path = query.trimStart().replace(/^"([^"]*)"?\s*$/, "$1");
+  if (/^%[^%]+%/.test(path)) {
+    try {
+      const folder = await invoke("expand_variables", { text: path });
+      path = /%$/.test(path) ? folder + "\\" : folder;
+    } catch (error) {
+      console.warn("[FromZero] Could not expand variables:", error);
+    }
+  }
+  return /^(?:[\\/]{2}|[a-z]:([\\/]|$))/i.test(path) ? path : null;
+}
+
 async function startSearch(search, deferFiles) {
   const { query } = search;
   if (query.startsWith(">")) {
     setIndicator("command");
     const subQuery = query.slice(1).trim().toLowerCase();
-    state.filteredItems = SYSTEM_COMMANDS.filter(
-      (cmd) =>
-        cmd.alias.includes(subQuery) || cmd.name.includes(subQuery),
-    ).map((cmd) => ({
-      type: "sys",
-      title: cmd.name,
-      subtitle: cmd.desc,
-      icon: iconRef(cmd.key),
-      badge: "系统",
-      data: cmd.key,
-    }));
+    state.filteredItems = commandResults((word) => word.includes(subQuery));
     renderResults({ reveal: true });
     return; // never done: see suspendSearch
   }
@@ -459,9 +536,19 @@ async function startSearch(search, deferFiles) {
     return;
   }
 
-  if (/^(?:[\\/]{2}|[a-z]:([\\/]|$))/i.test(query)) {
+  if (/^\s*(?:https?:\/\/|www\.)[^\s/]\S*\s*$/i.test(query)) {
+    setIndicator("web");
+    state.filteredItems = [webPage(query.trim())];
+    search.done = true;
+    renderResults({ reveal: true });
+    return;
+  }
+
+  const folder = await typedPath(query);
+  if (activeSearch !== search) return;
+  if (folder) {
     setIndicator("folder");
-    let path = query.replace(/\//g, "\\");
+    let path = folder.replace(/\//g, "\\");
     if (/^[a-z]:$/i.test(path)) path += "\\";
     const split = path.lastIndexOf("\\") + 1;
     scheduleFiles(search, "list_directory", {
@@ -500,6 +587,11 @@ async function startSearch(search, deferFiles) {
   } catch (error) {
     if (activeSearch !== search) return;
     console.error("[FromZero] App search failed:", error);
+  }
+  // Only the Chinese words: a file may well be called "sleep".
+  const word = query.trim();
+  if (/^\p{Script=Han}+$/u.test(word)) {
+    state.filteredItems.push(...commandResults((w) => w === word));
   }
   if (Array.from(query.trim()).length < 2) {
     appendFallback(query);
@@ -560,6 +652,8 @@ function createRow(index, slideIn) {
   badge.className = "result-badge";
   const action = document.createElement("span");
   action.className = "result-action";
+  // Shown on the selected row only, and the footer says it too.
+  action.setAttribute("aria-hidden", "true");
   // The badge and the action share one cell: the selected row swaps its type
   // for what Enter does, and no row keeps an empty column for it.
   const trail = document.createElement("div");
@@ -687,15 +781,35 @@ export function updateSelectionVisual() {
   }
 }
 
-// Turn a row into a question. It must not survive hiding, so the finished
-// list no longer counts as done (see suspendSearch).
+// Turn a row into a question. It must not survive hiding (see suspendSearch).
 function askInRow(item, title, subtitle) {
   item.confirmed = true;
   item.title = title;
   item.subtitle = subtitle;
   item.icon = iconRef("warning");
-  if (activeSearch) activeSearch.done = false;
   renderResults();
+}
+
+// A failed action takes the footer until the next input or until the launcher
+// is hidden; then what it covered comes back.
+let problem = null;
+
+function showProblem(text) {
+  if (!footerStatus) return;
+  clearProblem();
+  problem = { text, covered: footerStatus.textContent };
+  footerStatus.textContent = text;
+  footerStatus.title = text;
+}
+
+function clearProblem() {
+  if (!problem) return;
+  // News since then, such as a finished app scan, stays.
+  if (footerStatus.textContent === problem.text) {
+    footerStatus.textContent = problem.covered;
+  }
+  footerStatus.removeAttribute("title");
+  problem = null;
 }
 
 let executing = false;
@@ -759,11 +873,31 @@ export async function executeItemAction(item) {
     handleSearch();
   } catch (error) {
     console.error("[FromZero] Action error:", error);
-    if (footerStatus)
-      footerStatus.textContent = `${APP_VERSION} · 执行失败: ${error}`;
+    showProblem(`${APP_VERSION} · 没能打开：${error}`);
   } finally {
     executing = false;
     if (launched) void bumpRecentApp(launched);
+  }
+}
+
+/** What Shift+Enter shows; for an app its program. Store apps have no file. */
+export function fileOf(item) {
+  if (item.type === "file" || item.type === "dir") return item.data.path;
+  if (item.type !== "app") return null;
+  return [item.data.target, item.data.path].find((path) => /^[a-z]:\\/i.test(path));
+}
+
+/** Shift+Enter: the file or folder in Explorer; on ".." the folder shown here. */
+export async function showInExplorer(item) {
+  try {
+    if (item.data.name === "..") {
+      await invoke("open_folder", { path: state.currentDirPath });
+    } else {
+      await invoke("show_in_folder", { path: fileOf(item) });
+    }
+  } catch (error) {
+    if (footerStatus)
+      footerStatus.textContent = `${APP_VERSION} · 打开失败: ${error}`;
   }
 }
 

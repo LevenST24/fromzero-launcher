@@ -90,6 +90,21 @@ fn units(name: &str) -> Vec<Unit> {
     units
 }
 
+/// Where a word starts in a program's name: "WindowsCalculator", "QQMusic",
+/// "cpu-z".
+fn word_starts(program: &str) -> impl Iterator<Item = usize> + '_ {
+    let mut before = ' ';
+    program.char_indices().filter_map(move |(at, c)| {
+        let next = program[at + c.len_utf8()..].chars().next();
+        let start = c.is_alphanumeric()
+            && (!before.is_alphanumeric()
+                || c.is_uppercase()
+                    && (before.is_lowercase() || next.is_some_and(char::is_lowercase)));
+        before = c;
+        start.then_some(at)
+    })
+}
+
 /// The units that `word` uses up when typed from unit `from` on, taking at
 /// least one letter of each: "vsc", "vscode" and "viscode" all fit Visual
 /// Studio Code. Returns the first unit left over.
@@ -127,10 +142,13 @@ pub struct AppKeys {
     /// The usual pinyin of the whole name.
     pinyin: String,
     units: Vec<Unit>,
+    /// What the program itself is called, in lowercase, from each of its words
+    /// on: "windowscalculator" and "calculator".
+    program: Vec<String>,
 }
 
 impl AppKeys {
-    pub fn new(name: &str) -> Self {
+    pub fn new(name: &str, program: &str) -> Self {
         let mut pinyin = String::new();
         for c in name.chars() {
             match c.to_pinyin() {
@@ -142,6 +160,9 @@ impl AppKeys {
             name: name.to_lowercase(),
             pinyin,
             units: units(name),
+            program: word_starts(program)
+                .map(|at| program[at..].to_lowercase())
+                .collect(),
         }
     }
 
@@ -149,6 +170,20 @@ impl AppKeys {
     /// wide enough for how often an app is used (`usage::MAX_BONUS`) to move
     /// it past the next one, but nothing passes the exact name.
     pub fn score(&self, query: &Query) -> u32 {
+        self.name_score(query).max(self.program_score(&query.text))
+    }
+
+    /// "cmd" and "calc" on a Chinese Windows, where the names are 命令提示符
+    /// and 计算器. One letter would find too much.
+    fn program_score(&self, text: &str) -> u32 {
+        match self.program.iter().position(|p| p.starts_with(text)) {
+            Some(0) if self.program[0] == text => 65,
+            Some(_) if text.chars().nth(1).is_some() => 30,
+            _ => 0,
+        }
+    }
+
+    fn name_score(&self, query: &Query) -> u32 {
         let text = query.text.as_str();
         if self.name == text {
             return 100;
@@ -168,7 +203,7 @@ impl AppKeys {
         }
         // The usual readings first: a rare one is a weaker sign.
         for (readings, penalty) in [(USUAL_SPELLINGS, 0), (usize::MAX, 3)] {
-            if let Some(first) = self.typed(&query.words, readings) {
+            if let Some(first) = typed(&self.units, &query.words, readings) {
                 return if first == 0 { 50 } else { 40 } - penalty;
             }
         }
@@ -177,22 +212,81 @@ impl AppKeys {
         }
         0
     }
+}
 
-    /// The unit at which the first query word starts, if every word can be
-    /// typed in order. Only a space in the query may skip units ("visual code").
-    fn typed(&self, words: &[Vec<char>], readings: usize) -> Option<usize> {
-        let (first, rest) = words.split_first()?;
-        (0..self.units.len()).find(|&start| {
-            let Some(mut from) = typed_from(first, &self.units, start, readings) else {
-                return false;
-            };
-            rest.iter().all(|word| {
-                let end = (from..self.units.len())
-                    .find_map(|i| typed_from(word, &self.units, i, readings));
-                from = end.unwrap_or(from);
-                end.is_some()
-            })
+/// The unit at which the first query word starts, if every word can be
+/// typed in order. Only a space in the query may skip units ("visual code").
+fn typed(units: &[Unit], words: &[Vec<char>], readings: usize) -> Option<usize> {
+    let (first, rest) = words.split_first()?;
+    (0..units.len()).find(|&start| {
+        let Some(mut from) = typed_from(first, units, start, readings) else {
+            return false;
+        };
+        rest.iter().all(|word| {
+            let end = (from..units.len()).find_map(|i| typed_from(word, units, i, readings));
+            from = end.unwrap_or(from);
+            end.is_some()
         })
+    })
+}
+
+/// What the user typed to find a file.
+pub struct FileQuery {
+    text: String,
+    words: Vec<String>,
+    /// To match the pinyin of Chinese names, if it can be pinyin.
+    letters: Option<Query>,
+}
+
+impl FileQuery {
+    pub fn new(query: &str) -> Self {
+        let text = query.trim().to_lowercase();
+        let latin = text.chars().filter(char::is_ascii_alphabetic).count() >= 2 && text.is_ascii();
+        Self {
+            words: text.split_whitespace().map(str::to_string).collect(),
+            letters: latin.then(|| Query::new(&text)),
+            text,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    /// Lower is better: the exact name, names that start with the query, that
+    /// have a word that does, that contain it, that contain all its words, and
+    /// those whose pinyin fits.
+    pub fn rank(&self, name: &str, is_dir: bool) -> Option<u8> {
+        let lower = name.to_lowercase();
+        let text = self.text.as_str();
+        let stem = match lower.rfind('.') {
+            Some(dot) if dot > 0 && !is_dir => &lower[..dot],
+            _ => &lower,
+        };
+        if lower == text || stem == text {
+            return Some(0);
+        }
+        if lower.starts_with(text) {
+            return Some(1);
+        }
+        let mut contained = lower.match_indices(text).peekable();
+        if contained.peek().is_some() {
+            let word_start = contained.any(|(at, _)| {
+                let before = lower[..at].chars().next_back();
+                before.is_some_and(|c| !c.is_ascii_alphanumeric())
+            });
+            return Some(if word_start { 2 } else { 3 });
+        }
+        if self.words.len() > 1 && self.words.iter().all(|word| lower.contains(word)) {
+            return Some(4);
+        }
+        let letters = self.letters.as_ref()?;
+        if !stem.chars().any(|c| c.to_pinyin().is_some()) {
+            return None;
+        }
+        let units = units(stem);
+        let first = typed(&units, &letters.words, usize::MAX)?;
+        Some(if first == 0 { 5 } else { 6 })
     }
 }
 
@@ -201,7 +295,7 @@ mod tests {
     use super::*;
 
     fn score(query: &str, name: &str) -> u32 {
-        AppKeys::new(name).score(&Query::new(query))
+        AppKeys::new(name, "").score(&Query::new(query))
     }
 
     #[test]
@@ -242,6 +336,26 @@ mod tests {
     }
 
     #[test]
+    fn file_names_by_words_in_any_order_and_by_pinyin() {
+        let rank = |query: &str, name: &str| FileQuery::new(query).rank(name, false);
+        assert_eq!(rank("Report", "report.docx"), Some(0));
+        assert_eq!(rank("报告", "报告 2025.docx"), Some(1));
+        assert_eq!(rank("2025", "报告 2025.docx"), Some(2));
+        assert_eq!(rank("ort", "report.docx"), Some(3));
+        assert_eq!(rank("2025 报告", "年终报告_2025.docx"), Some(4));
+        assert_eq!(rank("2024 报告", "年终报告_2025.docx"), None);
+        for query in ["baogao", "bg", "baog"] {
+            assert_eq!(rank(query, "报告.docx"), Some(5), "{query}");
+            assert_eq!(rank(query, "年终报告.docx"), Some(6), "{query}");
+        }
+        assert_eq!(rank("yinyue", "我的音乐.txt"), Some(6));
+        // One letter fits too much, and English names have no initials here.
+        assert_eq!(rank("b", "报告.docx"), None);
+        assert_eq!(rank("mr", "my report.txt"), None);
+        assert_eq!(rank("docx", "报告.docx"), Some(2));
+    }
+
+    #[test]
     fn english_initials_and_word_parts() {
         for query in [
             "vsc",
@@ -261,6 +375,25 @@ mod tests {
         // Words keep their order, and letters inside a word are no initials.
         assert_eq!(score("code vs", "Visual Studio Code"), 0);
         assert_eq!(score("sud", "Visual Studio Code"), 0);
+    }
+
+    #[test]
+    fn programs_are_found_by_their_own_name() {
+        let score = |query: &str, name: &str, program: &str| {
+            AppKeys::new(name, program).score(&Query::new(query))
+        };
+        assert_eq!(score("CMD", "命令提示符", "cmd"), 65);
+        assert_eq!(score("calc", "计算器", "WindowsCalculator"), 30);
+        assert_eq!(score("notepad", "记事本", "WindowsNotepad"), 30);
+        assert_eq!(score("wechat", "微信", "WeChat"), 65);
+        assert_eq!(score("music", "QQ音乐", "QQMusic"), 30);
+        assert_eq!(score("winword", "Word", "WINWORD"), 65);
+        // Not from the middle of a word, not by one letter, and a fitting
+        // name counts for more.
+        assert_eq!(score("pad", "记事本", "WindowsNotepad"), 0);
+        assert_eq!(score("c", "计算器", "WindowsCalculator"), 0);
+        assert_eq!(score("note", "Notes", "WindowsNotepad"), 80);
+        assert_eq!(score("x", "Y", ""), 0);
     }
 
     #[test]

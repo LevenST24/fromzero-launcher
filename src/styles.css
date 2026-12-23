@@ -376,6 +376,8 @@ body {
     /* The width changes at once: animating it would lay out the whole list
        on every frame. */
     transition: opacity 0.15s ease;
+    /* Closed also for screen readers. */
+    visibility: hidden;
     border-left: none;
     display: flex;
     flex-direction: column;
@@ -385,6 +387,7 @@ body {
     width: 45%;
     min-width: 200px;
     opacity: 1;
+    visibility: visible;
     border-left: 1px solid var(--border-subtle);
     margin-left: 10px;
     padding: 4px 0 4px 14px;

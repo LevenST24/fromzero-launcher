@@ -37,7 +37,6 @@ let backupGlassSettings = null;
 let currentShortcut = "Ctrl+Alt+Space";
 let peekTimer = null;
 let isRecording = false;
-let previouslyFocusedElement = null;
 
 // Single source of truth for all glass/layout sliders
 // (drives listeners, state reads, and UI sync below).
@@ -229,7 +228,6 @@ function showSettingsError(message) {
 }
 
 export function openSettings() {
-  previouslyFocusedElement = document.activeElement;
   switchTab("general");
   if (settingsOverlay) {
     settingsOverlay.classList.add("active");
@@ -273,15 +271,8 @@ export function closeSettings() {
     backupGlassSettings = null;
   }
 
-  if (
-    previouslyFocusedElement instanceof HTMLElement &&
-    previouslyFocusedElement.isConnected
-  ) {
-    previouslyFocusedElement.focus();
-  } else if (searchInput) {
-    searchInput.focus();
-  }
-  previouslyFocusedElement = null;
+  // Not the button that opened the settings: typing would go nowhere.
+  searchInput?.focus();
 }
 
 /** Say so, next to the setting too, when the chosen hotkey does not work. */
@@ -372,7 +363,31 @@ function toggleRecordingShortcut() {
       recordBtn.textContent = "录制";
       recordBtn.classList.remove("recording");
     }
+    // Takes away the message about a key that cannot be used.
+    if (shortcutDisplay) shortcutDisplay.textContent = currentShortcut;
   }
+}
+
+const KEY_NAMES = {
+  Backquote: "`", Minus: "-", Equal: "=", BracketLeft: "[", BracketRight: "]",
+  Backslash: "\\", Semicolon: ";", Quote: "'", Comma: ",", Period: ".", Slash: "/",
+  ArrowUp: "Up", ArrowDown: "Down", ArrowLeft: "Left", ArrowRight: "Right",
+};
+const OTHER_KEYS = new Set([
+  "Space", "Tab", "Enter", "Backspace", "Insert", "Delete", "Home", "End",
+  "PageUp", "PageDown", "Pause", "PrintScreen", "ScrollLock",
+]);
+
+// The name Windows registers the key by. Not `event.key`: with Shift that is
+// "@" instead of 2, and with an input method it can be "Process". Letters are
+// the exception, because their places differ between keyboards.
+function keyName({ key, code }) {
+  if (/^[a-z]$/i.test(key)) return key.toUpperCase();
+  if (KEY_NAMES[code]) return KEY_NAMES[code];
+  if (OTHER_KEYS.has(code) || /^F\d+$/.test(code)) return code;
+  const [, kind, name] = /^(Key|Digit|Numpad)(\w+)$/.exec(code) ?? [];
+  if (!kind) return null;
+  return kind === "Numpad" ? `Num${name}` : name;
 }
 
 function recordShortcut(e) {
@@ -398,23 +413,14 @@ function recordShortcut(e) {
     return;
   }
 
-  if (!ignoreKeys.includes(e.key)) {
-    let keyName = e.key;
-    if (keyName === " ") keyName = "Space";
-    else if (keyName === "ArrowUp") keyName = "Up";
-    else if (keyName === "ArrowDown") keyName = "Down";
-    else if (keyName === "ArrowLeft") keyName = "Left";
-    else if (keyName === "ArrowRight") keyName = "Right";
-    else if (keyName === "Escape") keyName = "Esc";
-    else if (keyName.length === 1) keyName = keyName.toUpperCase();
-    parts.push(keyName);
+  if (ignoreKeys.includes(e.key)) return;
+  const name = keyName(e);
+  if (!name) {
+    if (shortcutDisplay) shortcutDisplay.textContent = "这个键不能用";
+    return;
   }
-
-  if (parts.length > 0 && !ignoreKeys.includes(e.key)) {
-    currentShortcut = parts.join("+");
-    if (shortcutDisplay) shortcutDisplay.textContent = currentShortcut;
-    toggleRecordingShortcut();
-  }
+  currentShortcut = [...parts, name].join("+");
+  toggleRecordingShortcut();
 }
 
 // Sync the General-tab widgets to freshly-loaded settings (called once at init)
