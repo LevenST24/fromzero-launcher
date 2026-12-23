@@ -72,6 +72,7 @@ npm run tauri build   # 生成 exe 和安装包，在 src-tauri/target/release �
 npm run check                                      # JS 语法、Rust 格式和 clippy
 cargo test --manifest-path src-tauri/Cargo.toml
 npm run test:browser                               # 在 Edge 里测搜索界面
+pwsh tests/smoke.ps1 <exe>                         # 打开编译好的启动器，真的按键用一遍
 ```
 
 界面是原生 JS，没有打包步骤，在 `src/`；其余都在 `src-tauri/src/`：

@@ -43,3 +43,7 @@ jobs:
           name: fromzero-launcher-windows
           path: out/*
           retention-days: 14
+
+      - name: Use the built launcher
+        shell: pwsh
+        run: ./tests/smoke.ps1 out/fromzero-launcher.exe
