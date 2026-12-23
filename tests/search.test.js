@@ -985,6 +985,27 @@ test("typing right after summoning keeps every letter", async (t) => {
   assert.equal(await page.evaluate(() => document.activeElement.id), "custom-dirs-input");
 });
 
+test("letters typed while the launcher starts are searched, and none is replaced", async (t) => {
+  const { page, input, titles } = await launcher(t);
+  await page.addInitScript(() => {
+    const { core } = window.__TAURI__;
+    const { invoke } = core;
+    const wait = new Promise((resolve) => { window.letGo = resolve; });
+    core.invoke = async (cmd, args) => {
+      if (cmd === "get_settings") await wait;
+      return invoke(cmd, args);
+    };
+  });
+  await page.reload();
+  await page.keyboard.type("w");
+  assert.equal(await input.inputValue(), "w");
+  await page.evaluate(() => letGo());
+  await page.locator("#footer-status").filter({ hasText: "已成功加载" }).waitFor({ state: "attached" });
+  assert.deepEqual((await titles()).slice(0, 2), ["微信", "微信助手"]);
+  await page.keyboard.type("x");
+  assert.equal(await input.inputValue(), "wx");
+});
+
 test("a click into the PDF is no blur; leaving the launcher from there hides it", async (t) => {
   const { page, calls } = await launcher(t);
   await page.clock.runFor(1000);

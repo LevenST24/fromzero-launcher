@@ -393,6 +393,7 @@ window.addEventListener("DOMContentLoaded", async () => {
     bindCoreUiEvents();
     initSettingsUI();
     if (searchInput) searchInput.focus();
+    resumeSearch(); // For what was typed before the box was listened to.
     await refreshShortcutNotice();
 
     // Register before scan_apps: a warm-cache scan starts its background
