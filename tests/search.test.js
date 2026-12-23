@@ -628,6 +628,40 @@ test("a playing preview stops when the launcher hides; an unplayable one says so
   await page.locator("#preview-content", { hasText: "无法在这里播放" }).waitFor();
 });
 
+test("a preview begins at the top, wherever the last one was scrolled to", async (t) => {
+  const { page, input, resolve } = await launcher(t);
+  await page.evaluate(() => {
+    const preview = (name) => ({
+      file_type: "folder", size: 0, modified: 1,
+      content: Array.from({ length: 30 }, (_, i) => `📄 ${name}${i}.txt`).join("\n"),
+    });
+    window.previews = { "C:\\a": preview("a"), "C:\\b": preview("b") };
+  });
+  await input.fill("f x");
+  await page.clock.runFor(180);
+  await resolve(["a", "b"].map((name) => ({ ...file(name), is_dir: true, size: 0, modified: 1 })));
+  const first = page.locator("#preview-content li").first();
+  const shows = async (name) => {
+    await page.clock.runFor(80);
+    await first.filter({ hasText: `${name}0.txt` }).waitFor();
+  };
+  const scroll = (to) => page.evaluate((to) => {
+    const content = document.getElementById("preview-content");
+    if (to) content.scrollTop = to;
+    return content.scrollTop;
+  }, to);
+  await shows("a");
+  assert.ok(await scroll(100) > 0);
+  await input.press("ArrowDown");
+  await shows("b");
+  assert.equal(await scroll(), 0);
+  // One that was read before is there again at once.
+  assert.ok(await scroll(100) > 0);
+  await input.press("ArrowUp");
+  await shows("a");
+  assert.equal(await scroll(), 0);
+});
+
 test("the preview says why there is none", async (t) => {
   const { page, input, resolve } = await launcher(t);
   await page.evaluate(() => { window.failures = { get_file_preview: "文件不在了，可能已移走或删除" }; });
