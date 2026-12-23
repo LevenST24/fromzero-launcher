@@ -183,6 +183,16 @@ impl AppKeys {
         }
     }
 
+    /// Whether the query goes on to the end of the name, but for a version: "yx"
+    /// is all of 运行 and only half of 印象笔记. Decides between equal scores.
+    pub fn is_typed_out(&self, query: &Query) -> bool {
+        let version = |unit: &Unit| unit.spellings[0].iter().all(char::is_ascii_digit);
+        typed_span(&self.units, &query.words, usize::MAX).is_some_and(|(start, end)| {
+            // The start of a single word says nothing: "obs" is not Obsidian.
+            end - start > 1 && self.units[end..].iter().all(version)
+        })
+    }
+
     fn name_score(&self, query: &Query) -> u32 {
         let text = query.text.as_str();
         if self.name == text {
@@ -217,16 +227,18 @@ impl AppKeys {
 /// The unit at which the first query word starts, if every word can be
 /// typed in order. Only a space in the query may skip units ("visual code").
 fn typed(units: &[Unit], words: &[Vec<char>], readings: usize) -> Option<usize> {
+    typed_span(units, words, readings).map(|(start, _)| start)
+}
+
+/// The same, with the first unit left over after the last word.
+fn typed_span(units: &[Unit], words: &[Vec<char>], readings: usize) -> Option<(usize, usize)> {
     let (first, rest) = words.split_first()?;
-    (0..units.len()).find(|&start| {
-        let Some(mut from) = typed_from(first, units, start, readings) else {
-            return false;
-        };
-        rest.iter().all(|word| {
-            let end = (from..units.len()).find_map(|i| typed_from(word, units, i, readings));
-            from = end.unwrap_or(from);
-            end.is_some()
-        })
+    (0..units.len()).find_map(|start| {
+        let mut end = typed_from(first, units, start, readings)?;
+        for word in rest {
+            end = (end..units.len()).find_map(|i| typed_from(word, units, i, readings))?;
+        }
+        Some((start, end))
     })
 }
 
@@ -317,6 +329,29 @@ mod tests {
         assert_eq!(score("xin", "微信"), 40);
         assert_eq!(score("ixin", "微信"), 20);
         assert_eq!(score("网易 音乐", "网易云音乐"), 50);
+    }
+
+    #[test]
+    fn a_name_typed_out_to_its_end() {
+        let out = |query: &str, name: &str| AppKeys::new(name, "").is_typed_out(&Query::new(query));
+        for (query, name) in [
+            ("yx", "运行"),
+            ("wei xin", "微信"),
+            ("yinhang", "厦门银行"),
+            ("as", "Android Studio"),
+            ("ws", "WebStorm 2024.3"),
+        ] {
+            assert!(out(query, name), "{query} {name}");
+        }
+        for (query, name) in [
+            ("yx", "印象笔记"),
+            ("as", "AMD Software: Adrenalin Edition"),
+            ("obs", "Obsidian"),
+            ("yx", "微信"),
+            ("", "微信"),
+        ] {
+            assert!(!out(query, name), "{query} {name}");
+        }
     }
 
     #[test]
