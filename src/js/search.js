@@ -312,17 +312,26 @@ function webPage(url) {
     icon: iconRef("web"),
     badge: "网址",
     address: true, // Opened, not searched for.
-    data: /^https?:/i.test(url) ? url : `https://${url}`,
+    data: /^https?:/i.test(url) ? url : `${LOCAL.test(url) ? "http" : "https"}://${url}`,
   };
 }
 
 // An address without http://. Only common endings: "notes.md" is a file.
 const DOMAIN =
-  /^[\p{L}\d-]+(?:\.[\p{L}\d-]+)*\.(?:com|cn|net|org|io|dev|ai|app|top|cc|tv|me|edu|gov|xyz)(?::\d+)?(?:[/?#]\S*)?$/iu;
+  /^[\p{L}\d-]+(?:\.[\p{L}\d-]+)*\.(?:com|cn|net|org|io|dev|ai|app|top|cc|tv|me|edu|gov|xyz|info|site|jp|kr|tw|hk|uk|be|gg|moe)(?::\d+)?(?:[/?#]\S*)?$/iu;
+
+// A router, or a server on this computer: these have no certificate for https.
+const LOCAL =
+  /^(?:localhost|(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.|(?![.\d]))){4}(?<!\.))(?::\d+)?(?:[/?#]\S*)?$/i;
+
+// An address inside a text, as video sites and net disks have it copied:
+// "【标题】 https://b23.tv/abc", "https://pan.baidu.com/s/1a 提取码: abcd".
+const LINK = /https?:\/\/[^\s<>"“”‘’，。；：、！？（）【】《》]*[^\s<>"“”‘’，。；：、！？（）【】《》.,;!?']/i;
 
 function appendFallback(query) {
   if (state.filteredItems.length >= APP_LIMIT) return;
-  if (DOMAIN.test(query.trim())) state.filteredItems.push(webPage(query.trim()));
+  const address = query.trim();
+  if (DOMAIN.test(address) || LOCAL.test(address)) state.filteredItems.push(webPage(address));
   const url = "https://baidu.com/s?wd=" + encodeURIComponent(query);
   state.filteredItems.push({
     type: "web",
@@ -610,6 +619,17 @@ async function startSearch(search, deferFiles) {
       badge: "网页",
       data: url,
     }];
+    search.done = true;
+    renderResults({ reveal: true });
+    return;
+  }
+
+  // No file or app has a name like that. The text can still be searched for.
+  const link = query.match(LINK);
+  if (link) {
+    setIndicator("web");
+    state.filteredItems = [webPage(link[0])];
+    appendFallback(query);
     search.done = true;
     renderResults({ reveal: true });
     return;
