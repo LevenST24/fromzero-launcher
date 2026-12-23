@@ -239,6 +239,21 @@ test("an app named like a search prefix comes before the web and file results", 
   assert.equal(await input.getAttribute("aria-activedescendant"), "result-option-0");
 });
 
+test("the shortcut file of a listed app is not listed again", async (t) => {
+  const { page, input, titles, resolve } = await launcher(t);
+  const shortcut = (path) => ({ name: path.split("\\").pop(), path, extension: "lnk" });
+  await input.fill("wx");
+  await page.clock.runFor(180);
+  // The app's path in the mock is only the file name.
+  await resolve([shortcut("微信.LNK"), shortcut("D:\\old\\微信.lnk"), file("wx.txt")]);
+  assert.deepEqual(await titles(), ["微信", "微信助手", "微信.lnk", "wx.txt", "在百度搜索“wx”"]);
+  // An app that is not listed keeps its file.
+  await input.fill("f 微信");
+  await page.clock.runFor(180);
+  await resolve([shortcut("微信.lnk")]);
+  assert.deepEqual(await titles(), ["微信.lnk"]);
+});
+
 test("system commands are found by what people call them", async (t) => {
   const { page, input, titles, calls } = await launcher(t);
   for (const [query, title] of [
