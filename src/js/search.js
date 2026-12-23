@@ -18,7 +18,7 @@ import {
   createIconTile,
   createLineIcon,
 } from "./icons.js";
-import { getFileIcon, triggerPreview, hidePreview } from "./preview.js";
+import { getFileIcon, triggerPreview, holdPreview, hidePreview } from "./preview.js";
 
 // System commands. `words` are what people call them; the exact word also finds
 // the command without the ">".
@@ -231,6 +231,7 @@ export function createIconElement(iconPath, cssClass) {
 const APP_LIMIT = 7;
 const SLIDING_ROWS = 20; // More than fit in the window.
 const FILE_DELAY_MS = 180;
+const SLOW_SCAN_MS = 600;
 let activeSearch = null;
 let pendingCancellation = null;
 
@@ -252,7 +253,7 @@ export function cancelSearch() {
   searchInput?.removeAttribute("aria-activedescendant");
   if (previous.scanning) stopScan();
   resultsList?.removeAttribute("aria-busy");
-  hidePreview();
+  holdPreview();
 }
 
 // Hiding keeps a finished list exactly as it is, so summoning the launcher
@@ -442,11 +443,14 @@ function scheduleFiles(search, command, args, defer) {
   resultsList?.setAttribute("aria-busy", "true");
   // Rows on screen stay until the results replace them (inert meanwhile), so
   // refining a query does not blank the list. An explicit `f` search can take
-  // seconds, so it says so instead of showing another query's files.
+  // seconds; then it says so instead of showing another query's files.
   const slowScan = command === "search_files" && !args.isInline;
-  if (!state.filteredItems.length && (slowScan || !hasRows())) {
+  const waiting = () => {
+    if (activeSearch !== search || search.done || state.filteredItems.length) return;
     renderResults({ empty: "正在搜索…" });
-  }
+  };
+  if (!hasRows()) waiting();
+  else if (slowScan) setTimeout(waiting, SLOW_SCAN_MS);
   if (defer) {
     search.timer = setTimeout(search.runFiles, FILE_DELAY_MS);
   } else {
@@ -490,6 +494,7 @@ export function handleSearch({ deferFiles = false } = {}) {
   clearHomeSelection();
   setIndicator("search");
   if (empty) {
+    hidePreview();
     if (resultsList) clearChildren(resultsList);
     lastRenderedSelectedIndex = -1;
     updateHints();
@@ -758,6 +763,7 @@ function renderResults({ reveal = false, empty = "无搜索匹配项" } = {}) {
   if (!resultsList) return;
   updateHints();
   const items = state.filteredItems;
+  if (!["file", "dir"].includes(items[state.selectedIndex]?.type)) hidePreview();
   const first = resultsList.firstElementChild;
   if (!items.length) {
     lastRenderedSelectedIndex = -1;
