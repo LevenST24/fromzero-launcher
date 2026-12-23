@@ -46,8 +46,6 @@ const BLOB: &str = "blob";
 
 const MAX_IMAGE: u64 = 25 * 1024 * 1024;
 const MAX_PDF: u64 = 40 * 1024 * 1024;
-const MAX_AUDIO: u64 = 80 * 1024 * 1024;
-const MAX_VIDEO: u64 = 100 * 1024 * 1024;
 const TEXT_BYTES: u64 = 48 * 1024;
 const TEXT_LINES: usize = 40;
 const FOLDER_ITEMS: usize = 20;
@@ -302,8 +300,9 @@ pub fn build_preview(
             size,
             modified,
         ),
-        PreviewKind::Audio => ok(label, asset_or_too_large(size, MAX_AUDIO), size, modified),
-        PreviewKind::Video => ok(label, asset_or_too_large(size, MAX_VIDEO), size, modified),
+        // Of any size: the player asks for the parts it needs, and the asset
+        // protocol answers with at most 1 MB at a time.
+        PreviewKind::Audio | PreviewKind::Video => ok(label, ASSET.to_string(), size, modified),
         PreviewKind::Text => preview_text_file(path, size, modified),
         PreviewKind::OfficePptx => {
             extract_or_err(label, office::preview_pptx(path), size, modified)
@@ -446,6 +445,22 @@ mod tests {
         assert_eq!(preview("c.dat", b"ab\xFF\xFF\x80c"), nothing);
         assert_eq!(preview("empty", b""), nothing);
         assert_eq!(preview("a.rtf", b"{\\rtf1 x}"), nothing);
+    }
+
+    #[test]
+    fn long_films_and_recordings_are_played() {
+        for (name, kind) in [("film.mp4", "video"), ("concert.wav", "audio")] {
+            let path = std::env::temp_dir().join(format!("fz-{}-{name}", std::process::id()));
+            // Sparse: only its length is large.
+            let file = std::fs::File::create(&path).unwrap();
+            file.set_len(3 * 1024 * 1024 * 1024).unwrap();
+            let preview = build_preview(&path, &|_| false).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(
+                (preview.file_type.as_str(), &*preview.content),
+                (kind, ASSET)
+            );
+        }
     }
 
     #[test]
