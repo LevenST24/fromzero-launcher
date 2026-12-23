@@ -264,11 +264,7 @@ const PREVIEW_RENDERERS = {
       if (pdfFetch === controller) pdfFetch = null;
     }
   },
-  audio(el, item, preview) {
-    if (preview.content !== "asset") {
-      appendPreviewEmpty(el, "音频过大，无法预览");
-      return;
-    }
+  audio(el, item) {
     const src = assetSrcForPath(item.data.path);
     if (!src) return appendPreviewEmpty(el, "音频路径无效");
     const audio = document.createElement("audio");
@@ -279,11 +275,7 @@ const PREVIEW_RENDERERS = {
     audio.className = "preview-audio";
     showPlayer(el, audio);
   },
-  video(el, item, preview) {
-    if (preview.content !== "asset") {
-      appendPreviewEmpty(el, "视频过大，无法预览");
-      return;
-    }
+  video(el, item) {
     const src = assetSrcForPath(item.data.path);
     if (!src) return appendPreviewEmpty(el, "视频路径无效");
     const video = document.createElement("video");
