@@ -374,6 +374,13 @@ export function setGlassFps(val) {
   activeGlassFps = val;
 }
 
+/**
+ * The radius of the circle that meets the glass in the middle of its corner,
+ * which is a superellipse of `radius` and exponent `n` and so less round.
+ */
+const pageCorner = (radius, n) =>
+  radius * (1 - 2 ** (-1 / n)) / (1 - Math.SQRT1_2);
+
 // Helper: Apply visual configurations to DOM/CSS in real time
 export function applyVisualSettings(config) {
   const container = launcherContainer;
@@ -403,7 +410,7 @@ export function applyVisualSettings(config) {
   );
   container.style.setProperty(
     "--corner-radius",
-    `${glassSettings.cornerRadius}px`,
+    `${pageCorner(glassSettings.cornerRadius, glassSettings.squircleN)}px`,
   );
 
   // Re-render the recent apps grid only when layout-affecting values change;
