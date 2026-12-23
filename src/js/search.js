@@ -515,7 +515,13 @@ async function startSearch(search, deferFiles) {
   if (query.startsWith(">")) {
     setIndicator("command");
     const subQuery = query.slice(1).trim().toLowerCase();
-    state.filteredItems = commandResults((word) => word.includes(subQuery));
+    // First those with a word that starts so: "re" is restart, not lock screen.
+    const found = commandResults((word) => word.includes(subQuery));
+    const starting = commandResults((word) => word.startsWith(subQuery)).map((item) => item.data);
+    state.filteredItems = [
+      ...found.filter((item) => starting.includes(item.data)),
+      ...found.filter((item) => !starting.includes(item.data)),
+    ];
     renderResults({ reveal: true });
     return; // never done: see suspendSearch
   }
