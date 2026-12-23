@@ -256,18 +256,18 @@ export function cancelSearch() {
 }
 
 // Hiding keeps a finished list exactly as it is, so summoning the launcher
-// again repaints nothing and asks the backend for nothing. Unfinished work
+// again repaints nothing; its files are then looked up again. Unfinished work
 // stops (no disk scan while hidden) and focus reruns it. System commands are
 // never marked done: a half-confirmed shutdown must not survive hiding.
 export function suspendSearch() {
   const asked = state.filteredItems.some((item) => item.confirmed);
   if (!activeSearch?.done || asked) return cancelSearch();
-  // The rows stay, only the reading of deeper folders stops until then.
+  // The rows stay, only the reading of folders stops until then.
   if (activeSearch.scanning) {
     activeSearch.scanning = null;
-    activeSearch.unread = true;
     stopScan();
   }
+  activeSearch.left = true;
 }
 
 export function resumeSearch() {
@@ -275,9 +275,9 @@ export function resumeSearch() {
   clearProblem();
   if (!activeSearch && !state.isComposing && searchInput?.value.trim()) {
     handleSearch();
-  } else if (activeSearch?.unread) {
-    activeSearch.unread = false;
-    void loadRemainingFiles(activeSearch);
+  } else if (activeSearch?.left) {
+    activeSearch.left = false;
+    if (activeSearch.showFiles) void refreshFiles(activeSearch);
   }
 }
 
@@ -374,24 +374,24 @@ async function loadFiles(search) {
   // rows are new. Without app rows this is the query's first render.
   const apps = state.filteredItems.slice();
   const limit = includeApps ? 15 : command === "search_files" ? 20 : Infinity;
-  const showFiles = (files) => {
+  const showFiles = (files, more = 0) => {
     // The shortcut of an app that is listed already is the same thing again.
     const listed = new Set(apps.map((app) => app.data.path?.toLowerCase()));
     const others = files.filter((file) => !listed.has(file.path.toLowerCase()));
     state.filteredItems = [...apps, ...others.slice(0, limit).map(fileResult)];
     if (includeApps) appendFallback(query);
+    if (more) {
+      state.filteredItems.push({
+        type: "folder",
+        title: `还有 ${more} 项没有列出`,
+        subtitle: args.path,
+        icon: iconRef("folder"),
+        badge: "更多",
+        data: args.path,
+      });
+    }
   };
-  showFiles(files);
-  if (more) {
-    state.filteredItems.push({
-      type: "folder",
-      title: `还有 ${more} 项没有列出`,
-      subtitle: args.path,
-      icon: iconRef("folder"),
-      badge: "更多",
-      data: args.path,
-    });
-  }
+  showFiles(files, more);
   search.done = true;
   renderResults({ reveal: !apps.length });
   if (!apps.length && files.length) triggerPreview(state.filteredItems[0]);
@@ -429,6 +429,32 @@ async function loadRemainingFiles(search) {
   renderResults();
   const selected = state.filteredItems[state.selectedIndex];
   if (["file", "dir"].includes(selected?.type)) triggerPreview(selected);
+}
+
+const pathOf = (item) => item?.data?.path ?? item?.data;
+
+// Files may have come, gone or changed while the launcher was hidden. The old
+// list stays, also in use, until the new one is complete.
+async function refreshFiles(search) {
+  const { command, args } = search;
+  const start = state.selectedIndex;
+  const found = await scanAgain(search, command === "search_files" ? { ...args, wait: true } : args);
+  // Once the user has begun to choose, no row may move under the mouse.
+  if (!found || state.selectedIndex !== start) return;
+  const before = state.filteredItems;
+  const selected = before[start];
+  if (selected?.confirmed) return;
+  search.showFiles(found.files, found.more);
+  const now = state.filteredItems;
+  const same = now.length === before.length &&
+    now.every((item, i) => pathOf(item) === pathOf(before[i]));
+  const kept = now.findIndex((item) => pathOf(item) === pathOf(selected));
+  state.selectedIndex = Math.max(kept, 0);
+  if (!same) renderResults();
+  const next = now[state.selectedIndex];
+  if (kept >= 0 && next?.data?.modified === selected?.data?.modified) return;
+  hidePreview();
+  if (["file", "dir"].includes(next?.type)) triggerPreview(next);
 }
 
 function scheduleFiles(search, command, args, defer) {
