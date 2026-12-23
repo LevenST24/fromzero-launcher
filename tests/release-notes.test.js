@@ -24,3 +24,22 @@ test("the version in package.json has notes, an unknown one has none", () => {
   assert.ok(notesFor("v" + version, all));
   assert.equal(notesFor("v0.3", all), null);
 });
+
+test("every place that spells out the version says the same", () => {
+  const read = (path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
+  const { version } = JSON.parse(read("package.json"));
+  assert.deepEqual(
+    {
+      "Cargo.toml": /^version = "(.+)"$/m.exec(read("src-tauri/Cargo.toml"))?.[1],
+      "tauri.conf.json": JSON.parse(read("src-tauri/tauri.conf.json")).version,
+      "state.js": /APP_VERSION = "v(.+)"/.exec(read("src/js/state.js"))?.[1],
+      "index.html": /v(\d+\.\d+\.\d+) · 正在加载/.exec(read("src/index.html"))?.[1],
+    },
+    {
+      "Cargo.toml": version,
+      "tauri.conf.json": version,
+      "state.js": version,
+      "index.html": version,
+    },
+  );
+});
