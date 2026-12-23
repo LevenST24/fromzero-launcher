@@ -207,7 +207,6 @@ pub fn run() {
                 return Err(Box::from("Main window not found during setup"));
             };
 
-            #[cfg(target_os = "windows")]
             let main_window = window.clone();
             window.on_window_event(move |event| match event {
                 tauri::WindowEvent::Focused(focused) => {
@@ -223,9 +222,14 @@ pub fn run() {
                         idle::wake(&main_window);
                     }
                 }
-                tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed => {
-                    crate::capture::stop();
+                tauri::WindowEvent::CloseRequested { api, .. } => {
+                    // Alt+F4 puts the launcher away like Esc. Closing its only
+                    // window would end the program, and the hotkey with it;
+                    // that is what 退出 in the tray menu is for.
+                    api.prevent_close();
+                    let _ = main_window.hide();
                 }
+                tauri::WindowEvent::Destroyed => crate::capture::stop(),
                 _ => {}
             });
 
