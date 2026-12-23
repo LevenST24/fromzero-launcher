@@ -399,6 +399,23 @@ test("system commands are found by what people call them", async (t) => {
   assert.deepEqual(await calls("execute_sys_command"), [{ cmd: "execute_sys_command", command: "shutdown" }]);
 });
 
+test("an app that an update moved stays on the home page", async (t) => {
+  const { page } = await launcher(t);
+  const names = () => page.locator(".recent-name").allTextContents();
+  await page.evaluate(() => {
+    const app = (name, path) => ({ name, path, target: path });
+    listeners["recent-apps"]({ payload: ["Blender 4.2.lnk"] });
+    listeners["apps-updated"]({ payload: [app("画图", "Paint.lnk"), app("Blender 4.2", "Blender 4.2.lnk")] });
+  });
+  assert.deepEqual(await names(), ["Blender 4.2"]);
+  await page.evaluate(() => {
+    const app = (name, path) => ({ name, path, target: path });
+    listeners["recent-apps"]({ payload: ["Blender 4.5.lnk"] });
+    listeners["apps-updated"]({ payload: [app("画图", "Paint.lnk"), app("Blender 4.5", "Blender 4.5.lnk")] });
+  });
+  assert.deepEqual(await names(), ["Blender 4.5"]);
+});
+
 test("directory filtering keeps the drive root and ignores unrelated app refreshes", async (t) => {
   const { page, input, calls, resolve } = await launcher(t);
   await input.fill("C:/doc");
