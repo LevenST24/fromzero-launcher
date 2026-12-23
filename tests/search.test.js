@@ -1695,7 +1695,7 @@ test("saving changes nothing that was not changed", async (t) => {
   await page.locator("#settings-toggle").click();
   await page.locator("#settings-save").click();
   assert.deepEqual((await calls("update_settings"))[0].settings.glass_settings, defaults);
-  // 恢复默认 gives the same values.
+  // 恢复本页默认 gives the same values.
   await page.locator("#settings-toggle").click();
   await page.locator("#tab-btn-glass").click();
   await page.locator("#slider-brightness").press("ArrowRight");
@@ -1703,6 +1703,33 @@ test("saving changes nothing that was not changed", async (t) => {
   await page.locator("#settings-reset").click();
   await page.locator("#settings-save").click();
   assert.deepEqual((await calls("update_settings"))[1].settings.glass_settings, defaults);
+});
+
+test("the defaults come back for the open page only", async (t) => {
+  const { page, calls } = await launcher(t);
+  const value = (id) => page.locator(`#slider-${id}`).inputValue();
+  const reset = page.locator("#settings-reset");
+  await page.locator("#settings-toggle").click();
+  await page.locator("#theme-select").selectOption("light");
+  await page.locator("#tab-btn-glass").click();
+  const brightness = await value("brightness");
+  await page.locator("#slider-brightness").press("ArrowRight");
+  assert.notEqual(await value("brightness"), brightness);
+  await page.locator("#tab-btn-layout").click();
+  await page.locator("#slider-search-height").press("ArrowRight");
+  await page.clock.runFor(1000);
+  await page.locator("#tab-btn-glass").click();
+  await reset.click();
+  assert.deepEqual([await value("brightness"), await value("search-height")], [brightness, "47"]);
+  await page.locator("#tab-btn-layout").click();
+  await reset.click();
+  assert.equal(await value("search-height"), "46");
+  assert.equal(await page.locator("html").getAttribute("data-theme"), "light");
+  await page.locator("#tab-btn-general").click();
+  await reset.click();
+  assert.equal(await page.locator("html").getAttribute("data-theme"), "dark");
+  await page.locator("#settings-save").click();
+  assert.equal((await calls("update_settings"))[0].settings.theme, "dark");
 });
 
 test("dragging a slider leaves only its own row over the launcher", async (t) => {

@@ -295,15 +295,23 @@ export async function refreshShortcutNotice() {
   el.hidden = !state.shortcutNotice;
 }
 
-function resetToDefaults() {
-  currentShortcut = "Ctrl+Alt+Space";
-  if (shortcutDisplay) shortcutDisplay.textContent = shownKeys(currentShortcut);
-  if (themeSelect) themeSelect.value = "dark";
-  applyTheme("dark");
-  if (autostartToggle) autostartToggle.checked = false;
-
-  syncSlidersToConfig(DEFAULT_GLASS_SETTINGS);
-  applyVisualSettings(DEFAULT_GLASS_SETTINGS);
+// Only what is on the open page: who undoes a slider keeps the hotkey.
+function resetPage() {
+  if (panelGeneral?.classList.contains("active")) {
+    currentShortcut = "Ctrl+Alt+Space";
+    if (shortcutDisplay) shortcutDisplay.textContent = shownKeys(currentShortcut);
+    if (themeSelect) themeSelect.value = "dark";
+    applyTheme("dark");
+    if (autostartToggle) autostartToggle.checked = false;
+    return;
+  }
+  const config = readSlidersState();
+  const onPage = (id) => document.querySelector(`.tab-panel.active #${id}`);
+  for (const { id, key } of [...SLIDER_DEFS, { id: "slider-bevel-mode", key: "bevelMode" }]) {
+    if (onPage(id)) config[key] = DEFAULT_GLASS_SETTINGS[key];
+  }
+  syncSlidersToConfig(config);
+  applyVisualSettings(config);
 }
 
 async function saveSettingsConfig() {
@@ -440,7 +448,7 @@ export function initSettingsUI() {
   if (settingsClose) settingsClose.addEventListener("click", closeSettings);
   if (settingsCancel) settingsCancel.addEventListener("click", closeSettings);
   if (settingsSave) settingsSave.addEventListener("click", saveSettingsConfig);
-  if (settingsReset) settingsReset.addEventListener("click", resetToDefaults);
+  if (settingsReset) settingsReset.addEventListener("click", resetPage);
 
   if (tabBtnGeneral)
     tabBtnGeneral.addEventListener("click", () => switchTab("general"));
