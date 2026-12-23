@@ -7,6 +7,7 @@ mod indexer;
 mod matching;
 #[cfg(target_os = "windows")]
 mod native_glass;
+mod order;
 mod preview;
 #[cfg(target_os = "windows")]
 mod revive;

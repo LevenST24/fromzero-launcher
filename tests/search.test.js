@@ -72,6 +72,7 @@ async function launcher(t, { delayScan = false, shortcut = {}, status = "已成�
         return whole ? { files: answer, complete: true } : answer;
       }
       if (cmd === "get_file_preview") {
+        if (window.previews?.[args.path]) return window.previews[args.path];
         const media = /\.(wav|wma)$/.test(args.path);
         if (media) return { file_type: "audio", content: "asset" };
         return args.path.endsWith(".pdf")
@@ -325,6 +326,21 @@ test("a delayed PDF cannot replace the next file's preview", async (t) => {
   await resolve([1, 2, 3]);
   assert.equal(await page.locator("#preview-content").textContent(), "Text of C:\\doc.txt");
   assert.equal(await page.locator("iframe").count(), 0);
+});
+
+test("a folder's preview says how many entries it leaves out", async (t) => {
+  const { page, input, resolve } = await launcher(t);
+  await page.evaluate(() => {
+    const content = "📁 图\n📄 a.txt\n… 另有 3 项未显示";
+    window.previews = { "C:\\big": { file_type: "folder", content } };
+  });
+  await input.fill("f big");
+  await page.clock.runFor(180);
+  await resolve([{ ...file("big"), is_dir: true }]);
+  await page.clock.runFor(80);
+  const lines = page.locator("#preview-content li");
+  assert.deepEqual(await lines.allTextContents(), ["图", "a.txt", "… 另有 3 项未显示"]);
+  assert.equal(await lines.locator("svg").count(), 2);
 });
 
 test("a playing preview stops when the launcher hides; an unplayable one says so", async (t) => {
