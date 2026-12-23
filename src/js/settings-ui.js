@@ -1,6 +1,6 @@
 // === Settings modal: tabs, sliders, theme, shortcut recording ===
 
-import { invoke, appWindow } from "./tauri.js";
+import { invoke, listen, appWindow } from "./tauri.js";
 import {
   searchInput,
   footerStatus,
@@ -262,11 +262,7 @@ export function closeSettings() {
     settingsOverlay.setAttribute("aria-hidden", "true");
     settingsOverlay.inert = true;
   }
-  isRecording = false;
-  if (recordBtn) {
-    recordBtn.textContent = "录制";
-    recordBtn.className = "record-btn";
-  }
+  if (isRecording) toggleRecordingShortcut();
 
   // Restore backed up visual parameters if canceled
   if (backupGlassSettings) {
@@ -351,6 +347,9 @@ async function saveSettingsConfig() {
 
 function toggleRecordingShortcut() {
   isRecording = !isRecording;
+  invoke("record_shortcut", { on: isRecording }).catch((e) =>
+    console.warn("[FromZero] The present hotkey cannot be recorded:", e),
+  );
   if (isRecording) {
     if (recordBtn) {
       recordBtn.textContent = "请按键…";
@@ -472,6 +471,12 @@ export function initSettingsUI() {
     themeSelect.addEventListener("change", () => applyTheme(themeSelect.value));
 
   if (recordBtn) recordBtn.addEventListener("click", toggleRecordingShortcut);
+  // The hotkey in use, which never arrives as a key event.
+  listen("shortcut-pressed", ({ payload }) => {
+    if (!isRecording) return;
+    currentShortcut = payload;
+    toggleRecordingShortcut();
+  }).catch((e) => console.warn("[FromZero] No hotkey events:", e));
 
   // Register visual sliders change events
   initSliderListeners();

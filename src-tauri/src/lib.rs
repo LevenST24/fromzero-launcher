@@ -240,6 +240,7 @@ pub fn run() {
             commands::get_settings,
             commands::update_settings,
             commands::shortcut_status,
+            commands::record_shortcut,
             commands::bump_recent_app,
             commands::scan_apps,
             commands::search_apps,
