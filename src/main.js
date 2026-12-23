@@ -197,6 +197,13 @@ async function registerTauriListeners() {
       setApps(newApps);
       showAppStatus(`应用列表已更新，共 ${state.appItems.length} 个`);
     }),
+    // The program that held the hotkey was closed.
+    listen("shortcut-works", async () => {
+      const notice = state.shortcutNotice;
+      await refreshShortcutNotice();
+      if (notice && footerStatus?.textContent === notice)
+        showAppStatus(`共 ${state.appItems.length} 个应用`);
+    }),
     listen("icon-ready", (event) => {
       const appPath = event.payload;
       const app = state.appsByPath.get(appPath);

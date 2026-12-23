@@ -709,6 +709,10 @@ pub fn record_shortcut(on: bool) {
 }
 
 impl ShortcutStatus {
+    fn works(&self) -> bool {
+        self.active.as_ref() == Some(&self.wanted)
+    }
+
     /// What to do about a hotkey that does not work, for the tray icon.
     pub fn tray_tooltip(&self) -> String {
         let hint = match &self.active {
@@ -751,7 +755,7 @@ impl ShortcutStatus {
 }
 
 /// Bind the saved shortcut at start. While another program holds it the
-/// fallback works instead; the setting stays, so the next start tries again.
+/// fallback works instead; the setting stays, and is tried again now and then.
 pub fn bind_saved_shortcut(app: &AppHandle, saved: &str) {
     let state = app.state::<AppState>();
     let mut status = state.shortcut.lock().unwrap_or_else(|e| e.into_inner());
@@ -763,22 +767,88 @@ pub fn bind_saved_shortcut(app: &AppHandle, saved: &str) {
 fn bind_shortcut(app: &AppHandle, shortcut: &str) -> Result<(), String> {
     let state = app.state::<AppState>();
     let mut status = state.shortcut.lock().unwrap_or_else(|e| e.into_inner());
-    let (new, result) = status.switch_to(shortcut, |s| register_shortcut_internal(app, s));
+    let (new, result) = status.switch_to(shortcut, |s| register_shortcut_internal(app, s, true));
     if new != *status {
-        if let Some(tray) = state
-            .tray
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-        {
-            let _ = tray.set_tooltip(Some(new.tray_tooltip()));
-        }
-        *status = new;
+        set_shortcut_status(&state, &mut status, new);
     }
+    wait_for_wanted_shortcut(app, &status);
     result
 }
 
-fn register_shortcut_internal(app_handle: &AppHandle, shortcut_str: &str) -> Result<(), String> {
+fn set_shortcut_status(state: &AppState, status: &mut ShortcutStatus, new: ShortcutStatus) {
+    if let Some(tray) = state
+        .tray
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        let _ = tray.set_tooltip(Some(new.tray_tooltip()));
+    }
+    *status = new;
+}
+
+/// While another program holds the chosen shortcut, look now and then whether
+/// it has been closed.
+fn wait_for_wanted_shortcut(app: &AppHandle, status: &ShortcutStatus) {
+    use std::sync::atomic::AtomicBool;
+    use tauri_plugin_global_shortcut::Shortcut;
+    static WAITING: AtomicBool = AtomicBool::new(false);
+    // A shortcut the settings file has wrong stays wrong.
+    if status.works()
+        || status.wanted.parse::<Shortcut>().is_err()
+        || WAITING.swap(true, Ordering::Relaxed)
+    {
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(10));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let own_app = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            let done = take_wanted_shortcut(&own_app);
+            if done {
+                WAITING.store(false, Ordering::Relaxed);
+            }
+            let _ = tx.send(done);
+        });
+        if rx.recv() != Ok(false) {
+            return;
+        }
+    });
+}
+
+/// Whether the chosen shortcut works now. The one used instead is only given
+/// up once it does.
+fn take_wanted_shortcut(app: &AppHandle) -> bool {
+    use tauri_plugin_global_shortcut::GlobalShortcutExt;
+    let state = app.state::<AppState>();
+    let mut status = state.shortcut.lock().unwrap_or_else(|e| e.into_inner());
+    if status.works() {
+        return true;
+    }
+    if register_shortcut_internal(app, &status.wanted, false).is_err() {
+        return false;
+    }
+    if let Some(other) = status.active.as_deref() {
+        let _ = app.global_shortcut().unregister(other);
+    }
+    let new = ShortcutStatus {
+        wanted: status.wanted.clone(),
+        active: Some(status.wanted.clone()),
+    };
+    set_shortcut_status(&state, &mut status, new);
+    drop(status);
+    let _ = app.emit("shortcut-works", ());
+    true
+}
+
+/// `release` gives up every other shortcut first.
+fn register_shortcut_internal(
+    app_handle: &AppHandle,
+    shortcut_str: &str,
+    release: bool,
+) -> Result<(), String> {
     use std::str::FromStr;
     use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
 
@@ -791,7 +861,9 @@ fn register_shortcut_internal(app_handle: &AppHandle, shortcut_str: &str) -> Res
     // attempt to bind the new one. This keeps the function single-purpose:
     // it either ends with exactly the target shortcut bound (Ok), or it
     // reports an error to the caller, who owns the fallback/rollback policy.
-    let _ = app_handle.global_shortcut().unregister_all();
+    if release {
+        let _ = app_handle.global_shortcut().unregister_all();
+    }
     // Defensively unregister the target shortcut specifically: unregister_all()
     // does not always evict an identical combo from the underlying manager, which
     // otherwise surfaces as "HotKey already registered" when re-binding the same
