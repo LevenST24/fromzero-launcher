@@ -14,6 +14,9 @@ const MAX_ENTRY_BYTES: u64 = 2 * 1024 * 1024;
 /// Styles come before the text that needs them, and old workbooks that were
 /// copied from others for years have a lot of them.
 const MAX_STYLES_BYTES: u64 = 16 * 1024 * 1024;
+/// Far more text than people keep in a workbook. A small file can unpack to
+/// many gigabytes, and selecting it must not use up the memory.
+const MAX_STRINGS_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Decode XML character references. Files made with Python (openpyxl, pandas)
 /// write every Chinese character as one: "&#22995;".
@@ -23,7 +26,9 @@ fn decode_xml_entities(s: &str) -> String {
     while let Some(at) = rest.find('&') {
         out.push_str(&rest[..at]);
         rest = &rest[at..];
-        let end = rest.find(';').unwrap_or(0);
+        // The longest is "&#1114111;". Looking further for each "&" would take
+        // forever in a text full of them.
+        let end = rest.bytes().take(12).position(|b| b == b';').unwrap_or(0);
         let decoded = match rest.get(1..end).unwrap_or_default() {
             "lt" => Some('<'),
             "gt" => Some('>'),
@@ -373,8 +378,9 @@ pub fn preview_docx(path: &Path) -> Result<String, String> {
 /// position, where empty ones count. They stand in the order in which they
 /// were first typed anywhere in the workbook, so the first rows of a sheet can
 /// need the last ones: read until all are found, but keep only those.
-fn shared_strings(mut xml: impl Read, wanted: &HashSet<usize>) -> HashMap<usize, String> {
+fn shared_strings(xml: impl Read, wanted: &HashSet<usize>) -> HashMap<usize, String> {
     const CHUNK: u64 = 1024 * 1024;
+    let mut xml = xml.take(MAX_STRINGS_BYTES);
     let mut found = HashMap::new();
     let mut buf = Vec::new();
     let mut position = 0;
@@ -390,7 +396,13 @@ fn shared_strings(mut xml: impl Read, wanted: &HashSet<usize>) -> HashMap<usize,
             let len = name.iter().position(|&b| b == b'>')?;
             (name[..len].rsplit(|&b| b == b':').next() == Some(b"si")).then_some(at + len + 3)
         });
-        let Some(end) = end else { continue };
+        let Some(end) = end else {
+            // A cell holds 32767 characters at most.
+            if buf.len() as u64 > 4 * CHUNK {
+                break;
+            }
+            continue;
+        };
         let part = String::from_utf8_lossy(&buf[..end]);
         for si in elements(&part, "si") {
             if wanted.contains(&position) {
@@ -952,6 +964,22 @@ mod tests {
         ];
         let expected = expected.map(|(i, text)| (i, text.to_string()));
         assert_eq!(found, HashMap::from(expected));
+    }
+
+    #[test]
+    fn shared_strings_without_an_end_are_given_up() {
+        struct Endless(u64);
+        impl Read for Endless {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                buf.fill(b'x');
+                self.0 += buf.len() as u64;
+                assert!(self.0 <= 2 * MAX_STRINGS_BYTES, "reads on and on");
+                Ok(buf.len())
+            }
+        }
+        assert!(shared_strings(Endless(0), &HashSet::from([0])).is_empty());
+        let many = "&".repeat(1024 * 1024);
+        assert_eq!(decode_xml_entities(&many), many);
     }
 
     #[test]
