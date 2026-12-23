@@ -416,6 +416,11 @@ fn is_noise_exe(stem_lower: &str) -> bool {
         "daemon",
     ];
     const PREFIX: &[&str] = &["unins", "vcredist", "vc_redist", "dxsetup", "dxwebsetup"];
+    // UnityCrashHandler64, CrashReportClient, CrashSender1403.
+    const CRASHED: &[&str] = &["crashhandler", "crashreport", "crashsender"];
+    if CRASHED.iter().any(|part| stem_lower.contains(part)) {
+        return true;
+    }
     stem_lower.split(|c: char| !c.is_alphanumeric()).any(|seg| {
         !seg.is_empty() && (EXACT.contains(&seg) || PREFIX.iter().any(|p| seg.starts_with(p)))
     })
@@ -449,6 +454,22 @@ struct ExeCandidate {
     stem: String,
     size: u64,
     path: PathBuf,
+}
+
+/// Whether the program runs in a console window, as its header says. Next to a
+/// program with a window of its own it is a helper, such as ffmpeg.
+fn is_console_program(path: &Path) -> bool {
+    use std::io::Read;
+    let mut head = Vec::new();
+    let read = fs::File::open(path).and_then(|file| file.take(4096).read_to_end(&mut head));
+    let subsystem = || {
+        let at = u32::from_le_bytes(head.get(0x3c..0x40)?.try_into().ok()?) as usize;
+        let header = head.get(at..)?.strip_prefix(b"PE\0\0")?;
+        // Behind the 20 bytes of the file header, the 69th of the optional one.
+        header.get(88..90)
+    };
+    const CONSOLE: [u8; 2] = [3, 0];
+    read.is_ok() && subsystem() == Some(&CONSOLE)
 }
 
 fn entry_is_hidden(entry: &std::fs::DirEntry) -> bool {
@@ -578,31 +599,44 @@ fn is_collection(name: &str, exes: &[ExeCandidate], subdirs: &[PathBuf]) -> bool
 }
 
 /// Pick the main executable among several in one application folder using only
-/// generic signals: launcher-style names, a name matching the folder, then the
-/// largest binary (the primary program is almost always the biggest file).
+/// generic signals: launcher-style names, a window of its own, a name matching
+/// the folder, then the largest binary (the primary program is almost always
+/// the biggest file).
 fn pick_main_exe(group: &[&ExeCandidate], app_name: &str) -> usize {
-    let app_lower = app_name.to_lowercase();
-    let mut best = 0usize;
-    let mut best_score = i64::MIN;
-    for (i, c) in group.iter().enumerate() {
-        let stem_lower = c.stem.to_lowercase();
-        let mut score: i64 = 0;
-        if has_launch_hint(&stem_lower) {
-            score += 1_000_000;
-        }
-        if !app_lower.is_empty()
-            && (stem_lower.contains(&app_lower) || app_lower.contains(&stem_lower))
-        {
-            score += 500_000;
-        }
-        // Size in MB (capped) as the tiebreak — main binaries dominate.
-        score += (c.size / (1024 * 1024)).min(400_000) as i64;
-        if score > best_score {
-            best_score = score;
-            best = i;
-        }
+    // Most folders: no need to read the program's header.
+    if group.len() < 2 {
+        return 0;
     }
-    best
+    // "Hollow Knight" and "hollow_knight" are the same name.
+    let plain = |name: &str| -> String {
+        let letters = name.chars().filter(|c| c.is_alphanumeric());
+        letters.flat_map(char::to_lowercase).collect()
+    };
+    let app = plain(app_name);
+    // pythonw.exe runs scripts without ever showing a window; python.exe is
+    // the one to start by hand.
+    let has_visible_twin = |stem: &str| {
+        stem.strip_suffix('w')
+            .is_some_and(|twin| group.iter().any(|c| plain(&c.stem) == twin))
+    };
+    let score = |c: &ExeCandidate| {
+        let stem = plain(&c.stem);
+        let named =
+            !app.is_empty() && !stem.is_empty() && (stem.contains(&app) || app.contains(&stem));
+        let unseen = has_visible_twin(&stem);
+        (
+            has_launch_hint(&c.stem.to_lowercase()),
+            !unseen && !is_console_program(&c.path),
+            named,
+            !unseen,
+            c.size,
+        )
+    };
+    // Of equal ones the first.
+    (0..group.len())
+        .rev()
+        .max_by_key(|&i| score(group[i]))
+        .unwrap()
 }
 
 /// Local secondary drives only. Explicit file search also visits removable
@@ -1300,6 +1334,66 @@ mod tests {
         ] {
             assert_eq!(found_in(name, files), [name]);
         }
+    }
+
+    #[test]
+    fn the_program_of_a_folder_is_not_one_of_its_helpers() {
+        let top = std::env::temp_dir().join(format!("fz-main-{}", std::process::id()));
+        // The start of a real program: 2 has windows, 3 a console.
+        let exe = |subsystem: u8, size: usize| {
+            let mut bytes = vec![0; size];
+            bytes[..2].copy_from_slice(b"MZ");
+            bytes[0x3c] = 0x80;
+            bytes[0x80..0x84].copy_from_slice(b"PE\0\0");
+            bytes[0x80 + 24 + 68] = subsystem;
+            bytes
+        };
+        let main = |folder: &str, files: &[(&str, u8, usize)]| {
+            let dir = top.join(folder);
+            fs::create_dir_all(&dir).unwrap();
+            for &(name, subsystem, kb) in files {
+                fs::write(dir.join(name), exe(subsystem, kb * 1024)).unwrap();
+            }
+            fs::write(dir.join("core.dll"), b"x").unwrap();
+            let mut state = ScanState::new(Path::new(""), HashSet::new());
+            state.detect(&dir, 0, &top);
+            let found: Vec<_> = state
+                .apps
+                .iter()
+                .map(|app| {
+                    let path = Path::new(&app.path);
+                    path.file_name().unwrap().to_string_lossy().into_owned()
+                })
+                .collect();
+            found.join(" ")
+        };
+        // The sizes of a game made with Unity.
+        let handler = ("UnityCrashHandler64.exe", 2, 1090);
+        assert_eq!(
+            main("空洞骑士", &[("hollow_knight.exe", 2, 638), handler]),
+            "hollow_knight.exe"
+        );
+        let files = [("hollow_knight.exe", 2, 638), ("Viewer.exe", 2, 2100)];
+        assert_eq!(main("Hollow Knight", &files), "hollow_knight.exe");
+        // A recorder with the tools it calls.
+        let files = [("Recorder.exe", 2, 300), ("ffmpeg.exe", 3, 3000)];
+        assert_eq!(main("录屏", &files), "Recorder.exe");
+        // pythonw.exe has no console, but no window either.
+        let files = [("python.exe", 3, 103), ("pythonw.exe", 2, 104)];
+        assert_eq!(main("Python", &files), "python.exe");
+        // The name fits the one for the command line better.
+        let files = [
+            ("7z.exe", 3, 557),
+            ("7zFM.exe", 2, 952),
+            ("7zG.exe", 2, 701),
+        ];
+        assert_eq!(main("7-Zip", &files), "7zFM.exe");
+        // Both are smaller than a megabyte.
+        let files = [("a.exe", 2, 60), ("Toolbox.exe", 2, 700)];
+        assert_eq!(main("工具", &files), "Toolbox.exe");
+        let files = [("ffmpeg.exe", 3, 900), ("ffprobe.exe", 3, 800)];
+        assert_eq!(main("转码", &files), "ffmpeg.exe");
+        fs::remove_dir_all(&top).unwrap();
     }
 
     #[test]
