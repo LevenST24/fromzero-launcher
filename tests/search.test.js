@@ -863,6 +863,22 @@ test("arrow keys pick a home page app while the search box keeps focus", async (
   assert.equal(await input.getAttribute("aria-activedescendant"), "result-option-0");
 });
 
+test("the selection shows in a Windows contrast theme", async (t) => {
+  const { page, input } = await launcher(t);
+  await page.emulateMedia({ forcedColors: "active" });
+  await appList(page, 8);
+  const marked = (selector) => page.locator(selector).evaluateAll((elements) =>
+    elements.flatMap((element, i) => {
+      const { outlineStyle, backgroundImage, boxShadow } = getComputedStyle(element);
+      return [outlineStyle, backgroundImage, boxShadow].some((v) => v !== "none") ? i : [];
+    }));
+  await input.press("ArrowDown");
+  assert.deepEqual(await marked(".recent-card"), [0]);
+  await input.fill("wx");
+  await input.press("ArrowDown");
+  assert.deepEqual(await marked(".result-item"), [1]);
+});
+
 test("Enter presses a button focused with Tab", async (t) => {
   const { page, calls } = await launcher(t);
   await appList(page, 2);
