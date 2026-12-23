@@ -1,8 +1,18 @@
 name: Windows build
 
+# main is built after a merge too: pull requests are checked one by one, and
+# they can only start from a Rust cache that a run on main has saved.
 on:
+  push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
+
+# Several merges in a row, or a new push to a pull request, leave only the last
+# state worth testing. Runs started by hand all finish.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   tests:
@@ -23,6 +33,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
+          shared-key: build # release.yml uses this cache too
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - run: npm ci
 

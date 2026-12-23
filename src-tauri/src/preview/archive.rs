@@ -4,9 +4,12 @@
 //! We never decompress member payloads for preview, except to step over them
 //! in a .tar.gz.
 
+use super::{read_error, GONE};
 use std::io::{BufReader, Read};
 use std::path::Path;
 use std::time::{Duration, Instant};
+
+const DAMAGED: &str = "压缩包可能已损坏";
 
 /// How many member paths to show in the panel (not a size limit on the archive).
 const MAX_ENTRIES_LIST: usize = 60;
@@ -46,7 +49,7 @@ fn format_listing(
         format!("至少 {} 项", total)
     };
     out.push_str(&format!(
-        "📦 {} · {} · 包体积 {}\n\n",
+        "📦 {} · {} · 大小 {}\n\n",
         kind_label,
         count_label,
         format_size(archive_bytes)
@@ -72,11 +75,11 @@ fn format_listing(
 
 /// ZIP / JAR / APK / EPUB / (etc.) listing via the `zip` crate.
 pub fn preview_zip(path: &Path) -> Result<String, String> {
-    let meta = std::fs::metadata(path).map_err(|e| format!("无法读取元数据: {}", e))?;
+    let meta = std::fs::metadata(path).map_err(|e| read_error(&e, GONE))?;
     let archive_bytes = meta.len();
-    let file = std::fs::File::open(path).map_err(|e| format!("无法打开文件: {}", e))?;
+    let file = std::fs::File::open(path).map_err(|e| read_error(&e, GONE))?;
     // ZipArchive reads the end-of-central-directory; it does not load all payloads.
-    let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("无法读取 ZIP: {}", e))?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|_| DAMAGED)?;
 
     let total = archive.len();
     let mut entries: Vec<(bool, String, u64)> = Vec::new();
@@ -117,19 +120,19 @@ pub fn preview_zip(path: &Path) -> Result<String, String> {
 
 /// 7z archive listing via sevenz-rust2 (header/metadata only, no member extract).
 pub fn preview_7z(path: &Path) -> Result<String, String> {
-    let meta = std::fs::metadata(path).map_err(|e| format!("无法读取元数据: {}", e))?;
+    let meta = std::fs::metadata(path).map_err(|e| read_error(&e, GONE))?;
     let archive_bytes = meta.len();
 
-    use sevenz_rust2::{ArchiveReader, Password};
+    use sevenz_rust2::{ArchiveReader, Error, Password};
 
     // Opens and parses the 7z header; solid multi‑GB archives are OK for listing.
-    let reader = ArchiveReader::open(path, Password::empty()).map_err(|e| {
-        let msg = e.to_string();
-        if msg.to_lowercase().contains("password") || msg.to_lowercase().contains("encrypt") {
-            format!("无法读取 7z（可能已加密）: {}", msg)
-        } else {
-            format!("无法读取 7z: {}", msg)
+    // Encrypted names come out as a method this build cannot unpack.
+    let reader = ArchiveReader::open(path, Password::empty()).map_err(|e| match e {
+        Error::FileOpen(e, _) => read_error(&e, GONE),
+        Error::UnsupportedCompressionMethod(name) if name.contains("AES") => {
+            "这个 7z 的文件名也加密了，要输入密码才能看到".to_string()
         }
+        _ => DAMAGED.to_string(),
     })?;
 
     let files = &reader.archive().files;
@@ -166,7 +169,7 @@ fn preview_gzip_hint(path: &Path, size: u64) -> String {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "archive.gz".to_string());
     format!(
-        "📦 GZIP 压缩文件\n\n📄 {}\n大小: {}\n\n（单文件压缩，无内部目录列表）",
+        "📦 GZIP 压缩文件\n\n📄 {}\n大小：{}\n\n（里面只有一个文件）",
         name,
         format_size(size)
     )
@@ -222,15 +225,15 @@ impl Scan {
 
 /// Uncompressed .tar.
 pub fn preview_tar(path: &Path) -> Result<String, String> {
-    let file = std::fs::File::open(path).map_err(|e| format!("无法打开文件: {}", e))?;
+    let file = std::fs::File::open(path).map_err(|e| read_error(&e, GONE))?;
     let size = file.metadata().map_or(0, |m| m.len());
     let scan = scan_tar(BufReader::new(file), |file, n, _| {
         file.seek_relative(n as i64).is_ok()
     });
     if scan.total == 0 {
-        return Err("无法解析 TAR（可能是损坏或非标准格式）".to_string());
+        return Err(DAMAGED.to_string());
     }
-    Ok(scan.listing("TAR 归档", size))
+    Ok(scan.listing("TAR 压缩包", size))
 }
 
 /// .tar.gz / .tgz list like a .tar; any other .gz is one packed file.
@@ -366,7 +369,7 @@ fn pax_records(mut note: &[u8]) -> Vec<(&[u8], &[u8])> {
 
 /// RAR 5 and the older RAR 4 (WinRAR 4 and before).
 pub fn preview_rar(path: &Path) -> Result<String, String> {
-    let file = std::fs::File::open(path).map_err(|e| format!("无法打开文件: {}", e))?;
+    let file = std::fs::File::open(path).map_err(|e| read_error(&e, GONE))?;
     let size = file.metadata().map_or(0, |m| m.len());
     let mut rar = BufReader::new(file);
     let mut scan = Scan::new();
@@ -377,7 +380,7 @@ pub fn preview_rar(path: &Path) -> Result<String, String> {
             let _ = rar.seek_relative(1);
             scan_rar5(&mut rar, &mut scan)
         }
-        _ => return Err("无法解析 RAR（可能已损坏）".to_string()),
+        _ => return Err(DAMAGED.to_string()),
     };
     match found {
         // A damaged end still leaves the names before it.
@@ -595,6 +598,36 @@ mod tests {
     }
 
     #[test]
+    fn an_archive_that_cannot_be_read_says_why() {
+        let crc = |bytes: &[u8]| {
+            let mut crc = flate2::Crc::new();
+            crc.update(bytes);
+            crc.sum().to_le_bytes()
+        };
+        // A 7z whose list of files is itself packed with AES.
+        let list =
+            b"\x17\x06\0\x01\x09\x10\0\x07\x0B\x01\0\x01\x24\x06\xF1\x07\x01\x01\0\x0C\x10\0\0";
+        let mut start = 16u64.to_le_bytes().to_vec();
+        start.extend((list.len() as u64).to_le_bytes());
+        start.extend(crc(list));
+        let mut locked = b"7z\xBC\xAF\x27\x1C\0\x04".to_vec();
+        locked.extend(crc(&start));
+        locked.extend(&start);
+        locked.extend([9; 16]);
+        locked.extend(list);
+        let error = preview_of("7z-locked", preview_7z, &locked).unwrap_err();
+        assert!(error.contains("密码"), "{error}");
+
+        let previews = [preview_zip, preview_7z, preview_rar, preview_tar];
+        for (i, preview) in previews.into_iter().enumerate() {
+            let error = preview_of(&format!("broken-{i}"), preview, b"not an archive").unwrap_err();
+            assert_eq!(error, DAMAGED);
+            let gone = std::env::temp_dir().join("fz-never-existed.zip");
+            assert_eq!(preview(&gone).unwrap_err(), GONE);
+        }
+    }
+
+    #[test]
     fn utf8_names_are_kept() {
         let text = listing("utf8", &zip_with("说明.txt".as_bytes(), 0x800));
         assert!(text.contains("📄 说明.txt"), "{text}");
@@ -660,7 +693,7 @@ mod tests {
         let text = preview_of("tgz", gzip, &gz(&tar())).unwrap();
         assert!(text.contains("TAR.GZ 压缩包 · 共 3 项"), "{text}");
         let text = preview_of("log.gz", gzip, &gz(b"one line")).unwrap();
-        assert!(text.contains("单文件压缩"), "{text}");
+        assert!(text.contains("只有一个文件"), "{text}");
     }
 
     fn rar4_block(kind: u8, flags: u16, rest: &[u8]) -> Vec<u8> {

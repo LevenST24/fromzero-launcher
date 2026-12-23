@@ -194,7 +194,7 @@ const PREVIEW_RENDERERS = {
   // ("此页面已被 Microsoft Edge 阻止"). Serve a blob: URL instead — no sandbox.
   async pdf(el, item, preview) {
     if (preview.content !== "blob" && preview.content !== "asset") {
-      appendPreviewEmpty(el, "PDF 过大，无法内嵌预览（可双击用系统打开）");
+      appendPreviewEmpty(el, "PDF 过大，无法预览，双击可用默认程序打开");
       return;
     }
     const loading = document.createElement("div");
@@ -259,16 +259,12 @@ const PREVIEW_RENDERERS = {
       if (!isCurrent()) return;
       console.error("[FromZero] PDF preview error:", err);
       clearChildren(el);
-      appendPreviewEmpty(el, "PDF 加载失败，可双击用系统默认应用打开");
+      appendPreviewEmpty(el, "PDF 加载失败，双击可用默认程序打开");
     } finally {
       if (pdfFetch === controller) pdfFetch = null;
     }
   },
-  audio(el, item, preview) {
-    if (preview.content !== "asset") {
-      appendPreviewEmpty(el, "音频过大，无法预览");
-      return;
-    }
+  audio(el, item) {
     const src = assetSrcForPath(item.data.path);
     if (!src) return appendPreviewEmpty(el, "音频路径无效");
     const audio = document.createElement("audio");
@@ -279,11 +275,7 @@ const PREVIEW_RENDERERS = {
     audio.className = "preview-audio";
     showPlayer(el, audio);
   },
-  video(el, item, preview) {
-    if (preview.content !== "asset") {
-      appendPreviewEmpty(el, "视频过大，无法预览");
-      return;
-    }
+  video(el, item) {
     const src = assetSrcForPath(item.data.path);
     if (!src) return appendPreviewEmpty(el, "视频路径无效");
     const video = document.createElement("video");
@@ -321,11 +313,13 @@ const PREVIEW_RENDERERS = {
       preview.content.split("\n").forEach((line) => {
         if (!line.trim()) return;
         const li = document.createElement("li");
-        // The backend marks each entry with a folder or file emoji.
-        const isDir = line.startsWith("📁");
+        // The backend marks each entry with a folder or file emoji. The last
+        // line, how many more there are, has none.
+        const [, mark, text] = line.match(/^(📁|📄)?\s*(.*)$/su);
         const name = document.createElement("span");
-        name.textContent = line.replace(/^(?:📁|📄)\s*/u, "");
-        li.append(createLineIcon(isDir ? "folder" : "file"), name);
+        name.textContent = text;
+        if (mark) li.append(createLineIcon(mark === "📁" ? "folder" : "file"));
+        li.append(name);
         ul.appendChild(li);
       });
     }
@@ -347,13 +341,13 @@ function renderPreviewBody(previewContent, item, preview) {
       maybePromise.catch((err) => {
         console.error("[FromZero] Preview renderer error:", err);
         if (previewContent.isConnected && !previewContent.childElementCount) {
-          appendPreviewEmpty(previewContent, "预览渲染失败");
+          appendPreviewEmpty(previewContent, "不可直接预览");
         }
       });
     }
   } catch (err) {
     console.error("[FromZero] Preview renderer threw:", err);
-    appendPreviewEmpty(previewContent, "预览渲染失败");
+    appendPreviewEmpty(previewContent, "不可直接预览");
   }
 }
 

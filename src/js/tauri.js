@@ -35,12 +35,8 @@ if (window.__TAURI__) {
     if (cmd === "start_bg_capture") {
       throw new Error("Desktop capture is unavailable in browser preview");
     }
-    if (
-      cmd === "scan_apps" ||
-      cmd === "search_apps" ||
-      cmd === "list_directory"
-    )
-      return [];
+    if (cmd === "scan_apps" || cmd === "search_apps") return [];
+    if (cmd === "list_directory") return { files: [], more: 0 };
     if (cmd === "search_files") return { files: [], complete: true };
     return {};
   };

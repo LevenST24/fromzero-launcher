@@ -1,3 +1,4 @@
+use crate::libraries::{is_link, Game};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
@@ -19,6 +20,15 @@ pub struct AppItem {
     /// The program behind a shortcut; shown under the name.
     pub target: String,
     pub icon_path: String,
+}
+
+impl AppItem {
+    /// The file name of the shortcut where Windows shows another one: "Command
+    /// Prompt" for 命令提示符.
+    pub fn file_name(&self) -> Option<&str> {
+        let (stem, extension) = self.path.rsplit(['\\', '/']).next()?.rsplit_once('.')?;
+        (extension.eq_ignore_ascii_case("lnk") && stem != self.name).then_some(stem)
+    }
 }
 
 /// Opens packaged apps (Microsoft Store and many of Windows' own) by id.
@@ -59,16 +69,31 @@ pub fn save_apps_cache(app_handle: &AppHandle, apps: &[AppItem]) -> Result<(), S
     Ok(())
 }
 
+/// Whether a shortcut only came along with a program, to uninstall it or for its
+/// help. "Geek Uninstaller" and "Phone Helper" are programs themselves.
+fn removes_or_explains(shortcut: &Shortcut) -> bool {
+    let name = shortcut.name.to_lowercase();
+    if ["卸载", "帮助"].iter().any(|word| name.contains(word)) {
+        return true;
+    }
+    name.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| match word {
+            // Such a program does not remove itself: that is unins000.exe,
+            // uninstall.exe or a program told so by its arguments.
+            _ if word.ends_with("uninstaller") => {
+                let program = program_name("", &shortcut.target).to_lowercase();
+                program.is_empty() || program.starts_with("unins") || !shortcut.arguments.is_empty()
+            }
+            // "UninstallApp" and "OnlineHelp", too.
+            _ => word.starts_with("uninstall") || word.ends_with("help"),
+        })
+}
+
 fn shortcut_apps(shortcuts: Vec<Shortcut>, icons_dir: &Path) -> Vec<AppItem> {
     let mut apps = Vec::with_capacity(shortcuts.len());
     let mut seen = HashSet::new();
     for item in shortcuts {
-        let name = item.name.to_lowercase();
-        if name.trim().is_empty()
-            || ["uninstall", "卸载", "help", "帮助"]
-                .iter()
-                .any(|word| name.contains(word))
-        {
+        if item.name.trim().is_empty() || removes_or_explains(&item) {
             continue;
         }
         // Different PWA arguments may point to the very same browser executable.
@@ -146,9 +171,10 @@ fn is_url_file(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("url"))
 }
 
-/// The value of `key` in a .url file, which is an ini file.
+/// The value of `key` in a .url file, which is an ini file: Windows writes those
+/// in the system's own encoding, GBK in China.
 fn url_file_value(file: &Path, key: &str) -> Option<String> {
-    let text = String::from_utf8_lossy(&fs::read(file).ok()?).into_owned();
+    let text = crate::preview::decode_text(&fs::read(file).ok()?, false)?;
     text.lines().find_map(|line| {
         let (name, value) = line.split_once('=')?;
         (name.trim().eq_ignore_ascii_case(key) && !value.trim().is_empty())
@@ -202,11 +228,17 @@ fn read_shortcuts(files: &[PathBuf]) -> Result<Vec<Shortcut>, String> {
             // file; the shell opens the .lnk itself.
             let (target, arguments) = reader.read(file).unwrap_or_default();
             let path = file.to_string_lossy().into_owned();
+            // Windows' own shortcuts have English file names in every language.
+            let shown = file
+                .with_file_name("desktop.ini")
+                .exists()
+                .then(|| reader.shown_name(file).ok())
+                .flatten();
             Some(Shortcut {
-                name: file
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
+                name: shown.unwrap_or_else(|| {
+                    let stem = file.file_stem().unwrap_or_default();
+                    stem.to_string_lossy().into_owned()
+                }),
                 target: if target.is_empty() {
                     path.clone()
                 } else {
@@ -280,15 +312,54 @@ pub fn scan_start_menu(app_handle: &AppHandle) -> Result<Vec<AppItem>, String> {
     Ok(apps)
 }
 
-/// After a new look at the Start Menu alone: the portable programs found
-/// before, unless the Start Menu has them now.
+/// What the game stores' own shortcuts among `apps` open.
+fn shortcut_links(apps: &[AppItem]) -> HashSet<String> {
+    apps.iter()
+        .filter(|app| is_url_file(Path::new(&app.path)))
+        .filter_map(|app| url_file_value(Path::new(&app.path), "URL"))
+        .collect()
+}
+
+/// Adds the `games` that have no shortcut. The programs of all of them count as
+/// `seen`, so that the drive walk does not list a game a second time.
+fn add_games(
+    apps: &mut Vec<AppItem>,
+    games: Vec<Game>,
+    seen: &mut HashSet<String>,
+    icons_dir: &Path,
+) {
+    let links = shortcut_links(apps);
+    // Some games share a folder, like those of Half-Life 2.
+    let mut programs = HashSet::new();
+    for game in games {
+        let mut state = ScanState::new(icons_dir, HashSet::new());
+        let library = game.folder.parent().unwrap_or(&game.folder);
+        state.detect(&game.folder, 0, library);
+        let listed = links.contains(&game.link) || !state.seen.is_disjoint(seen);
+        if !listed {
+            let folder = || game.folder.to_string_lossy().into_owned();
+            let program = state.apps.into_iter().next();
+            let target = program.map_or_else(folder, |app| app.target);
+            apps.push(make_app_item(game.name, game.link, target, icons_dir));
+        }
+        programs.extend(state.seen);
+    }
+    seen.extend(programs);
+}
+
+/// After a new look at the Start Menu alone: the games and portable programs
+/// found before, unless the Start Menu has them now.
 pub fn keep_libraries(apps: &mut Vec<AppItem>, previous: &[AppItem]) {
     let known: HashSet<String> = apps.iter().map(|a| a.target.to_lowercase()).collect();
+    let links = shortcut_links(apps);
     apps.extend(
         previous
             .iter()
             // Found by the drive walk: the program itself, not a shortcut.
-            .filter(|a| a.path == a.target && a.path.to_lowercase().ends_with(".exe"))
+            .filter(|a| {
+                a.path == a.target && a.path.to_lowercase().ends_with(".exe")
+                    || is_link(&a.path) && !links.contains(&a.path)
+            })
             .filter(|a| !known.contains(&a.target.to_lowercase()))
             .cloned(),
     );
@@ -317,11 +388,37 @@ fn program_name<'a>(path: &'a str, target: &'a str) -> &'a str {
     }
 }
 
-/// Build an AppItem, deriving the cached icon path from `path` (its FNV hash).
+/// Whether the file is on another computer. Just asking about it takes many
+/// seconds while that one is off.
+fn on_network(path: &str) -> bool {
+    match path.as_bytes() {
+        [b'\\', b'\\', ..] => true,
+        #[cfg(target_os = "windows")]
+        [letter, b':', ..] => {
+            const DRIVE_REMOTE: u32 = 4;
+            let root = [*letter, b':', b'\\', 0];
+            // SAFETY: `root` ends with a zero.
+            unsafe { winapi::um::fileapi::GetDriveTypeA(root.as_ptr().cast()) == DRIVE_REMOTE }
+        }
+        _ => false,
+    }
+}
+
+/// Build an AppItem, deriving the cached icon path from `path` and from when
+/// its files were changed: a new version may bring a new icon.
 /// Shared by every scan source. `icons_dir` must already exist.
 fn make_app_item(name: String, path: String, target: String, icons_dir: &Path) -> AppItem {
+    let changed = |file: &str| fs::metadata(file).and_then(|m| m.modified()).ok();
+    let version = (!is_packaged(&path)).then(|| {
+        // The app list waits for this.
+        let program = (!on_network(&target)).then(|| changed(&target));
+        (changed(&path), program.flatten())
+    });
     let icon_path = icons_dir
-        .join(format!("{:x}.png", get_path_hash(&path)))
+        .join(format!(
+            "{:x}.png",
+            get_path_hash(&format!("{path}{version:?}"))
+        ))
         .to_string_lossy()
         .into_owned();
     AppItem {
@@ -374,6 +471,11 @@ fn is_noise_exe(stem_lower: &str) -> bool {
         "daemon",
     ];
     const PREFIX: &[&str] = &["unins", "vcredist", "vc_redist", "dxsetup", "dxwebsetup"];
+    // UnityCrashHandler64, CrashReportClient, CrashSender1403.
+    const CRASHED: &[&str] = &["crashhandler", "crashreport", "crashsender"];
+    if CRASHED.iter().any(|part| stem_lower.contains(part)) {
+        return true;
+    }
     stem_lower.split(|c: char| !c.is_alphanumeric()).any(|seg| {
         !seg.is_empty() && (EXACT.contains(&seg) || PREFIX.iter().any(|p| seg.starts_with(p)))
     })
@@ -407,6 +509,22 @@ struct ExeCandidate {
     stem: String,
     size: u64,
     path: PathBuf,
+}
+
+/// Whether the program runs in a console window, as its header says. Next to a
+/// program with a window of its own it is a helper, such as ffmpeg.
+fn is_console_program(path: &Path) -> bool {
+    use std::io::Read;
+    let mut head = Vec::new();
+    let read = fs::File::open(path).and_then(|file| file.take(4096).read_to_end(&mut head));
+    let subsystem = || {
+        let at = u32::from_le_bytes(head.get(0x3c..0x40)?.try_into().ok()?) as usize;
+        let header = head.get(at..)?.strip_prefix(b"PE\0\0")?;
+        // Behind the 20 bytes of the file header, the 69th of the optional one.
+        header.get(88..90)
+    };
+    const CONSOLE: [u8; 2] = [3, 0];
+    read.is_ok() && subsystem() == Some(&CONSOLE)
 }
 
 fn entry_is_hidden(entry: &std::fs::DirEntry) -> bool {
@@ -536,31 +654,44 @@ fn is_collection(name: &str, exes: &[ExeCandidate], subdirs: &[PathBuf]) -> bool
 }
 
 /// Pick the main executable among several in one application folder using only
-/// generic signals: launcher-style names, a name matching the folder, then the
-/// largest binary (the primary program is almost always the biggest file).
+/// generic signals: launcher-style names, a window of its own, a name matching
+/// the folder, then the largest binary (the primary program is almost always
+/// the biggest file).
 fn pick_main_exe(group: &[&ExeCandidate], app_name: &str) -> usize {
-    let app_lower = app_name.to_lowercase();
-    let mut best = 0usize;
-    let mut best_score = i64::MIN;
-    for (i, c) in group.iter().enumerate() {
-        let stem_lower = c.stem.to_lowercase();
-        let mut score: i64 = 0;
-        if has_launch_hint(&stem_lower) {
-            score += 1_000_000;
-        }
-        if !app_lower.is_empty()
-            && (stem_lower.contains(&app_lower) || app_lower.contains(&stem_lower))
-        {
-            score += 500_000;
-        }
-        // Size in MB (capped) as the tiebreak — main binaries dominate.
-        score += (c.size / (1024 * 1024)).min(400_000) as i64;
-        if score > best_score {
-            best_score = score;
-            best = i;
-        }
+    // Most folders: no need to read the program's header.
+    if group.len() < 2 {
+        return 0;
     }
-    best
+    // "Hollow Knight" and "hollow_knight" are the same name.
+    let plain = |name: &str| -> String {
+        let letters = name.chars().filter(|c| c.is_alphanumeric());
+        letters.flat_map(char::to_lowercase).collect()
+    };
+    let app = plain(app_name);
+    // pythonw.exe runs scripts without ever showing a window; python.exe is
+    // the one to start by hand.
+    let has_visible_twin = |stem: &str| {
+        stem.strip_suffix('w')
+            .is_some_and(|twin| group.iter().any(|c| plain(&c.stem) == twin))
+    };
+    let score = |c: &ExeCandidate| {
+        let stem = plain(&c.stem);
+        let named =
+            !app.is_empty() && !stem.is_empty() && (stem.contains(&app) || app.contains(&stem));
+        let unseen = has_visible_twin(&stem);
+        (
+            has_launch_hint(&c.stem.to_lowercase()),
+            !unseen && !is_console_program(&c.path),
+            named,
+            !unseen,
+            c.size,
+        )
+    };
+    // Of equal ones the first.
+    (0..group.len())
+        .rev()
+        .max_by_key(|&i| score(group[i]))
+        .unwrap()
 }
 
 /// Local secondary drives only. Explicit file search also visits removable
@@ -597,6 +728,30 @@ pub fn secondary_drives(include_removable: bool) -> Vec<String> {
 #[cfg(not(target_os = "windows"))]
 pub fn secondary_drives(_include_removable: bool) -> Vec<String> {
     Vec::new()
+}
+
+/// Whether a path is on a drive of this computer, not on another one's.
+#[cfg(target_os = "windows")]
+pub fn on_local_drive(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    const UNKNOWN: u32 = 0;
+    const NO_ROOT: u32 = 1;
+    const REMOTE: u32 = 4;
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return false;
+    };
+    let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = prefix.kind() else {
+        return false;
+    };
+    let root = [letter, b':', b'\\', 0];
+    // SAFETY: `root` ends with a zero.
+    let kind = unsafe { winapi::um::fileapi::GetDriveTypeA(root.as_ptr().cast()) };
+    ![UNKNOWN, NO_ROOT, REMOTE].contains(&kind)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn on_local_drive(_path: &Path) -> bool {
+    true
 }
 
 /// Mutable state shared across one full discovery scan: accumulated apps, a
@@ -762,6 +917,20 @@ impl<'a> ScanState<'a> {
         }
     }
 
+    /// Adds what was found to the Start Menu's `apps`. A disk that was too busy
+    /// or too full to be read in time has not lost its programs: then those
+    /// found before stay too, as far as they still exist.
+    fn add_to(self, apps: &mut Vec<AppItem>, previous: &[AppItem]) {
+        let cut_short = self.out_of_budget();
+        apps.extend(self.apps);
+        if cut_short {
+            eprintln!("[FromZero] Drive scan cut short, keeping the programs found before");
+            let there = |app: &&AppItem| Path::new(&app.path).exists();
+            let previous: Vec<_> = previous.iter().filter(there).cloned().collect();
+            keep_libraries(apps, &previous);
+        }
+    }
+
     /// Walk each user-configured library path — a supplement to the auto scan
     /// (e.g. a folder on the system drive, or a non-standard location).
     fn scan_dirs(&mut self, dirs: &[String]) {
@@ -783,8 +952,9 @@ impl<'a> ScanState<'a> {
     }
 }
 
-/// Append portable applications to an already resolved Start Menu.
-pub fn scan_libraries(app_handle: &AppHandle, apps: &mut Vec<AppItem>) {
+/// Append portable applications to an already resolved Start Menu. `previous` is
+/// the whole list so far.
+pub fn scan_libraries(app_handle: &AppHandle, apps: &mut Vec<AppItem>, previous: &[AppItem]) {
     let Ok(cache_dir) = app_handle.path().app_cache_dir() else {
         return;
     };
@@ -793,7 +963,8 @@ pub fn scan_libraries(app_handle: &AppHandle, apps: &mut Vec<AppItem>) {
 
     // Seed dedup with Start Menu targets so a game already pinned there isn't
     // duplicated by the drive walk.
-    let seen: HashSet<String> = apps.iter().map(|a| a.target.to_lowercase()).collect();
+    let mut seen: HashSet<String> = apps.iter().map(|a| a.target.to_lowercase()).collect();
+    add_games(apps, crate::libraries::installed(), &mut seen, &icons_dir);
     let mut state = ScanState::new(&icons_dir, seen);
 
     state.auto_scan();
@@ -803,7 +974,42 @@ pub fn scan_libraries(app_handle: &AppHandle, apps: &mut Vec<AppItem>) {
         state.scan_dirs(&settings.custom_app_dirs);
     }
 
-    apps.extend(state.apps);
+    let mut searched = secondary_drives(false);
+    searched.extend(settings.custom_app_dirs);
+    state.add_to(apps, &still_searched(previous, &searched));
+}
+
+/// The programs below `folders`, without those of a folder that the user has
+/// taken off the list.
+fn still_searched(apps: &[AppItem], folders: &[String]) -> Vec<AppItem> {
+    let folders: Vec<_> = folders
+        .iter()
+        .map(|folder| PathBuf::from(folder.trim().to_lowercase()))
+        .filter(|folder| !folder.as_os_str().is_empty())
+        .collect();
+    let below = |app: &&AppItem| {
+        let path = PathBuf::from(app.path.to_lowercase());
+        folders.iter().any(|folder| path.starts_with(folder))
+    };
+    apps.iter().filter(below).cloned().collect()
+}
+
+/// Removes the icons of earlier versions and of apps that are gone.
+pub fn remove_old_icons(app_handle: &AppHandle, apps: &[AppItem]) {
+    if let Ok(cache) = app_handle.path().app_cache_dir() {
+        remove_icons_except(&cache.join("icons"), apps);
+    }
+}
+
+fn remove_icons_except(dir: &Path, apps: &[AppItem]) {
+    let used: HashSet<_> = apps.iter().map(|app| Path::new(&app.icon_path)).collect();
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let file = entry.path();
+        // Another extension is an icon being written.
+        if file.extension().is_some_and(|e| e == "png") && !used.contains(file.as_path()) {
+            let _ = fs::remove_file(file);
+        }
+    }
 }
 
 struct IconExtractionItem {
@@ -813,20 +1019,22 @@ struct IconExtractionItem {
 }
 
 /// Icons that are not cached yet. Recently used apps come first, because the
-/// home page is already showing them.
+/// home page is already showing them; those from other computers last.
 fn missing_icons(apps: &[AppItem], recent: &[String]) -> Vec<IconExtractionItem> {
     let mut items: Vec<_> = apps
         .iter()
         // Only files and packaged apps have an icon to extract.
         .filter(|app| !Path::new(&app.icon_path).exists())
-        .filter(|app| is_packaged(&app.path) || Path::new(&app.target).is_file())
+        .filter(|app| {
+            is_packaged(&app.path) || on_network(&app.target) || Path::new(&app.target).is_file()
+        })
         .map(|app| IconExtractionItem {
             target: app.target.clone(),
             icon_path: app.icon_path.clone(),
             path: app.path.clone(),
         })
         .collect();
-    items.sort_by_key(|item| !recent.contains(&item.path));
+    items.sort_by_key(|item| (on_network(&item.target), !recent.contains(&item.path)));
     items
 }
 
@@ -837,14 +1045,24 @@ pub fn trigger_icon_extraction(app_handle: AppHandle, apps: Arc<[AppItem]>, star
         let recent = crate::settings::load_settings(&app_handle).recent_apps;
         #[cfg(target_os = "windows")]
         let com = crate::shell::ComApartment::enter();
+        #[cfg(target_os = "windows")]
+        let mut reader = crate::shell::ShortcutReader::new().ok();
         for item in missing_icons(apps.get(start..).unwrap_or_default(), &recent) {
             #[cfg(target_os = "windows")]
             let png = Path::new(&item.icon_path);
             #[cfg(target_os = "windows")]
-            match if is_packaged(&item.path) {
-                crate::shell::save_packaged_icon(&com, &item.path, png)
-            } else {
-                crate::shell::save_icon(&com, &icon_file(&item.target), png)
+            let (path, target) = (Path::new(&item.path), Path::new(&item.target));
+            #[cfg(target_os = "windows")]
+            let is_lnk = path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
+            #[cfg(target_os = "windows")]
+            match match &mut reader {
+                _ if is_packaged(&item.path) => {
+                    crate::shell::save_shell_icon(&com, &item.path, png)
+                }
+                Some(reader) if is_lnk => reader.save_icon(path, target, png),
+                _ => crate::shell::save_icon(&com, &icon_file(&item.target), png),
             } {
                 Ok(()) => {
                     let _ = app_handle.emit("icon-ready", &item.path);
@@ -871,21 +1089,46 @@ mod tests {
             path.to_string_lossy().into_owned()
         };
         let exe = file("app.exe");
-        let mut apps: Vec<AppItem> = ["a", "cached", "b", "dead", "folder", "c"]
+        let mut apps: Vec<AppItem> = ["nas", "a", "cached", "b", "dead", "folder", "c"]
             .iter()
             .map(|name| make_app_item(name.to_string(), name.to_string(), exe.clone(), &dir))
             .collect();
-        apps[1].icon_path = file("cached.png");
-        apps[3].target = dir.join("gone.exe").to_string_lossy().into_owned();
-        apps[4].target = dir.to_string_lossy().into_owned();
+        // Not looked at yet: that can take long.
+        apps[0].target = r"\\nas\tools\app.exe".into();
+        apps[2].icon_path = file("cached.png");
+        apps[4].target = dir.join("gone.exe").to_string_lossy().into_owned();
+        apps[5].target = dir.to_string_lossy().into_owned();
 
-        let recent = ["c".to_string(), "not installed".to_string()];
+        let recent = ["nas", "c", "not installed"].map(str::to_string);
         let paths: Vec<_> = missing_icons(&apps, &recent)
             .into_iter()
             .map(|item| item.path)
             .collect();
         fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(paths, ["c", "a", "b"]);
+        assert_eq!(paths, ["c", "a", "b", "nas"]);
+    }
+
+    #[test]
+    fn a_changed_program_gets_a_new_icon_and_the_old_one_goes() {
+        let dir = std::env::temp_dir().join(format!("fz-new-icon-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("app.exe");
+        fs::write(&exe, b"1").unwrap();
+        let exe_path = exe.to_string_lossy().into_owned();
+        let item = || make_app_item("App".into(), "a.lnk".into(), exe_path.clone(), &dir);
+        let old = item();
+        assert_eq!(old, item());
+        fs::write(&old.icon_path, b"x").unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        let file = fs::File::options().write(true).open(&exe).unwrap();
+        file.set_modified(later).unwrap();
+        let new = item();
+        assert_ne!(new.icon_path, old.icon_path);
+        fs::write(&new.icon_path, b"x").unwrap();
+        remove_icons_except(&dir, std::slice::from_ref(&new));
+        assert!(!Path::new(&old.icon_path).exists());
+        assert!(Path::new(&new.icon_path).exists() && exe.exists());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -910,6 +1153,47 @@ mod tests {
             apps.iter().map(|a| a.path.as_str()).collect::<Vec<_>>(),
             ["a", "c"]
         );
+    }
+
+    #[test]
+    fn programs_that_uninstall_others_or_help_are_apps() {
+        let listed = |name: &str, target: &str, arguments: &str| {
+            let shortcut = Shortcut {
+                name: name.into(),
+                path: "a.lnk".into(),
+                target: target.into(),
+                arguments: arguments.into(),
+            };
+            !shortcut_apps(vec![shortcut], Path::new("")).is_empty()
+        };
+        for (name, target) in [
+            ("Geek Uninstaller", "D:\\Geek\\geek.exe"),
+            (
+                "HiBit Uninstaller",
+                "C:\\HiBit Uninstaller\\HiBitUninstaller.exe",
+            ),
+            ("BCUninstaller", "C:\\BCUninstaller\\BCUninstaller.exe"),
+            ("Phone Helper", "C:\\Phone\\helper.exe"),
+        ] {
+            assert!(listed(name, target, ""), "{name}");
+        }
+        for (name, target, arguments) in [
+            ("Uninstall", "C:\\App\\remove.exe", ""),
+            ("App Uninstall", "C:\\App\\remove.exe", ""),
+            ("UninstallApp", "C:\\App\\remove.exe", ""),
+            ("OnlineHelp", "C:\\App\\app.chm", ""),
+            ("卸载微信", "C:\\WeChat\\remove.exe", ""),
+            ("App Uninstaller", "C:\\App\\unins000.exe", ""),
+            ("App Uninstaller", "C:\\App\\Uninstaller.exe", ""),
+            ("App Uninstaller", "C:\\App\\setup.exe", "/remove"),
+            ("App Uninstaller", "C:\\App\\remove.bat", ""),
+            ("Uninstall Geek Uninstaller", "D:\\Geek\\unins000.exe", ""),
+            ("Help", "C:\\App\\app.chm", ""),
+            ("App-Help", "C:\\App\\app.chm", ""),
+            ("使用帮助", "C:\\App\\app.chm", ""),
+        ] {
+            assert!(!listed(name, target, arguments), "{name}");
+        }
     }
 
     #[test]
@@ -961,6 +1245,19 @@ mod tests {
     }
 
     #[test]
+    fn a_shortcut_shown_under_another_name_keeps_its_own() {
+        let item = |name: &str, path: &str| {
+            make_app_item(name.into(), path.into(), String::new(), Path::new(""))
+        };
+        let path = "C:\\Menu\\System Tools\\Command Prompt.lnk";
+        assert_eq!(item("命令提示符", path).file_name(), Some("Command Prompt"));
+        assert_eq!(item("Command Prompt", path).file_name(), None);
+        assert_eq!(item("Game", "D:\\Game\\start.exe").file_name(), None);
+        let calculator = "shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App";
+        assert_eq!(item("计算器", calculator).file_name(), None);
+    }
+
+    #[test]
     fn game_links_are_apps_and_web_links_are_not() {
         let dir = std::env::temp_dir().join(format!("fz-url-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
@@ -988,7 +1285,107 @@ mod tests {
         assert_eq!(icon_file(no_icon.to_str().unwrap()), no_icon);
         assert!(url_shortcut(&web).is_none());
         assert!(url_shortcut(&empty).is_none());
+        // A folder with a Chinese name, as Windows writes it on a Chinese system.
+        #[cfg(target_os = "windows")]
+        {
+            let icon = dir.join("游戏.ico");
+            fs::write(&icon, b"x").unwrap();
+            let text = format!("URL=steam://rungameid/1\r\nIconFile={}\\", dir.display());
+            let mut bytes = text.into_bytes();
+            bytes.extend(b"\xD3\xCE\xCF\xB7.ico\r\n");
+            let game = dir.join("gbk.url");
+            fs::write(&game, bytes).unwrap();
+            assert_eq!(
+                url_shortcut(&game).unwrap().arguments,
+                "steam://rungameid/1"
+            );
+            assert_eq!(icon_file(game.to_str().unwrap()), icon);
+        }
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_steam_game_is_listed_once_and_started_by_steam() {
+        let top = std::env::temp_dir().join(format!("fz-games-{}", std::process::id()));
+        crate::libraries::tests::install(
+            &top,
+            &[
+                ("Steam", 367520, "Hollow Knight", "Hollow Knight", 4),
+                ("Library", 620, "Portal 2", "Portal 2", 4),
+                ("Library", 2358720, "黑神话：悟空", "BlackMythWukong", 4),
+                ("Library", 380, "Half-Life 2: Episode One", "Half-Life 2", 4),
+                ("Library", 220, "Half-Life 2", "Half-Life 2", 4),
+                ("Library", 292030, "The Witcher 3", "Witcher3", 4),
+            ],
+        );
+        let file = |path: &str| {
+            let path = top.join(path.replace('/', std::path::MAIN_SEPARATOR_STR));
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, b"x").unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        file("Steam/steam.exe");
+        file("Steam/steamapps/common/Hollow Knight/hollow_knight.exe");
+        file("Library/steamapps/common/Portal 2/portal2.exe");
+        let b1 = file("Library/steamapps/common/BlackMythWukong/b1.exe");
+        let witcher = file("Library/steamapps/common/Witcher3/bin/x64/witcher3.exe");
+        file("Library/steamapps/common/Half-Life 2/hl2.exe");
+        // Not from Steam, but put there.
+        file("Library/steamapps/common/Copied/copied.exe");
+        let shortcut = file("Portal 2.url");
+        fs::write(
+            &shortcut,
+            "[InternetShortcut]\r\nURL=steam://rungameid/620\r\n",
+        )
+        .unwrap();
+        let start_menu = [
+            make_app_item("Portal 2".into(), shortcut.clone(), shortcut, &top),
+            make_app_item("巫师 3".into(), "witcher.lnk".into(), witcher, &top),
+        ];
+
+        let mut apps = start_menu.to_vec();
+        let mut seen = apps.iter().map(|a| a.target.to_lowercase()).collect();
+        let games = crate::libraries::steam_games(&top.join("Steam"));
+        add_games(&mut apps, games, &mut seen, &top);
+        let mut state = ScanState::new(&top, seen);
+        for folder in ["Steam", "Library"] {
+            state.detect(&top.join(folder), 0, &top.join(folder));
+        }
+        apps.extend(state.apps);
+        let mut names: Vec<_> = apps.iter().map(|a| a.name.as_str()).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "Copied",
+                "Half-Life 2",
+                "Half-Life 2: Episode One",
+                "Hollow Knight",
+                "Portal 2",
+                "Steam",
+                "巫师 3",
+                "黑神话：悟空"
+            ]
+        );
+        let wukong = apps.iter().find(|a| a.name == "黑神话：悟空").unwrap();
+        assert_eq!(wukong.path, "steam://rungameid/2358720");
+        assert_eq!((&wukong.target, wukong.program.as_str()), (&b1, "b1"));
+
+        // They stay when only the Start Menu is read again, until it has them.
+        let mut again = start_menu.to_vec();
+        keep_libraries(&mut again, &apps);
+        assert_eq!(again.len(), apps.len());
+        let shortcut = file("Hollow Knight.url");
+        fs::write(&shortcut, "URL=steam://rungameid/367520").unwrap();
+        let mut again = vec![make_app_item(
+            "空洞骑士".into(),
+            shortcut.clone(),
+            shortcut,
+            &top,
+        )];
+        keep_libraries(&mut again, &apps);
+        assert!(again.iter().all(|a| a.name != "Hollow Knight"));
+        fs::remove_dir_all(&top).unwrap();
     }
 
     #[test]
@@ -1039,6 +1436,39 @@ mod tests {
         assert_eq!(paths, ["q.lnk", "D:\\P\\p.exe"]);
     }
 
+    #[test]
+    fn a_drive_scan_that_ran_out_of_time_loses_no_programs() {
+        let dir = std::env::temp_dir().join(format!("fz-cut-{}", std::process::id()));
+        let program = |name: &str| {
+            let exe = dir.join(name).join("app.exe");
+            fs::create_dir_all(exe.parent().unwrap()).unwrap();
+            fs::write(&exe, b"x").unwrap();
+            let path = exe.to_string_lossy().into_owned();
+            make_app_item(name.into(), path.clone(), path, Path::new(""))
+        };
+        let previous = [program("Riddle"), program("Gone"), program("Tool")];
+        fs::remove_dir_all(dir.join("Gone")).unwrap();
+        let names = |in_time: bool| {
+            let mut state = ScanState::new(Path::new(""), HashSet::new());
+            state.detect(&dir.join("Riddle"), 0, &dir);
+            if !in_time {
+                state.deadline = std::time::Instant::now();
+            }
+            let mut apps = Vec::new();
+            state.add_to(&mut apps, &previous);
+            apps.into_iter().map(|a| a.name).collect::<Vec<_>>()
+        };
+        assert_eq!(names(true), ["Riddle"]);
+        assert_eq!(names(false), ["Riddle", "Tool"]);
+        let folders = [
+            dir.join("Tool").to_string_lossy().to_uppercase(),
+            " ".into(),
+        ];
+        let kept = still_searched(&previous, &folders);
+        assert_eq!(kept.iter().map(|a| &a.name).collect::<Vec<_>>(), ["Tool"]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// The names found below a folder `name` that holds `files`.
     fn found_in(name: &str, files: &[&str]) -> Vec<String> {
         let top = std::env::temp_dir().join(format!("fz-lib-{}-{name}", std::process::id()));
@@ -1085,6 +1515,66 @@ mod tests {
         ] {
             assert_eq!(found_in(name, files), [name]);
         }
+    }
+
+    #[test]
+    fn the_program_of_a_folder_is_not_one_of_its_helpers() {
+        let top = std::env::temp_dir().join(format!("fz-main-{}", std::process::id()));
+        // The start of a real program: 2 has windows, 3 a console.
+        let exe = |subsystem: u8, size: usize| {
+            let mut bytes = vec![0; size];
+            bytes[..2].copy_from_slice(b"MZ");
+            bytes[0x3c] = 0x80;
+            bytes[0x80..0x84].copy_from_slice(b"PE\0\0");
+            bytes[0x80 + 24 + 68] = subsystem;
+            bytes
+        };
+        let main = |folder: &str, files: &[(&str, u8, usize)]| {
+            let dir = top.join(folder);
+            fs::create_dir_all(&dir).unwrap();
+            for &(name, subsystem, kb) in files {
+                fs::write(dir.join(name), exe(subsystem, kb * 1024)).unwrap();
+            }
+            fs::write(dir.join("core.dll"), b"x").unwrap();
+            let mut state = ScanState::new(Path::new(""), HashSet::new());
+            state.detect(&dir, 0, &top);
+            let found: Vec<_> = state
+                .apps
+                .iter()
+                .map(|app| {
+                    let path = Path::new(&app.path);
+                    path.file_name().unwrap().to_string_lossy().into_owned()
+                })
+                .collect();
+            found.join(" ")
+        };
+        // The sizes of a game made with Unity.
+        let handler = ("UnityCrashHandler64.exe", 2, 1090);
+        assert_eq!(
+            main("空洞骑士", &[("hollow_knight.exe", 2, 638), handler]),
+            "hollow_knight.exe"
+        );
+        let files = [("hollow_knight.exe", 2, 638), ("Viewer.exe", 2, 2100)];
+        assert_eq!(main("Hollow Knight", &files), "hollow_knight.exe");
+        // A recorder with the tools it calls.
+        let files = [("Recorder.exe", 2, 300), ("ffmpeg.exe", 3, 3000)];
+        assert_eq!(main("录屏", &files), "Recorder.exe");
+        // pythonw.exe has no console, but no window either.
+        let files = [("python.exe", 3, 103), ("pythonw.exe", 2, 104)];
+        assert_eq!(main("Python", &files), "python.exe");
+        // The name fits the one for the command line better.
+        let files = [
+            ("7z.exe", 3, 557),
+            ("7zFM.exe", 2, 952),
+            ("7zG.exe", 2, 701),
+        ];
+        assert_eq!(main("7-Zip", &files), "7zFM.exe");
+        // Both are smaller than a megabyte.
+        let files = [("a.exe", 2, 60), ("Toolbox.exe", 2, 700)];
+        assert_eq!(main("工具", &files), "Toolbox.exe");
+        let files = [("ffmpeg.exe", 3, 900), ("ffprobe.exe", 3, 800)];
+        assert_eq!(main("转码", &files), "ffmpeg.exe");
+        fs::remove_dir_all(&top).unwrap();
     }
 
     #[test]

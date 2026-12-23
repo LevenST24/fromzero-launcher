@@ -75,7 +75,7 @@ export function renderRecentApps() {
   if (displayApps.length === 0) {
     const emptyDiv = document.createElement("div");
     emptyDiv.className = "recent-empty";
-    emptyDiv.textContent = "无可用应用";
+    emptyDiv.textContent = state.appsLoaded ? "无可用应用" : "正在加载应用…";
     recentGrid.appendChild(emptyDiv);
     return;
   }
@@ -166,6 +166,7 @@ const HINTS = {
   up: [["↑↓", "选择"], ["Enter", "返回"], ["Shift+Enter", "打开此文件夹"]],
   folder: [["Enter", "打开"], ["Esc", "隐藏"]],
   web: [["↑↓", "选择"], ["Enter", "搜索"], ["Esc", "隐藏"]],
+  address: [["↑↓", "选择"], ["Enter", "打开"], ["Esc", "隐藏"]],
   sys: [["↑↓", "选择"], ["Enter", "执行"], ["Esc", "隐藏"]],
   empty: [["Esc", "隐藏"]],
 };
@@ -178,6 +179,7 @@ export function updateHints() {
     ? "home"
     : selected?.data?.name === ".." ? "up"
     : selected?.type === "app" && !fileOf(selected) ? "store"
+    : selected?.address ? "address"
     : selected?.type ?? "empty";
   if (kind === shownHints || !footerHints) return;
   shownHints = kind;
@@ -227,12 +229,19 @@ export function createIconElement(iconPath, cssClass) {
 }
 
 const APP_LIMIT = 7;
+const SLIDING_ROWS = 20; // More than fit in the window.
 const FILE_DELAY_MS = 180;
 let activeSearch = null;
 let pendingCancellation = null;
 
 // Invalidate immediately on input, including the debounce window. The object
 // identity guards pending keyboard actions as well as late IPC responses.
+function stopScan() {
+  pendingCancellation = invoke("cancel_file_search")
+    .catch((err) => console.warn("[FromZero] Could not stop file search:", err))
+    .finally(() => { pendingCancellation = null; });
+}
+
 export function cancelSearch() {
   const previous = activeSearch;
   activeSearch = null;
@@ -241,11 +250,7 @@ export function cancelSearch() {
   state.filteredItems = [];
   state.currentDirPath = null;
   searchInput?.removeAttribute("aria-activedescendant");
-  if (previous.scanning) {
-    pendingCancellation = invoke("cancel_file_search")
-      .catch((err) => console.warn("[FromZero] Could not stop file search:", err))
-      .finally(() => { pendingCancellation = null; });
-  }
+  if (previous.scanning) stopScan();
   resultsList?.removeAttribute("aria-busy");
   hidePreview();
 }
@@ -256,13 +261,23 @@ export function cancelSearch() {
 // never marked done: a half-confirmed shutdown must not survive hiding.
 export function suspendSearch() {
   const asked = state.filteredItems.some((item) => item.confirmed);
-  if (!activeSearch?.done || asked) cancelSearch();
+  if (!activeSearch?.done || asked) return cancelSearch();
+  // The rows stay, only the reading of deeper folders stops until then.
+  if (activeSearch.scanning) {
+    activeSearch.scanning = null;
+    activeSearch.unread = true;
+    stopScan();
+  }
 }
 
 export function resumeSearch() {
+  executing = null;
   clearProblem();
   if (!activeSearch && !state.isComposing && searchInput?.value.trim()) {
     handleSearch();
+  } else if (activeSearch?.unread) {
+    activeSearch.unread = false;
+    void loadRemainingFiles(activeSearch);
   }
 }
 
@@ -296,6 +311,7 @@ function webPage(url) {
     subtitle: "在浏览器中打开",
     icon: iconRef("web"),
     badge: "网址",
+    address: true, // Opened, not searched for.
     data: /^https?:/i.test(url) ? url : `https://${url}`,
   };
 }
@@ -326,25 +342,24 @@ async function loadFiles(search) {
   search.scanning = true;
   let files = [];
   let complete = true;
+  let more = 0;
   try {
-    if (command === "search_files") {
-      ({ files, complete } = await invoke(command, args));
-    } else {
-      files = await invoke(command, args);
-    }
+    ({ files, complete = true, more = 0 } = await invoke(command, args));
     if (activeSearch !== search) return;
     if (command === "list_directory") state.currentDirPath = args.path;
   } catch (error) {
     if (activeSearch !== search) return;
     console.warn("[FromZero] File search failed:", error);
     if (command === "list_directory") {
+      // Not the query: that can be in quotes or start with a variable.
+      const path = args.path + args.searchTerm;
       state.filteredItems = [{
         type: "folder",
-        title: `打开文件夹“${query}”`,
+        title: `打开文件夹“${path}”`,
         subtitle: String(error),
         icon: iconRef("folder"),
         badge: "错误",
-        data: query,
+        data: path,
       }];
       search.done = true;
       renderResults({ reveal: true });
@@ -358,35 +373,56 @@ async function loadFiles(search) {
   // The app rows (and the user's selection) stay as they are; only the file
   // rows are new. Without app rows this is the query's first render.
   const apps = state.filteredItems.slice();
-  const limit = includeApps ? 15 : command === "search_files" ? 20 : 50;
+  const limit = includeApps ? 15 : command === "search_files" ? 20 : Infinity;
   const showFiles = (files) => {
-    state.filteredItems = [...apps, ...files.slice(0, limit).map(fileResult)];
+    // The shortcut of an app that is listed already is the same thing again.
+    const listed = new Set(apps.map((app) => app.data.path?.toLowerCase()));
+    const others = files.filter((file) => !listed.has(file.path.toLowerCase()));
+    state.filteredItems = [...apps, ...others.slice(0, limit).map(fileResult)];
     if (includeApps) appendFallback(query);
   };
   showFiles(files);
+  if (more) {
+    state.filteredItems.push({
+      type: "folder",
+      title: `还有 ${more} 项没有列出`,
+      subtitle: args.path,
+      icon: iconRef("folder"),
+      badge: "更多",
+      data: args.path,
+    });
+  }
   search.done = true;
   renderResults({ reveal: !apps.length });
   if (!apps.length && files.length) triggerPreview(state.filteredItems[0]);
-  if (!complete) void loadRemainingFiles(search, showFiles);
+  search.showFiles = showFiles;
+  if (!complete) void loadRemainingFiles(search);
+}
+
+// Null if it failed, or was stopped because the user left or typed on.
+async function scanAgain(search, args) {
+  const scan = (search.scanning = {});
+  try {
+    if (pendingCancellation) await pendingCancellation;
+    if (search.scanning !== scan) return null;
+    const found = await invoke(search.command, args);
+    return search.scanning === scan && activeSearch === search ? found : null;
+  } catch (error) {
+    console.warn("[FromZero] File search failed:", error);
+    return null;
+  } finally {
+    if (search.scanning === scan) search.scanning = null;
+  }
 }
 
 // Folders further down were still being read. Their files join the list,
 // unless the user has begun to choose from it.
-async function loadRemainingFiles(search, showFiles) {
-  let found;
-  search.scanning = true;
-  try {
-    found = await invoke(search.command, { ...search.args, wait: true });
-  } catch (error) {
-    console.warn("[FromZero] File search failed:", error);
-    return;
-  } finally {
-    search.scanning = false;
-  }
-  if (activeSearch !== search || search.userSelected) return;
+async function loadRemainingFiles(search) {
+  const found = await scanAgain(search, { ...search.args, wait: true });
+  if (!found || search.userSelected) return;
   const before = state.filteredItems[state.selectedIndex];
   if (before?.confirmed) return;
-  showFiles(found.files);
+  search.showFiles(found.files);
   // Enter may already be on its way to the web search that was selected.
   const kept = state.filteredItems.findIndex((item) => item.data === before?.data);
   state.selectedIndex = Math.max(kept, 0);
@@ -670,6 +706,13 @@ function setText(element, text) {
 
 const ACTIONS = { dir: "进入", web: "搜索", sys: "执行" };
 
+function actionOf(item) {
+  if (item.confirmed) return "确认";
+  if (item.address) return "打开";
+  if (item.data?.name === "..") return "返回";
+  return ACTIONS[item.type] ?? "打开";
+}
+
 function fillRow(row, item, index) {
   const selected = index === state.selectedIndex;
   row.classList.toggle("selected", selected);
@@ -686,10 +729,7 @@ function fillRow(row, item, index) {
   setText(info.children[0], item.title);
   setText(info.children[1], item.subtitle);
   setText(trail.children[0], item.badge);
-  setText(
-    trail.children[1],
-    `↵ ${item.confirmed ? "确认" : ACTIONS[item.type] ?? "打开"}`,
-  );
+  setText(trail.children[1], `↵ ${actionOf(item)}`);
 }
 
 // Rows are reused by position. A kept row only has its changed text or icon
@@ -727,7 +767,7 @@ function renderResults({ reveal = false, empty = "无搜索匹配项" } = {}) {
   items.forEach((item, index) => {
     let row = rows[index];
     if (index >= kept) {
-      row = createRow(index, !hadRows);
+      row = createRow(index, !hadRows && index < SLIDING_ROWS);
       fragment.appendChild(row);
     }
     fillRow(row, item, index);
@@ -812,11 +852,14 @@ function clearProblem() {
   problem = null;
 }
 
-let executing = false;
+// The action under way, so that pressing Enter twice opens one thing. It lasts
+// as long as a question of Windows stays open, about an unknown installer for
+// example; summoned again meanwhile, the launcher works as always.
+let executing = null;
 
 export async function executeItemAction(item) {
   if (executing || state.isComposing) return;
-  executing = true;
+  const action = (executing = {});
   const search = activeSearch;
   let launched = null;
   try {
@@ -875,7 +918,7 @@ export async function executeItemAction(item) {
     console.error("[FromZero] Action error:", error);
     showProblem(`${APP_VERSION} · 没能打开：${error}`);
   } finally {
-    executing = false;
+    if (executing === action) executing = null;
     if (launched) void bumpRecentApp(launched);
   }
 }
@@ -896,8 +939,7 @@ export async function showInExplorer(item) {
       await invoke("show_in_folder", { path: fileOf(item) });
     }
   } catch (error) {
-    if (footerStatus)
-      footerStatus.textContent = `${APP_VERSION} · 打开失败: ${error}`;
+    showProblem(`${APP_VERSION} · 没能打开：${error}`);
   }
 }
 

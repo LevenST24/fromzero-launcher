@@ -19,7 +19,9 @@
 //!   capture texture and handed to DWM at once. An update that is early
 //!   enough is shown in the same refresh as the desktop it was drawn from;
 //!   any other one is drawn ahead, to where the desktop has scrolled by the
-//!   refresh that shows it (`Timing`).
+//!   refresh that shows it (`Timing`). On Windows 10, which would show a
+//!   yellow frame around the screen meanwhile, the pixels come from Desktop
+//!   Duplication (desktop.rs).
 //! * Frames identical to the one on screen (the capture re-delivers the
 //!   desktop after each update of our own layer) are detected on the GPU and
 //!   skipped, so a still screen costs no drawing at all. While the GPU is
@@ -103,6 +105,8 @@ use windows::Win32::System::WinRT::Direct3D11::{
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+
+mod desktop;
 
 /// Captured pixels kept around the window: the rim's refraction and its light
 /// (a blur on mip 4) reach a little outside it, and the motion search looks
@@ -1894,11 +1898,17 @@ fn viewport(w: f32, h: f32) -> D3D11_VIEWPORT {
 }
 
 struct Session {
+    monitor: HMONITOR,
+    /// None on Windows 10, where a thread feeds the glass until the epoch is
+    /// over (`desktop`).
+    capture: Option<Capture>,
+}
+
+struct Capture {
     item: GraphicsCaptureItem,
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     token: i64,
-    monitor: HMONITOR,
 }
 
 struct KeptItem {
@@ -2685,14 +2695,14 @@ impl Gpu {
     /// where the glass reads the screen (the window and MARGIN around it, in
     /// the frame's monitor coordinates), or the window moved since `src` was
     /// copied. A region that is exactly the window (what of it is on the
-    /// monitor) is our own update coming back (the window is excluded from the
-    /// capture, see `ingest`): nothing behind changed. Anything it cannot tell
-    /// counts as a change.
+    /// picture, `size`) is our own update coming back (the window is excluded
+    /// from the capture, see `ingest`): nothing behind changed. Anything it
+    /// cannot tell counts as a change.
     fn changes_near(
         &self,
-        frame: &Direct3D11CaptureFrame,
+        changed: Option<&[RECT]>,
         mon_origin: (i32, i32),
-        mon_size: SizeInt32,
+        size: (i32, i32),
     ) -> bool {
         let Some(win) = client_rect_screen(self.hwnd) else {
             return true;
@@ -2703,27 +2713,17 @@ impl Gpu {
         let (cx, cy, cw, ch) = win;
         let (wx, wy, ww, wh) = (cx - mon_origin.0, cy - mon_origin.1, cw as i32, ch as i32);
         let (x0, y0, x1, y1) = (wx - MARGIN, wy - MARGIN, wx + ww + MARGIN, wy + wh + MARGIN);
-        let Ok(rects) = frame.DirtyRegions() else {
-            return true;
+        let own = RECT {
+            left: wx.max(0),
+            top: wy.max(0),
+            right: (wx + ww).min(size.0),
+            bottom: (wy + wh).min(size.1),
         };
-        let Ok(count) = rects.Size() else {
-            return true;
-        };
-        let own = (
-            wx.max(0),
-            wy.max(0),
-            (wx + ww).min(mon_size.Width),
-            (wy + wh).min(mon_size.Height),
-        );
-        let mut near = false;
-        for i in 0..count {
-            let Ok(r) = rects.GetAt(i) else {
-                return true;
-            };
-            let (rx1, ry1) = (r.X + r.Width, r.Y + r.Height);
-            near |= (r.X, r.Y, rx1, ry1) != own && r.X < x1 && rx1 > x0 && r.Y < y1 && ry1 > y0;
-        }
-        near
+        changed.map_or(true, |rects| {
+            rects
+                .iter()
+                .any(|r| *r != own && r.left < x1 && r.right > x0 && r.top < y1 && r.bottom > y0)
+        })
     }
 
     /// Called by the settle thread: draws the glass again when its rim is to
@@ -3177,7 +3177,8 @@ impl Gpu {
         self.owed = 0;
         let offset = canvas.at;
 
-        let scale = (unsafe { GetDpiForWindow(self.hwnd) } as f32 / 96.0).max(0.5);
+        let scale = (unsafe { GetDpiForWindow(self.hwnd) } as f32 / 96.0).max(0.5)
+            * crate::text_size::page_scale();
         let lens = p.lens.map(|v| v * scale);
         let has_lens = lens[2] > 1.0 && lens[3] > 1.0;
         let now = std::time::Instant::now();
@@ -3460,6 +3461,7 @@ pub fn start() -> Result<(), String> {
         }
     }
     if let Some(old) = slot.take() {
+        n.epoch.fetch_add(1, Ordering::AcqRel);
         close_session(old);
     }
     let (device, rebuilt) =
@@ -3568,6 +3570,17 @@ fn open_session(
     monitor: HMONITOR,
     epoch: u64,
 ) -> windows::core::Result<Session> {
+    if !desktop::frame_can_be_hidden() {
+        let Some(own) = lock(&n.gpu).as_ref().map(|g| g.device.clone()) else {
+            return Err(windows::Win32::Foundation::E_FAIL.into());
+        };
+        desktop::start(n, own, epoch)?;
+        return Ok(Session {
+            monitor,
+            capture: None,
+        });
+    }
+
     let mut mi = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
@@ -3624,11 +3637,13 @@ fn open_session(
     }))?;
     session.StartCapture()?;
     Ok(Session {
-        item,
-        pool,
-        session,
-        token,
         monitor,
+        capture: Some(Capture {
+            item,
+            pool,
+            session,
+            token,
+        }),
     })
 }
 
@@ -3707,26 +3722,88 @@ fn on_frame(
             };
         }
     }
-    let params = *lock(&n.params);
-    let mut guard = lock(&n.gpu);
-    let Some(gpu) = guard.as_mut() else {
-        return Ok(());
-    };
-    // A stop that ran while we waited for the lock wins; a frame that
-    // changes nothing the glass shows is skipped.
-    if n.epoch.load(Ordering::Acquire) != epoch
-        || (dirty && !gpu.changes_near(frame, mon_origin, size))
-    {
-        return Ok(());
-    }
     let tex: ID3D11Texture2D = unsafe {
         frame
             .Surface()?
             .cast::<IDirect3DDxgiInterfaceAccess>()?
             .GetInterface()?
     };
-    let time = frame.SystemRelativeTime().map(|t| t.Duration).unwrap_or(0);
-    if gpu.ingest(&tex, mon_origin, time, refresh, dirty)? {
+
+    let changed = if dirty { changed_parts(frame) } else { None };
+    let shown = Frame {
+        picture: &tex,
+        size: (size.Width, size.Height),
+        origin: mon_origin,
+        time: frame.SystemRelativeTime().map(|t| t.Duration).unwrap_or(0),
+        refresh,
+        tells_own: dirty,
+    };
+    // `Held` gives the frame back once the glass is on its way.
+    show_frame(n, epoch, shown, changed.as_deref(), || ())
+}
+
+/// Where the frame differs from the one before; None if it cannot be told.
+fn changed_parts(frame: &Direct3D11CaptureFrame) -> Option<Vec<RECT>> {
+    let rects = frame.DirtyRegions().ok()?;
+    (0..rects.Size().ok()?)
+        .map(|i| {
+            let r = rects.GetAt(i).ok()?;
+            Some(RECT {
+                left: r.X,
+                top: r.Y,
+                right: r.X + r.Width,
+                bottom: r.Y + r.Height,
+            })
+        })
+        .collect()
+}
+
+/// A picture of the screen, or of a part of it.
+struct Frame<'a> {
+    picture: &'a ID3D11Texture2D,
+    size: (i32, i32),
+    /// Where it is on the screen.
+    origin: (i32, i32),
+    /// When it was made, and the refresh period of the monitor (100 ns).
+    time: i64,
+    refresh: i64,
+    /// Our own updates coming back are told from what is new behind the
+    /// window (`Gpu::ingest`'s `dirty`).
+    tells_own: bool,
+}
+
+/// Draws the glass with a new picture of what is behind it, if that changed.
+/// `release` gives the picture back, as soon as the glass has its copy.
+fn show_frame(
+    n: &'static Native,
+    epoch: u64,
+    frame: Frame,
+    changed: Option<&[RECT]>,
+    release: impl FnOnce(),
+) -> windows::core::Result<()> {
+    let params = *lock(&n.params);
+    let mut guard = lock(&n.gpu);
+    let Some(gpu) = guard.as_mut() else {
+        release();
+        return Ok(());
+    };
+    // A stop that ran while we waited for the lock wins; a frame that
+    // changes nothing the glass shows is skipped.
+    if n.epoch.load(Ordering::Acquire) != epoch
+        || !gpu.changes_near(changed, frame.origin, frame.size)
+    {
+        release();
+        return Ok(());
+    }
+    let changed = gpu.ingest(
+        frame.picture,
+        frame.origin,
+        frame.time,
+        frame.refresh,
+        frame.tells_own,
+    );
+    release();
+    if changed? {
         gpu.draw(&params)?;
         schedule(n, gpu);
     }
@@ -3808,6 +3885,10 @@ fn refresh_period(monitor: HMONITOR) -> i64 {
 }
 
 fn close_session(s: Session) {
+    // Without one, the feeding thread stops with the epoch.
+    let Some(s) = s.capture else {
+        return;
+    };
     let _ = s.pool.RemoveFrameArrived(s.token);
     let _ = s.session.Close();
     let _ = s.pool.Close();
