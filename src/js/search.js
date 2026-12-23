@@ -159,7 +159,8 @@ export function handleHomeKey(key) {
 // === Footer key hints ===
 const HINTS = {
   home: [["f", "搜文件"], ["C:\\", "浏览目录"], [">", "系统命令"], ["Esc", "隐藏"]],
-  app: [["↑↓", "选择"], ["Enter", "打开"], ["Esc", "隐藏"]],
+  app: [["↑↓", "选择"], ["Enter", "打开"], ["Shift+Enter", "所在文件夹"]],
+  store: [["↑↓", "选择"], ["Enter", "打开"], ["Esc", "隐藏"]],
   file: [["↑↓", "选择"], ["Enter", "打开"], ["Shift+Enter", "所在文件夹"]],
   dir: [["↑↓", "选择"], ["Enter", "进入"], ["Shift+Enter", "所在文件夹"]],
   up: [["↑↓", "选择"], ["Enter", "返回"], ["Shift+Enter", "打开此文件夹"]],
@@ -175,7 +176,9 @@ export function updateHints() {
   const selected = state.filteredItems[state.selectedIndex];
   const kind = isHome()
     ? "home"
-    : selected?.data?.name === ".." ? "up" : selected?.type ?? "empty";
+    : selected?.data?.name === ".." ? "up"
+    : selected?.type === "app" && !fileOf(selected) ? "store"
+    : selected?.type ?? "empty";
   if (kind === shownHints || !footerHints) return;
   shownHints = kind;
   footerHints.replaceChildren(
@@ -818,13 +821,20 @@ export async function executeItemAction(item) {
   }
 }
 
+/** What Shift+Enter shows; for an app its program. Store apps have no file. */
+export function fileOf(item) {
+  if (item.type === "file" || item.type === "dir") return item.data.path;
+  if (item.type !== "app") return null;
+  return [item.data.target, item.data.path].find((path) => /^[a-z]:\\/i.test(path));
+}
+
 /** Shift+Enter: the file or folder in Explorer; on ".." the folder shown here. */
 export async function showInExplorer(item) {
   try {
     if (item.data.name === "..") {
       await invoke("open_folder", { path: state.currentDirPath });
     } else {
-      await invoke("show_in_folder", { path: item.data.path });
+      await invoke("show_in_folder", { path: fileOf(item) });
     }
   } catch (error) {
     if (footerStatus)

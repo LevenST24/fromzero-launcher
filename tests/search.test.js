@@ -60,7 +60,7 @@ async function launcher(t, { delayScan = false, shortcut = {}, status = "已成�
           "f lux": ["F lux"],
         }[args.query];
         if (names) {
-          return names.map((name) => ({ name, path: name + ".lnk", target: name, icon_path: iconPaths[name] }));
+          return names.map((name) => ({ name, path: name + ".lnk", target: window.targets?.[name] ?? name, icon_path: iconPaths[name] }));
         }
         return [];
       }
@@ -472,6 +472,21 @@ test("web fallback runs only after a completed inline search with no hits", asyn
     cmd: "open_search",
     url: "https://baidu.com/s?wd=" + encodeURIComponent("未找到 & more"),
   }]);
+});
+
+test("Shift+Enter shows where an app's program is; a store app just opens", async (t) => {
+  const { page, input, calls } = await launcher(t);
+  const hints = page.locator("#footer-hints");
+  await page.evaluate(() => { window.targets = { 微信: "D:\\WeChat\\WeChat.exe" }; });
+  await input.fill("wx");
+  assert.match(await hints.textContent(), /所在文件夹/);
+  await input.press("Shift+Enter");
+  assert.equal((await calls("show_in_folder"))[0].path, "D:\\WeChat\\WeChat.exe");
+  assert.deepEqual(await calls("launch_app"), []);
+  await input.press("ArrowDown");
+  assert.doesNotMatch(await hints.textContent(), /所在文件夹/);
+  await input.press("Shift+Enter");
+  assert.equal((await calls("launch_app"))[0].path, "微信助手.lnk");
 });
 
 test("typing patches the rows in place instead of rebuilding the list", async (t) => {
