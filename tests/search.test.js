@@ -192,6 +192,43 @@ test("pasted paths and addresses are understood", async (t) => {
   assert.deepEqual(await titles(), ["在百度搜索“notes.md”"]);
 });
 
+test("the address of a router or a local server opens, without https", async (t) => {
+  const { page, input, titles, calls, resolve } = await launcher(t);
+  const typed = async (query) => {
+    await input.fill(query);
+    await page.clock.runFor(180);
+    await resolve([]);
+    return (await titles())[0];
+  };
+  for (const address of ["192.168.1.1", "10.0.0.1:8080/admin", "localhost:3000"]) {
+    assert.equal(await typed(address), `打开 ${address}`);
+    await input.press("Enter");
+    assert.equal((await calls("open_search")).at(-1).url, `http://${address}`);
+  }
+  for (const other of ["1.2.3", "1.2.3.4.5", "300.1.1.1", "localhosts"]) {
+    assert.equal(await typed(other), `在百度搜索“${other}”`);
+  }
+});
+
+test("the link in a copied text opens, and the text can be searched for", async (t) => {
+  const { input, titles, calls } = await launcher(t);
+  for (const [text, link] of [
+    ["https://pan.baidu.com/s/1a-b?pwd=abcd 提取码: abcd", "https://pan.baidu.com/s/1a-b?pwd=abcd"],
+    ["链接：https://pan.baidu.com/s/1a，提取码：abcd", "https://pan.baidu.com/s/1a"],
+    ["【标题-哔哩哔哩】 https://b23.tv/abc", "https://b23.tv/abc"],
+    ["看这里 https://example.org/a.html。", "https://example.org/a.html"],
+  ]) {
+    await input.fill(text);
+    assert.deepEqual(await titles(), [`打开 ${link}`, `在百度搜索“${text}”`]);
+    await input.press("Enter");
+    assert.equal((await calls("open_search")).at(-1).url, link);
+  }
+  assert.equal((await calls("search_files")).length, 0);
+  // A search prefix still searches.
+  await input.fill("g https://example.org/a");
+  assert.deepEqual(await titles(), ["在 Google 搜索“https://example.org/a”"]);
+});
+
 test("an address is opened, not searched for, and its row says so", async (t) => {
   const { page, input, resolve } = await launcher(t);
   const shown = async () => [
