@@ -4,6 +4,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 /// Publish names and their search keys together on every index refresh.
@@ -56,9 +57,17 @@ impl AppIndex {
 pub struct AppState {
     pub apps: Mutex<AppIndex>,
     pub refresh_lock: Mutex<()>,
+    pub scanned: Mutex<Option<LastScan>>,
     pub search_epoch: Arc<AtomicU64>,
     pub settings_lock: Mutex<()>,
     pub tray: Mutex<Option<tauri::tray::TrayIcon>>,
+}
+
+/// When the app list was last brought up to date. None until the page has the
+/// first list.
+pub struct LastScan {
+    start_menu: Instant,
+    libraries: Instant,
 }
 
 /// (Re)start the background capture for the main window using its current
@@ -165,7 +174,7 @@ pub fn update_settings(
     settings::save_settings(&app_handle, &settings)?;
 
     if old_settings.custom_app_dirs != settings.custom_app_dirs {
-        refresh_apps(app_handle, None, false);
+        refresh_apps(app_handle, None, false, true);
     }
 
     Ok(())
@@ -204,7 +213,9 @@ fn publish_apps(state: &AppState, apps: &[AppItem]) -> Arc<[AppItem]> {
 /// On first run reuse the Start Menu already returned to the UI. A warm cache
 /// or a settings change needs a fresh Start Menu scan as well. `quiet` is for
 /// a refresh nobody waits for: it yields to everything else on the computer.
-fn refresh_apps(app: AppHandle, menu: Option<Arc<[AppItem]>>, quiet: bool) {
+/// Without `libraries`, the portable programs on the other drives are kept as
+/// they were.
+fn refresh_apps(app: AppHandle, menu: Option<Arc<[AppItem]>>, quiet: bool, libraries: bool) {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let _guard = state.refresh_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -230,7 +241,14 @@ fn refresh_apps(app: AppHandle, menu: Option<Arc<[AppItem]>>, quiet: bool) {
                 }
             },
         };
-        indexer::scan_libraries(&app, &mut apps);
+        if libraries {
+            indexer::scan_libraries(&app, &mut apps);
+        } else {
+            let index = state.apps.lock().unwrap_or_else(|e| e.into_inner());
+            let previous = Arc::clone(&index.items);
+            drop(index);
+            indexer::keep_libraries(&mut apps, &previous);
+        }
         // Publishing takes the lock that searches wait for.
         #[cfg(target_os = "windows")]
         drop(priority);
@@ -254,6 +272,29 @@ fn refresh_apps(app: AppHandle, menu: Option<Arc<[AppItem]>>, quiet: bool) {
     });
 }
 
+/// Newly installed programs show up the next time the launcher is opened. The
+/// Start Menu is quick to read; walking the other drives is not, so that waits
+/// longer.
+fn refresh_on_summon(app: &AppHandle) {
+    const START_MENU: Duration = Duration::from_secs(30);
+    const LIBRARIES: Duration = Duration::from_secs(6 * 60 * 60);
+    let state = app.state::<AppState>();
+    let mut scanned = state.scanned.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(last) = scanned.as_mut() else {
+        return;
+    };
+    let now = Instant::now();
+    if now - last.start_menu < START_MENU {
+        return;
+    }
+    last.start_menu = now;
+    let libraries = now - last.libraries >= LIBRARIES;
+    if libraries {
+        last.libraries = now;
+    }
+    refresh_apps(app.clone(), None, true, libraries);
+}
+
 #[tauri::command]
 pub async fn scan_apps(app_handle: AppHandle) -> Result<Vec<AppItem>, String> {
     tokio::task::spawn_blocking(move || {
@@ -272,7 +313,12 @@ pub async fn scan_apps(app_handle: AppHandle) -> Result<Vec<AppItem>, String> {
         };
         let items = publish_apps(&state, &apps);
         indexer::trigger_icon_extraction(app_handle.clone(), Arc::clone(&items), 0);
-        refresh_apps(app_handle.clone(), cold.then_some(items), !cold);
+        refresh_apps(app_handle.clone(), cold.then_some(items), !cold, true);
+        let now = Instant::now();
+        *state.scanned.lock().unwrap_or_else(|e| e.into_inner()) = Some(LastScan {
+            start_menu: now,
+            libraries: now,
+        });
         apps
     })
     .await
@@ -321,7 +367,7 @@ pub fn search_apps(
 pub fn launch_app(path: String, state: State<'_, AppState>) -> Result<(), String> {
     let path = clean_path_str(path);
     let path_buf = std::path::PathBuf::from(&path);
-    if !path_buf.exists() {
+    if !indexer::is_packaged(&path) && !path_buf.exists() {
         return Err(format!("应用文件路径不存在: {}", path));
     }
 
@@ -468,6 +514,7 @@ pub fn show_and_focus_window(window: &tauri::WebviewWindow) {
     crate::idle::wake(window);
     let _ = window.show();
     let _ = window.set_focus();
+    refresh_on_summon(window.app_handle());
     #[cfg(target_os = "windows")]
     {
         use std::ffi::c_void;
