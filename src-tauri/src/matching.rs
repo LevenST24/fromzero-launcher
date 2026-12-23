@@ -1,6 +1,6 @@
 //! How well a typed query fits an app's name.
 
-use pinyin::{ToPinyin, ToPinyinMulti};
+use pinyin::{Pinyin, ToPinyin, ToPinyinMulti};
 
 /// What the user typed: as text, and split into words of letters and digits.
 pub struct Query {
@@ -47,13 +47,22 @@ impl Unit {
         let usual = c.to_pinyin();
         let others = c.to_pinyin_multi().into_iter().flatten();
         for reading in usual.into_iter().chain(others) {
-            let reading = reading.plain().chars().collect();
-            if !spellings.contains(&reading) {
-                spellings.push(reading);
+            let reading = typed_pinyin(reading);
+            // Input methods take both lve and lue for 略.
+            for typed in [reading.replace("ve", "ue"), reading] {
+                let typed = typed.chars().collect();
+                if !spellings.contains(&typed) {
+                    spellings.push(typed);
+                }
             }
         }
         Self { spellings }
     }
+}
+
+/// Pinyin as it is typed: 旅 is lü, and v is the key for ü.
+fn typed_pinyin(reading: Pinyin) -> String {
+    reading.plain().replace('ü', "v")
 }
 
 /// Splits "Visual Studio Code", "GitHub", "7-Zip" and "QQ音乐" where a reader
@@ -152,7 +161,7 @@ impl AppKeys {
         let mut pinyin = String::new();
         for c in name.chars() {
             match c.to_pinyin() {
-                Some(reading) => pinyin.push_str(reading.plain()),
+                Some(reading) => pinyin.push_str(&typed_pinyin(reading)),
                 None => pinyin.extend(c.to_lowercase()),
             }
         }
@@ -166,9 +175,11 @@ impl AppKeys {
         }
     }
 
-    /// 0 if the query does not fit; otherwise more for a closer fit. Steps are
-    /// wide enough for how often an app is used (`usage::MAX_BONUS`) to move
-    /// it past the next one, but nothing passes the exact name.
+    /// 0 if the query does not fit; otherwise more for a closer fit: the exact
+    /// name, its start, the exact program, initials from the first word on, a
+    /// later word, letters inside a word. How often an app is used
+    /// (`usage::MAX_BONUS`) can move it past the next ones, but nothing passes
+    /// the exact name.
     pub fn score(&self, query: &Query) -> u32 {
         self.name_score(query).max(self.program_score(&query.text))
     }
@@ -177,7 +188,7 @@ impl AppKeys {
     /// and 计算器. One letter would find too much.
     fn program_score(&self, text: &str) -> u32 {
         match self.program.iter().position(|p| p.starts_with(text)) {
-            Some(0) if self.program[0] == text => 65,
+            Some(0) if self.program[0] == text => 75,
             Some(_) if text.chars().nth(1).is_some() => 30,
             _ => 0,
         }
@@ -204,7 +215,7 @@ impl AppKeys {
         // The usual readings first: a rare one is a weaker sign.
         for (readings, penalty) in [(USUAL_SPELLINGS, 0), (usize::MAX, 3)] {
             if let Some(first) = typed(&self.units, &query.words, readings) {
-                return if first == 0 { 50 } else { 40 } - penalty;
+                return if first == 0 { 72 } else { 40 } - penalty;
             }
         }
         if self.pinyin.contains(text) {
@@ -312,11 +323,11 @@ mod tests {
     #[test]
     fn pinyin_by_initials_syllables_or_both() {
         for query in ["wx", "wei", "weix", "weixin", "wxin", "wei xin"] {
-            assert_eq!(score(query, "微信"), 50, "{query}");
+            assert_eq!(score(query, "微信"), 72, "{query}");
         }
         assert_eq!(score("xin", "微信"), 40);
         assert_eq!(score("ixin", "微信"), 20);
-        assert_eq!(score("网易 音乐", "网易云音乐"), 50);
+        assert_eq!(score("网易 音乐", "网易云音乐"), 72);
     }
 
     #[test]
@@ -331,6 +342,11 @@ mod tests {
         ] {
             assert!(score(query, name) >= 37, "{query} {name}");
         }
+        // ü is typed as v.
+        assert_eq!(score("lvxing", "旅行"), 72);
+        assert_eq!(score("zhanlue", "战略版"), 72);
+        assert_eq!(score("zhanlve", "战略版"), 69);
+        assert_eq!(score("ongnv", "公主与龙女"), 20);
         // The usual reading still works, and wins.
         assert!(score("yinle", "QQ音乐") > score("yinyue", "QQ音乐"));
     }
@@ -349,6 +365,7 @@ mod tests {
             assert_eq!(rank(query, "年终报告.docx"), Some(6), "{query}");
         }
         assert_eq!(rank("yinyue", "我的音乐.txt"), Some(6));
+        assert_eq!(rank("lvxing", "旅行 2025"), Some(5));
         // One letter fits too much, and English names have no initials here.
         assert_eq!(rank("b", "报告.docx"), None);
         assert_eq!(rank("mr", "my report.txt"), None);
@@ -365,12 +382,12 @@ mod tests {
             "visual code",
             "v s c",
         ] {
-            assert_eq!(score(query, "Visual Studio Code"), 50, "{query}");
+            assert_eq!(score(query, "Visual Studio Code"), 72, "{query}");
         }
         assert_eq!(score("ppt", "PowerPoint"), 0);
-        assert_eq!(score("gh", "GitHub Desktop"), 50);
-        assert_eq!(score("7z", "7-Zip File Manager"), 50);
-        assert_eq!(score("vp", "VLCPlayer"), 50);
+        assert_eq!(score("gh", "GitHub Desktop"), 72);
+        assert_eq!(score("7z", "7-Zip File Manager"), 72);
+        assert_eq!(score("vp", "VLCPlayer"), 72);
         assert_eq!(score("ps", "Adobe Photoshop"), 0);
         // Words keep their order, and letters inside a word are no initials.
         assert_eq!(score("code vs", "Visual Studio Code"), 0);
@@ -382,18 +399,58 @@ mod tests {
         let score = |query: &str, name: &str, program: &str| {
             AppKeys::new(name, program).score(&Query::new(query))
         };
-        assert_eq!(score("CMD", "命令提示符", "cmd"), 65);
+        assert_eq!(score("CMD", "命令提示符", "cmd"), 75);
         assert_eq!(score("calc", "计算器", "WindowsCalculator"), 30);
         assert_eq!(score("notepad", "记事本", "WindowsNotepad"), 30);
-        assert_eq!(score("wechat", "微信", "WeChat"), 65);
+        assert_eq!(score("wechat", "微信", "WeChat"), 75);
         assert_eq!(score("music", "QQ音乐", "QQMusic"), 30);
-        assert_eq!(score("winword", "Word", "WINWORD"), 65);
+        assert_eq!(score("winword", "Word", "WINWORD"), 75);
         // Not from the middle of a word, not by one letter, and a fitting
         // name counts for more.
         assert_eq!(score("pad", "记事本", "WindowsNotepad"), 0);
         assert_eq!(score("c", "计算器", "WindowsCalculator"), 0);
         assert_eq!(score("note", "Notes", "WindowsNotepad"), 80);
         assert_eq!(score("x", "Y", ""), 0);
+    }
+
+    #[test]
+    fn the_app_that_is_meant_comes_first() {
+        // Of (name, program), the best match and the first in the alphabet.
+        let first = |query: &str, apps: &[(&'static str, &str)]| {
+            let query = Query::new(query);
+            let scored = apps.iter().map(|&(name, program)| {
+                let score = AppKeys::new(name, program).score(&query);
+                (std::cmp::Reverse(score), name)
+            });
+            scored.min().unwrap().1
+        };
+        // The build tools alone have six shortcuts "… for VS 2022".
+        let vs = [
+            ("Developer Command Prompt for VS 2022", ""),
+            ("x64 Native Tools Command Prompt for VS 2022", ""),
+            ("Visual Studio Code", "Code"),
+        ];
+        assert_eq!(first("vs", &vs), "Visual Studio Code");
+        let cmd = [("Git CMD", "git-cmd"), ("命令提示符", "cmd")];
+        assert_eq!(first("cmd", &cmd), "命令提示符");
+        let photos = [("Adobe Photoshop 2025", "Photoshop"), ("照片", "Photos")];
+        assert_eq!(first("photos", &photos), "照片");
+        let inside = [
+            ("Git Bash", "git-bash"),
+            ("Paint", "Paint"),
+            ("Android Studio", "studio64"),
+            ("Adobe Illustrator 2025", "Illustrator"),
+        ];
+        assert_eq!(first("as", &inside), "Android Studio");
+        assert_eq!(first("ai", &inside), "Adobe Illustrator 2025");
+        // A word of the name still beats initials further back.
+        let chrome = [("Google Chrome", "chrome"), ("Edge", "msedge")];
+        assert_eq!(first("chrome", &chrome), "Google Chrome");
+        let wps = [
+            ("WPS Office", "ksolaunch"),
+            ("Windows PowerShell", "powershell"),
+        ];
+        assert_eq!(first("wps", &wps), "WPS Office");
     }
 
     #[test]
