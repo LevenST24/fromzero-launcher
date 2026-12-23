@@ -260,8 +260,9 @@ fn read_shortcuts(_files: &[PathBuf]) -> Result<Vec<Shortcut>, String> {
     Ok(Vec::new())
 }
 
+const PROGRAMS: &str = "Microsoft\\Windows\\Start Menu\\Programs";
+
 pub fn scan_start_menu(app_handle: &AppHandle) -> Result<Vec<AppItem>, String> {
-    const PROGRAMS: &str = "Microsoft\\Windows\\Start Menu\\Programs";
     let common = std::env::var_os("ProgramData").unwrap_or_else(|| "C:\\ProgramData".into());
     let mut roots = vec![PathBuf::from(common).join(PROGRAMS)];
     if let Some(user) = std::env::var_os("APPDATA") {
@@ -316,6 +317,20 @@ pub fn scan_start_menu(app_handle: &AppHandle) -> Result<Vec<AppItem>, String> {
     Ok(apps)
 }
 
+/// The programs that the shortcuts among `apps` stand for. One on the desktop that
+/// has its program do something, such as start a game in an emulator, does not.
+fn listed_programs(apps: &[AppItem]) -> HashSet<String> {
+    let only_uses = |app: &AppItem| {
+        app.program.is_empty()
+            && app.target.to_lowercase().ends_with(".exe")
+            && !app.path.contains(PROGRAMS)
+    };
+    apps.iter()
+        .filter(|app| !only_uses(app))
+        .map(|app| app.target.to_lowercase())
+        .collect()
+}
+
 /// The games that the stores' own shortcuts among `apps` open.
 fn shortcut_games(apps: &[AppItem]) -> HashSet<String> {
     apps.iter()
@@ -360,7 +375,7 @@ fn add_games(
 /// After a new look at the Start Menu alone: the games and portable programs
 /// found before, unless the Start Menu has them now.
 pub fn keep_libraries(apps: &mut Vec<AppItem>, previous: &[AppItem]) {
-    let known: HashSet<String> = apps.iter().map(|a| a.target.to_lowercase()).collect();
+    let known = listed_programs(apps);
     let with_shortcut = shortcut_games(apps);
     apps.extend(
         previous
@@ -1002,7 +1017,7 @@ pub fn scan_libraries(app_handle: &AppHandle, apps: &mut Vec<AppItem>, previous:
 
     // Seed dedup with Start Menu targets so a game already pinned there isn't
     // duplicated by the drive walk.
-    let mut seen: HashSet<String> = apps.iter().map(|a| a.target.to_lowercase()).collect();
+    let mut seen = listed_programs(apps);
     add_games(apps, libraries::installed(), &mut seen, &icons_dir);
     let mut state = ScanState::new(&icons_dir, seen);
 
@@ -1519,6 +1534,35 @@ mod tests {
             .map(|app| app.name)
             .collect();
         assert_eq!(names, ["menu app.lnk", "menu game.url", "only here.lnk"]);
+    }
+
+    #[test]
+    fn a_game_on_the_desktop_does_not_hide_its_emulator() {
+        let emulator = "D:\\Yuzu\\yuzu.exe";
+        let names = |path: &str, arguments: &str| {
+            let shortcut = Shortcut {
+                name: "Zelda".into(),
+                path: path.into(),
+                target: emulator.into(),
+                arguments: arguments.into(),
+            };
+            let mut apps = shortcut_apps(vec![shortcut], Path::new(""));
+            let mut state = ScanState::new(Path::new(""), listed_programs(&apps));
+            state.push_app("Yuzu".into(), Path::new(emulator));
+            let menu = apps.clone();
+            state.add_to(&mut apps, &[]);
+            // Nor when only the shortcuts are read again.
+            let mut again = menu;
+            keep_libraries(&mut again, &apps);
+            assert_eq!(again, apps);
+            apps.into_iter().map(|a| a.name).collect::<Vec<_>>()
+        };
+        let desktop = "C:\\Users\\me\\Desktop\\Zelda.lnk";
+        let menu = format!("C:\\ProgramData\\{PROGRAMS}\\Zelda.lnk");
+        assert_eq!(names(desktop, "-f -g D:\\zelda.nsp"), ["Zelda", "Yuzu"]);
+        assert_eq!(names(desktop, ""), ["Zelda"]);
+        // An installed program, started as its maker wants.
+        assert_eq!(names(&menu, "/start"), ["Zelda"]);
     }
 
     #[test]
