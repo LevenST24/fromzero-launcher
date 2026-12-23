@@ -62,13 +62,9 @@ fn format_listing(
             out.push_str(&format!("{} {}  ({})\n", icon, name, format_size(*size)));
         }
     }
-    if total > entries.len() || !total_is_exact {
-        let more = total.saturating_sub(entries.len());
-        if more > 0 {
-            out.push_str(&format!("\n… 另有 {} 项未显示", more));
-        } else if !total_is_exact {
-            out.push_str("\n… 条目过多，仅展示部分");
-        }
+    if total > entries.len() {
+        let more = total - entries.len();
+        out.push_str(&format!("\n… 另有 {} 项未显示", more));
     }
     out.trim_end().to_string()
 }
@@ -182,6 +178,12 @@ struct Scan {
     entries: Vec<(bool, String, u64)>,
     total: usize,
     complete: bool,
+    /// It ends in the middle, like one that was not downloaded to the end.
+    cut: bool,
+    /// Only one part of an archive in several files.
+    part: bool,
+    /// Where the last header of a RAR starts.
+    header_at: u64,
 }
 
 impl Scan {
@@ -191,6 +193,9 @@ impl Scan {
             entries: Vec::new(),
             total: 0,
             complete: true,
+            cut: false,
+            part: false,
+            header_at: 0,
         }
     }
 
@@ -200,6 +205,22 @@ impl Scan {
             let name = name.replace('\\', "/").trim_end_matches('/').to_string();
             self.entries.push((is_dir, name, size));
         }
+    }
+
+    /// The listing, and why there is more than that if there is.
+    fn text(mut self, label: &str, archive_bytes: u64) -> String {
+        let rest = if self.cut {
+            "… 文件不完整，后面的内容读不到"
+        } else if self.part {
+            "… 这是分卷，其余内容在别的分卷里"
+        } else if !self.complete && self.total == self.entries.len() {
+            "… 条目过多，仅展示部分"
+        } else {
+            ""
+        };
+        self.complete &= !self.cut && !self.part;
+        let text = self.listing(label, archive_bytes) + "\n\n" + rest;
+        text.trim_end().to_string()
     }
 
     /// False once the time is up; what follows stays uncounted.
@@ -228,12 +249,14 @@ pub fn preview_tar(path: &Path) -> Result<String, String> {
     let file = std::fs::File::open(path).map_err(|e| read_error(&e, GONE))?;
     let size = file.metadata().map_or(0, |m| m.len());
     let scan = scan_tar(BufReader::new(file), |file, n, _| {
+        // It can also go to where the file has long ended.
         file.seek_relative(n as i64).is_ok()
+            && std::io::Seek::stream_position(file).is_ok_and(|at| at <= size)
     });
     if scan.total == 0 {
         return Err(DAMAGED.to_string());
     }
-    Ok(scan.listing("TAR 压缩包", size))
+    Ok(scan.text("TAR 压缩包", size))
 }
 
 /// .tar.gz / .tgz list like a .tar; any other .gz is one packed file.
@@ -256,11 +279,11 @@ pub fn list_tar_gz_or_hint(path: &Path, size: u64) -> String {
     if scan.total == 0 {
         return preview_gzip_hint(path, size);
     }
-    scan.listing("TAR.GZ 压缩包", size)
+    scan.text("TAR.GZ 压缩包", size)
 }
 
 /// Walk the headers of a tar. `skip` steps over that many bytes, and may stop
-/// early when the time is up.
+/// early when the time is up. False if there are not so many.
 fn scan_tar<R: Read>(mut tar: R, skip: impl Fn(&mut R, u64, Instant) -> bool) -> Scan {
     /// Room for the longest path and then some; larger notes are skipped.
     const MAX_NOTE: u64 = 64 * 1024;
@@ -270,8 +293,18 @@ fn scan_tar<R: Read>(mut tar: R, skip: impl Fn(&mut R, u64, Instant) -> bool) ->
     let (mut long_name, mut long_size) = (None, None);
 
     while scan.go_on() {
+        let mut start = Vec::with_capacity(header.len());
+        let read = tar.by_ref().take(512).read_to_end(&mut start);
+        match (read, start.try_into()) {
+            (Ok(_), Ok(whole)) => header = whole,
+            // Some just end, but not within a header.
+            (read, _) => {
+                scan.cut = !matches!(read, Ok(0));
+                break;
+            }
+        }
         // Anything but a header, an end marker (zeros) included, ends the list.
-        if tar.read_exact(&mut header).is_err() || !is_tar_header(&header) {
+        if !is_tar_header(&header) {
             break;
         }
         let size = long_size
@@ -283,6 +316,7 @@ fn scan_tar<R: Read>(mut tar: R, skip: impl Fn(&mut R, u64, Instant) -> bool) ->
             kind @ (b'L' | b'x') if size <= MAX_NOTE => {
                 let mut note = vec![0; (size + padding) as usize];
                 if tar.read_exact(&mut note).is_err() {
+                    scan.cut = true;
                     break;
                 }
                 note.truncate(size as usize);
@@ -318,6 +352,7 @@ fn scan_tar<R: Read>(mut tar: R, skip: impl Fn(&mut R, u64, Instant) -> bool) ->
             }
         }
         if !skip(&mut tar, size.saturating_add(padding), scan.until) {
+            scan.cut = true;
             break;
         }
     }
@@ -382,9 +417,11 @@ pub fn preview_rar(path: &Path) -> Result<String, String> {
         }
         _ => return Err(DAMAGED.to_string()),
     };
+    // Old ones just end, but not within a header or before a file does.
+    scan.cut = matches!(found, Err(RarStop::End)) && scan.header_at != size;
     match found {
         // A damaged end still leaves the names before it.
-        Ok(()) | Err(RarStop::End) => Ok(scan.listing("RAR 压缩包", size)),
+        Ok(()) | Err(RarStop::End) => Ok(scan.text("RAR 压缩包", size)),
         Err(RarStop::Locked) => Err("这个 RAR 的文件名也加密了，要输入密码才能看到".to_string()),
     }
 }
@@ -407,6 +444,7 @@ fn scan_rar4(rar: &mut BufReader<std::fs::File>, scan: &mut Scan) -> Result<(), 
     const FILE: u8 = 0x74;
     const END: u8 = 0x7B;
     while scan.go_on() {
+        scan.header_at = std::io::Seek::stream_position(rar)?;
         // Checksum, kind, flags, size of this header.
         let mut start = [0; 7];
         rar.read_exact(&mut start)?;
@@ -425,6 +463,7 @@ fn scan_rar4(rar: &mut BufReader<std::fs::File>, scan: &mut Scan) -> Result<(), 
         };
         match start[2] {
             MAIN if flags & 0x80 != 0 => return Err(RarStop::Locked),
+            MAIN => scan.part = flags & 1 != 0,
             END => break,
             FILE => {
                 let (mut size, mut name_at) = (number(4, 4).ok_or(RarStop::End)?, 25);
@@ -486,15 +525,17 @@ fn rar4_name(field: &[u8], flags: u16) -> String {
 }
 
 fn scan_rar5(rar: &mut BufReader<std::fs::File>, scan: &mut Scan) -> Result<(), RarStop> {
+    const MAIN: u64 = 1;
     const FILE: u64 = 2;
     const ENCRYPTED: u64 = 4;
     const END: u64 = 5;
     const MAX_HEADER: u64 = 2 * 1024 * 1024;
     while scan.go_on() {
+        scan.header_at = std::io::Seek::stream_position(rar)?;
         rar.seek_relative(4)?; // checksum
         let len = rar_number(rar)?;
         if len > MAX_HEADER {
-            break;
+            return Err(RarStop::End);
         }
         let mut header = vec![0; len as usize];
         rar.read_exact(&mut header)?;
@@ -511,6 +552,7 @@ fn scan_rar5(rar: &mut BufReader<std::fs::File>, scan: &mut Scan) -> Result<(), 
         };
         match kind {
             ENCRYPTED => return Err(RarStop::Locked),
+            MAIN => scan.part = rar_number(&mut header)? & 1 != 0,
             END => break,
             FILE => {
                 let about = rar_number(&mut header)?;
@@ -741,6 +783,49 @@ mod tests {
         .concat();
         let error = preview_of("rar4-locked", preview_rar, &locked).unwrap_err();
         assert!(error.contains("密码"), "{error}");
+    }
+
+    #[test]
+    fn archives_that_go_on_say_so() {
+        let half = "文件不完整";
+        // 5 files of one block, each behind its header, then the end marker.
+        let mut tar: Vec<u8> = (0..5)
+            .flat_map(|i| tar_entry(format!("{i}.txt").as_bytes(), b'0', b"text"))
+            .collect();
+        tar.resize(tar.len() + 1024, 0);
+        let text = preview_of("tar-whole", preview_tar, &tar).unwrap();
+        assert!(text.contains("共 5 项") && !text.contains(half), "{text}");
+        // Within a header, and within a file.
+        for (cut, files) in [(3 * 1024 + 100, 3), (4 * 1024 + 700, 5)] {
+            let text = preview_of("tar-half", preview_tar, &tar[..cut]).unwrap();
+            assert!(text.contains(&format!("至少 {files} 项")), "{text}");
+            assert!(text.contains(half), "{text}");
+        }
+
+        let magic = b"Rar!\x1a\x07\x00";
+        let rar = |part: u16| {
+            let main = rar4_block(0x73, part, &[0; 6]);
+            let file = rar4_file(0, b"a.txt", &[7; 100], 100);
+            [&magic[..], &main, &file, &file].concat()
+        };
+        let text = |rar: &[u8]| preview_of("rar4-half", preview_rar, rar).unwrap();
+        // Old ones have no end marker.
+        let whole = text(&rar(0));
+        assert!(
+            whole.contains("共 2 项") && !whole.contains(half),
+            "{whole}"
+        );
+        let len = rar(0).len();
+        for (cut, files) in [(len - 1, 2), (len - 110, 1)] {
+            let text = text(&rar(0)[..cut]);
+            assert!(text.contains(&format!("至少 {files} 项")), "{text}");
+            assert!(text.contains(half), "{text}");
+        }
+        let part = text(&rar(1));
+        assert!(
+            part.contains("至少 2 项") && part.contains("分卷"),
+            "{part}"
+        );
     }
 
     #[test]
