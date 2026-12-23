@@ -90,6 +90,13 @@ function bindCoreUiEvents() {
     clearHomeSelection();
   });
   window.addEventListener("pagehide", cancelSearch);
+  // The browser's own menu (back, reload, print) is only of use where there
+  // is text to copy or paste.
+  window.addEventListener("contextmenu", (event) => {
+    const field = event.target instanceof Element &&
+      event.target.closest('input[type="text"], .preview-content');
+    if (!field) event.preventDefault();
+  });
   window.addEventListener("focus", resumeSearch);
 
   // The mouse takes over from the keyboard highlight on the home page.

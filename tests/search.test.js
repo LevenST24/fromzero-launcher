@@ -115,6 +115,18 @@ test("apps are selectable before disk I/O; late files preserve selection and DOM
   assert.equal((await calls("launch_app"))[0].path, "微信助手.lnk");
 });
 
+test("the browser menu only opens where there is text to copy or paste", async (t) => {
+  const { page, input } = await launcher(t);
+  const opens = (selector) => page.evaluate((selector) =>
+    document.querySelector(selector).dispatchEvent(
+      new MouseEvent("contextmenu", { bubbles: true, cancelable: true }),
+    ), selector);
+  await input.fill("wx");
+  assert.equal(await opens(".result-item"), false);
+  assert.equal(await opens(".footer"), false);
+  assert.equal(await opens("#search-input"), true);
+});
+
 test("Enter on a matching app bypasses the inline scan", async (t) => {
   const { page, input, calls } = await launcher(t);
   await input.fill("wx");
