@@ -93,6 +93,28 @@ fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// WebView2 is a browser and has its keys: F5 reloads the page, Ctrl+P prints
+/// it, Ctrl+F opens a find bar. Copy, paste and undo keep working.
+#[cfg(target_os = "windows")]
+fn turn_off_browser_keys(window: &WebviewWindow) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings3;
+    use windows::core::Interface;
+    let _ = window.with_webview(|webview| {
+        // SAFETY: runs on the UI thread that owns the webview.
+        let result = unsafe {
+            webview
+                .controller()
+                .CoreWebView2()
+                .and_then(|w| w.Settings())
+                .and_then(|s| s.cast::<ICoreWebView2Settings3>())
+                .and_then(|s| s.SetAreBrowserAcceleratorKeysEnabled(false))
+        };
+        if let Err(e) = result {
+            eprintln!("[FromZero] Browser keys stay on: {e}");
+        }
+    });
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -301,6 +323,7 @@ pub fn run() {
             // on borderless windows).
             #[cfg(target_os = "windows")]
             {
+                turn_off_browser_keys(&window);
                 remove_dwm_border(&window);
                 exclude_from_capture(&window);
                 // The first glass; the page keeps it in step from then on.
