@@ -439,6 +439,15 @@ test("typing reaches the search box after a click and after the settings", async
   await page.getByText("Text of C:\\notes.txt").dblclick();
   assert.notEqual(await page.evaluate(() => getSelection().toString()), "");
   assert.equal(await typed("a"), "C:\\a");
+
+  // So do Backspace and paste.
+  const leave = () => input.evaluate((box) => box.blur());
+  await leave();
+  await page.keyboard.press("Backspace");
+  assert.equal(await input.inputValue(), "C:\\");
+  await leave();
+  await page.keyboard.press("Control+V");
+  assert.equal(await page.evaluate(() => document.activeElement.id), "search-input");
 });
 
 test("holding Enter does not confirm a system action", async (t) => {
@@ -810,6 +819,25 @@ test("Enter presses a button focused with Tab", async (t) => {
   assert.equal((await calls("launch_app"))[0].path, "1.lnk");
   await page.locator("#settings-toggle").press("Enter");
   assert.equal(await page.locator("#settings-overlay.active").count(), 1);
+});
+
+test("arrow keys after Tab take Enter along to what they highlight", async (t) => {
+  const { page, input, calls } = await launcher(t);
+  const focused = () => page.evaluate(() => document.activeElement.id);
+  await appList(page, 8);
+  await page.locator(".recent-card").nth(1).focus();
+  await page.keyboard.press("ArrowRight");
+  assert.deepEqual(await page.locator(".recent-card.selected .recent-name").allTextContents(), ["App2"]);
+  assert.equal(await focused(), "search-input");
+  await page.keyboard.press("Enter");
+  assert.deepEqual((await calls("launch_app")).map((c) => c.path), ["2.lnk"]);
+
+  await input.fill("wx");
+  await page.locator("#settings-toggle").focus();
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Enter");
+  assert.deepEqual((await calls("launch_app")).map((c) => c.path), ["2.lnk", "微信助手.lnk"]);
+  assert.equal(await page.locator("#settings-overlay.active").count(), 0);
 });
 
 test("footer hints follow the selection", async (t) => {

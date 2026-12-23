@@ -219,6 +219,13 @@ async function loadApps() {
   }
 }
 
+// The arrow keys go on from the card that Tab had reached.
+function highlightCard(button) {
+  const index = [...(recentGrid?.children ?? [])].indexOf(button);
+  clearHomeSelection();
+  for (let i = 0; i <= index; i++) handleHomeKey("ArrowRight");
+}
+
 async function handleGlobalKeys(e) {
   if (state.isComposing || e.isComposing) {
     return;
@@ -231,12 +238,17 @@ async function handleGlobalKeys(e) {
   // Typing always searches, also after a click into the preview or with Tab on
   // a button. The key itself lands in the box, as the focus moves before that.
   const button = e.target instanceof HTMLButtonElement;
-  if (
-    e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey &&
-    !(button && e.key === " ")
-  ) {
-    searchInput?.focus();
-  }
+  const plain = !e.ctrlKey && !e.altKey && !e.metaKey;
+  const edits = plain
+    ? e.key.length === 1
+      ? !(button && e.key === " ")
+      : e.key === "Backspace" || e.key === "Delete"
+    : e.ctrlKey && !e.altKey && e.key.toLowerCase() === "v";
+  // So do the arrow keys on a button: Enter would press that button instead of
+  // opening what they highlight.
+  const leaves = button && plain && e.key.startsWith("Arrow");
+  if (edits || leaves) searchInput?.focus();
+  if (leaves) highlightCard(e.target);
   // Enter on a focused button (reached with Tab) presses that button.
   if (e.key === "Enter" && button) return;
   if (isHome() && !e.shiftKey && !e.ctrlKey && !e.altKey) {
