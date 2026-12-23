@@ -9,7 +9,7 @@ use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// A search waits until the folders down to this depth have been read, since
 /// that is where most files are.
@@ -162,8 +162,12 @@ impl Walk {
             return (Vec::new(), true);
         }
         let started = Instant::now();
-        // Rank and place in the folders read so far.
-        let mut hits: Vec<(u8, bool, String, usize, usize)> = Vec::new();
+        // Of names that fit equally well, folders first, then what was changed
+        // last: of 300 screenshots, the one just taken. The numbers at the end
+        // are the place in the folders read so far.
+        use std::cmp::Reverse;
+        type Hit = (u8, bool, Reverse<Option<SystemTime>>, String, usize, usize);
+        let mut hits: Vec<Hit> = Vec::new();
         let mut folders: Vec<Arc<Folder>> = Vec::new();
         let complete = loop {
             let seen = folders.len();
@@ -190,7 +194,8 @@ impl Walk {
                 for (i, entry) in folder.entries.iter().enumerate() {
                     let is_dir = entry.metadata.is_dir();
                     if let Some(rank) = query.rank(&entry.name, is_dir) {
-                        hits.push((rank, !is_dir, entry.name.to_lowercase(), at, i));
+                        let changed = Reverse(entry.metadata.modified().ok());
+                        hits.push((rank, !is_dir, changed, entry.name.to_lowercase(), at, i));
                     }
                 }
             }
@@ -207,7 +212,7 @@ impl Walk {
             }
         };
         hits.sort_unstable();
-        let found = hits.into_iter().take(most).map(|(_, _, _, at, i)| {
+        let found = hits.into_iter().take(most).map(|(.., at, i)| {
             let entry = &folders[at].entries[i];
             Found {
                 name: entry.name.to_string(),
@@ -233,7 +238,20 @@ mod tests {
                 std::fs::create_dir_all(path.parent().unwrap()).unwrap();
                 std::fs::write(path, b"x").unwrap();
             }
-            Self(dir)
+            let tree = Self(dir);
+            for file in files {
+                tree.changed(file, 0);
+            }
+            tree
+        }
+
+        /// Dates the last change of a file.
+        fn changed(&self, file: &str, day: u64) {
+            let time = SystemTime::UNIX_EPOCH + Duration::from_secs(86400 * (20_000 + day));
+            let file = std::fs::File::options()
+                .append(true)
+                .open(self.0.join(file));
+            file.unwrap().set_modified(time).unwrap();
         }
 
         fn walk(&self) -> Arc<Walk> {
@@ -310,6 +328,49 @@ mod tests {
                 "old_xreport0.txt"
             ]
         );
+    }
+
+    #[test]
+    fn of_equally_good_names_the_last_changed_comes_first() {
+        let shots: Vec<_> = (0..60)
+            .map(|day| {
+                format!(
+                    "屏幕截图/屏幕截图 2025-{:02}-{:02}.png",
+                    day / 28 + 1,
+                    day % 28 + 1
+                )
+            })
+            .collect();
+        let photos: Vec<_> = (0..60).map(|i| format!("DCIM/IMG_{i:04}.jpg")).collect();
+        let mut files: Vec<_> = shots.iter().chain(&photos).map(String::as_str).collect();
+        files.extend([
+            "合同.docx",
+            "合同 旧版.docx",
+            "旧项目/main.py",
+            "a/b/新项目/main.py",
+        ]);
+        let tree = Tree::new("last", &files);
+        for (day, file) in (1..).zip(&shots).chain((1..).zip(&photos)) {
+            tree.changed(file, day);
+        }
+        tree.changed("合同 旧版.docx", 90);
+        tree.changed("a/b/新项目/main.py", 90);
+        let walk = tree.walk();
+        // The folder, then the newest.
+        let found = names(&walk, "屏幕截图");
+        assert_eq!(
+            found[..3],
+            [
+                "屏幕截图",
+                "屏幕截图 2025-03-04.png",
+                "屏幕截图 2025-03-03.png"
+            ]
+        );
+        assert_eq!(names(&walk, "img")[0], "IMG_0059.jpg");
+        // The exact name still wins over a newer file.
+        assert_eq!(names(&walk, "合同"), ["合同.docx", "合同 旧版.docx"]);
+        let (found, _) = walk.search("main", 30, true, || false);
+        assert_eq!(found[0].path, tree.0.join("a/b/新项目/main.py"));
     }
 
     #[test]
