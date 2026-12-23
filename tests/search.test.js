@@ -665,6 +665,13 @@ test("a delayed startup cache cannot overwrite the refreshed app list", async (t
   assert.equal((await calls("launch_app"))[0].path, "Draw.exe");
 });
 
+test("the home page says that apps are still loading, not that there are none", async (t) => {
+  const { page } = await launcher(t, { delayScan: true });
+  assert.equal(await page.locator(".recent-empty").textContent(), "正在加载应用…");
+  await page.evaluate(() => finishScan([]));
+  await page.locator(".recent-empty").filter({ hasText: "无可用应用" }).waitFor();
+});
+
 test("clear the search while files are loading without restoring results", async (t) => {
   const { input, page, calls, resolve, titles } = await launcher(t);
   await input.fill("wx");

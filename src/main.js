@@ -173,6 +173,7 @@ function bindCoreUiEvents() {
 
 function setApps(apps) {
   state.appItems = apps;
+  state.appsLoaded = true;
   state.appsByPath = new Map(apps.map((app) => [app.path, app]));
   renderRecentApps();
   refreshAppSearch();
@@ -244,6 +245,8 @@ async function loadApps() {
     console.log(`[FromZero] Loaded ${state.appItems.length} apps`);
   } catch (error) {
     console.error("[FromZero] Scan error:", error);
+    state.appsLoaded = true;
+    renderRecentApps();
     if (footerStatus)
       footerStatus.textContent = `${APP_VERSION} · 应用列表加载失败，请退出后重新打开`;
   }
