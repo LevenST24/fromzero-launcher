@@ -49,8 +49,8 @@ pub fn open(target: &str, directory: Option<&Path>) -> Result<()> {
 
     crate::environment::follow();
     let _com = ComApartment::enter();
-    let target = wide(Path::new(target));
-    let directory = directory.map(wide);
+    let target = wide(&within_reach(Path::new(target)));
+    let directory = directory.map(|folder| wide(&within_reach(folder)));
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
         // This thread has no message loop and may end right after.
@@ -74,6 +74,7 @@ pub fn open(target: &str, directory: Option<&Path>) -> Result<()> {
 pub fn show_in_folder(item: &Path) -> Result<()> {
     use windows::Win32::UI::Shell::{SHOpenFolderAndSelectItems, SHParseDisplayName};
 
+    let item = &within_reach(item);
     let _com = ComApartment::enter();
     let name = wide(item);
     let mut id = std::ptr::null_mut();
@@ -84,6 +85,34 @@ pub fn show_in_folder(item: &Path) -> Result<()> {
         CoTaskMemFree(Some(id.cast()));
         result
     }
+}
+
+/// The path as programs can take it. Most of them, and the shell's own functions,
+/// know only paths of less than 260 characters. Then the folders above go by
+/// their short names, as "DOCUME~1", which only some drives have. The file keeps
+/// its own, whose ending decides what opens it.
+fn within_reach(path: &Path) -> std::path::PathBuf {
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+
+    let whole = || path.to_path_buf();
+    // Not for addresses.
+    let is_file = path.as_os_str().as_encoded_bytes().get(1..3) == Some(b":\\");
+    if wide(path).len() <= MAX_PATH || !is_file {
+        return whole();
+    }
+    let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
+        return whole();
+    };
+    let long = wide(&Path::new(r"\\?\").join(folder));
+    let mut short = vec![0; long.len()];
+    // SAFETY: `long` ends with a zero, and the binding passes the real length
+    // of `short`.
+    let len = unsafe { GetShortPathNameW(PCWSTR(long.as_ptr()), Some(&mut short)) } as usize;
+    let Some(short) = short.get(..len).and_then(|s| s.strip_prefix(&long[..4])) else {
+        return whole();
+    };
+    std::path::PathBuf::from(std::ffi::OsString::from_wide(short)).join(name)
 }
 
 /// Yields CPU, disk and memory to everything else until dropped.
@@ -558,6 +587,39 @@ mod tests {
         });
         let _ = std::fs::remove_dir_all(&dir);
         assert!(found);
+    }
+
+    #[test]
+    fn files_below_long_folder_names_open() {
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let dir = temp.join(format!("fz long {}", std::process::id()));
+        let folder = dir.join("项目资料".repeat(30)).join("文件夹".repeat(40));
+        std::fs::create_dir_all(&folder).unwrap();
+        let script = folder.join("在这里 写.cmd");
+        std::fs::write(&script, "@echo off\r\necho done> ran.txt\r\n").unwrap();
+        let path = crate::commands::clean_path_str(script.to_string_lossy().into_owned());
+        let short = within_reach(Path::new(&path));
+        assert!(wide(Path::new(&path)).len() > MAX_PATH);
+        assert!(
+            short.is_file() && short.ends_with("在这里 写.cmd"),
+            "{short:?}"
+        );
+        // Some drives have no short names.
+        if wide(&short).len() <= MAX_PATH {
+            open(&path, Path::new(&path).parent()).unwrap();
+            let ran = folder.join("ran.txt");
+            let found = (0..100).any(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                ran.is_file()
+            });
+            assert!(found);
+        } else {
+            println!("no short names on this drive");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        // Everything else stays as it is.
+        let address = format!("https://example.com/?q={}", "a".repeat(300));
+        assert_eq!(within_reach(Path::new(&address)), Path::new(&address));
     }
 
     #[test]
