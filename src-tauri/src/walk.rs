@@ -2,11 +2,11 @@
 //! open, nearest first, by a thread of their own; every search looks through
 //! what has been read so far, so typing on does not start over.
 
-use crate::commands::{is_link, visible_entry, IGNORED_DIRS};
+use crate::commands::{clean_path_str, is_link, visible_entry, IGNORED_DIRS};
 use crate::matching::FileQuery;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs::Metadata;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -41,6 +41,11 @@ pub struct Found {
     pub metadata: Metadata,
 }
 
+/// The same for every way to write a path; Windows ignores the case.
+fn key(path: &Path) -> PathBuf {
+    path.to_string_lossy().to_lowercase().into()
+}
+
 #[derive(Default)]
 struct Shared {
     read: Mutex<Read>,
@@ -56,7 +61,21 @@ impl Shared {
     fn walk(&self, roots: Vec<PathBuf>, time: Duration) {
         let started = Instant::now();
         let mut left = MOST_ENTRIES;
-        let mut queue: VecDeque<_> = roots.into_iter().map(|root| (root, 0)).collect();
+        // Many people have moved Documents or Downloads to another drive, which
+        // is searched as well: each file is to be found once. Also if a
+        // junction leads there.
+        let mut started_from = HashSet::new();
+        let mut queue = VecDeque::new();
+        for root in roots {
+            let real = match root.canonicalize() {
+                Ok(real) => clean_path_str(real.to_string_lossy().into_owned()).into(),
+                Err(_) => root.clone(),
+            };
+            if started_from.insert(key(&real)) {
+                started_from.insert(key(&root));
+                queue.push_back((root, 0));
+            }
+        }
         while let Some((path, depth)) = queue.pop_front() {
             if self.stop.load(Ordering::Relaxed) {
                 break;
@@ -86,7 +105,10 @@ impl Shared {
                     continue;
                 }
                 if metadata.is_dir() {
-                    queue.push_back((entry.path(), depth + 1));
+                    let path = entry.path();
+                    if !started_from.contains(&key(&path)) {
+                        queue.push_back((path, depth + 1));
+                    }
                 }
                 entries.push(Entry {
                     name: name.into(),
@@ -252,6 +274,17 @@ mod tests {
         std::fs::write(tree.0.join("match2.txt"), b"x").unwrap();
         assert_eq!(names(&walk, "match"), ["Match.txt"]);
         assert_eq!(names(&tree.walk(), "match"), ["Match.txt", "match2.txt"]);
+    }
+
+    #[test]
+    fn a_folder_that_is_searched_anyway_is_not_searched_again_on_its_drive() {
+        let tree = Tree::new("moved", &["Documents/a/report.txt", "x/report.txt"]);
+        let documents = tree.0.join("Documents");
+        let roots = vec![documents.clone(), tree.0.clone(), documents];
+        let walk = Walk::start(roots, Duration::from_secs(60));
+        assert_eq!(names(&walk, "report"), ["report.txt", "report.txt"]);
+        // The folder itself is still there to be found.
+        assert_eq!(names(&walk, "documents"), ["Documents"]);
     }
 
     #[test]

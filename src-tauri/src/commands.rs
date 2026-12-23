@@ -852,7 +852,7 @@ fn is_safe_path(path: &std::path::Path) -> bool {
     true
 }
 
-fn clean_path_str(path: String) -> String {
+pub fn clean_path_str(path: String) -> String {
     if let Some(stripped) = path.strip_prefix(r"\\?\") {
         stripped.to_string()
     } else {
