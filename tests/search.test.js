@@ -1525,6 +1525,33 @@ test("settings that cannot be applied stay open and say why", async (t) => {
   assert.deepEqual(await calls("hide"), []);
 });
 
+test("extra folders can be pasted as Explorer copies them", async (t) => {
+  const { page, calls } = await launcher(t);
+  for (const [typed, folders] of [
+    ["D:\\Tools; E:\\Games", ["D:\\Tools", "E:\\Games"]],
+    ['"D:\\My Tools"', ["D:\\My Tools"]],
+    ['"D:\\Tools" "E:\\Games"', ["D:\\Tools", "E:\\Games"]],
+    ["D:\\Tools；E:\\甲；乙", ["D:\\Tools", "E:\\甲；乙"]],
+  ]) {
+    await page.locator("#settings-toggle").click();
+    await page.locator("#custom-dirs-input").fill(typed);
+    await page.locator("#settings-save").click();
+    assert.deepEqual((await calls("update_settings")).at(-1).settings.custom_app_dirs, folders);
+  }
+});
+
+test("Tab never leaves the settings for the launcher behind them", async (t) => {
+  const { page } = await launcher(t);
+  await page.locator("#settings-toggle").click();
+  for (const tab of ["general", "glass", "layout"]) {
+    await page.locator(`#tab-btn-${tab}`).click();
+    await page.keyboard.press("Shift+Tab");
+    assert.equal(await page.evaluate(() => document.activeElement.id), "settings-save");
+    await page.keyboard.press("Tab");
+    assert.equal(await page.evaluate(() => document.activeElement.id), `tab-btn-${tab}`);
+  }
+});
+
 test("saving changes nothing that was not changed", async (t) => {
   const { page, calls } = await launcher(t);
   const defaults = await page.evaluate(async () => {
