@@ -30,6 +30,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
+          shared-key: build # saved by windows-build.yml on main
+          save-if: false
 
       - run: npm ci
 

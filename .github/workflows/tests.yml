@@ -18,6 +18,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
+          # No other branch or tag could read what a pull request or a tag saves.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
 
