@@ -226,6 +226,49 @@ fn publish_apps(state: &AppState, apps: &[AppItem]) -> Arc<[AppItem]> {
     items
 }
 
+/// The apps opened before keep their place on the home page and in searches
+/// when their path has changed.
+fn follow_moved_apps(app: &AppHandle, state: &AppState, apps: &[AppItem]) {
+    let _guard = state
+        .settings_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut settings = settings::load_settings(app);
+    let usage = || state.usage.lock().unwrap_or_else(|e| e.into_inner());
+    let mut paths: Vec<_> = usage().paths().cloned().collect();
+    paths.extend(settings.recent_apps.iter().cloned());
+    // Not under the lock that searches wait for.
+    let moved: std::collections::HashMap<_, _> = paths
+        .into_iter()
+        .filter_map(|old| {
+            let new = indexer::moved_to(&old, apps)?.to_string();
+            Some((old, new))
+        })
+        .collect();
+    if moved.is_empty() {
+        return;
+    }
+    let mut usage = usage();
+    for (old, new) in &moved {
+        usage.rename(old, new, usage::now());
+    }
+    let saved = usage.save(app);
+    drop(usage);
+
+    let mut recent: Vec<String> = Vec::new();
+    for path in settings.recent_apps {
+        let path = moved.get(&path).cloned().unwrap_or(path);
+        if !recent.contains(&path) {
+            recent.push(path);
+        }
+    }
+    settings.recent_apps = recent;
+    if let Err(e) = saved.and(settings::save_settings(app, &settings)) {
+        eprintln!("[FromZero] Moved apps not saved: {e}");
+    }
+    let _ = app.emit("recent-apps", &settings.recent_apps);
+}
+
 /// On first run reuse the Start Menu already returned to the UI. A warm cache
 /// or a settings change needs a fresh Start Menu scan as well. `quiet` is for
 /// a refresh nobody waits for: it yields to everything else on the computer.
@@ -283,6 +326,7 @@ fn refresh_apps(app: AppHandle, menu: Option<Arc<[AppItem]>>, quiet: bool, libra
         }
         if changed {
             let items = publish_apps(&state, &apps);
+            follow_moved_apps(&app, &state, &apps);
             let _ = app.emit("apps-updated", &apps);
             indexer::remove_old_icons(&app, &apps);
             indexer::trigger_icon_extraction(app.clone(), items, menu.map_or(0, |m| m.len()));
