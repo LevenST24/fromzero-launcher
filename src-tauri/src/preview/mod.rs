@@ -139,6 +139,57 @@ fn preview_folder(
     ok("folder", items.join("\n"), 0, modified)
 }
 
+/// UTF-8, UTF-16 with a byte order mark (Notepad's "Unicode"), or else GBK,
+/// which older Chinese programs write. None if it is not text. `cut`: the file
+/// goes on after `bytes`, which may then end inside a character.
+fn decode_text(bytes: &[u8], cut: bool) -> Option<String> {
+    let utf16 = |unit: fn([u8; 2]) -> u16| {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|b| unit([b[0], b[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    };
+    match bytes {
+        [0xFF, 0xFE, ..] => return Some(utf16(u16::from_le_bytes)),
+        [0xFE, 0xFF, ..] => return Some(utf16(u16::from_be_bytes)),
+        _ => {}
+    }
+    if bytes.iter().take(512).any(|&b| b == 0) {
+        return None;
+    }
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    match std::str::from_utf8(bytes) {
+        Ok(text) => return Some(text.to_string()),
+        Err(e) if cut && e.error_len().is_none() => {
+            return Some(String::from_utf8_lossy(&bytes[..e.valid_up_to()]).into_owned())
+        }
+        Err(_) => {}
+    }
+    #[cfg(target_os = "windows")]
+    // The longest GBK (GB18030) character is four bytes.
+    for end in (0..=if cut { 3 } else { 0 }).filter_map(|n| bytes.len().checked_sub(n)) {
+        if let Some(text) = decode_gbk(&bytes[..end]) {
+            return Some(text);
+        }
+    }
+    Some(String::from_utf8_lossy(bytes).into_owned())
+}
+
+/// Text in GB18030, which contains GBK and GB2312; None if it is not.
+#[cfg(target_os = "windows")]
+fn decode_gbk(bytes: &[u8]) -> Option<String> {
+    use windows::Win32::Globalization::{MultiByteToWideChar, MB_ERR_INVALID_CHARS};
+    const GB18030: u32 = 54936;
+    // SAFETY: the binding passes both slices with their real lengths.
+    unsafe {
+        let len = MultiByteToWideChar(GB18030, MB_ERR_INVALID_CHARS, bytes, None);
+        let mut wide = vec![0u16; usize::try_from(len).ok().filter(|&n| n > 0)?];
+        MultiByteToWideChar(GB18030, MB_ERR_INVALID_CHARS, bytes, Some(&mut wide));
+        Some(String::from_utf16_lossy(&wide))
+    }
+}
+
 fn preview_text_file(path: &Path, size: u64, modified: u64) -> FilePreview {
     let file = match std::fs::File::open(path) {
         Ok(f) => f,
@@ -151,12 +202,12 @@ fn preview_text_file(path: &Path, size: u64, modified: u64) -> FilePreview {
     if handle.read_to_end(&mut buffer).is_err() {
         return ok("binary", String::new(), size, modified);
     }
-    if buffer.iter().take(512).any(|&b| b == 0) {
+    let cut = (size as usize) > buffer.len();
+    let Some(text) = decode_text(&buffer, cut) else {
         return ok("binary", String::new(), size, modified);
-    }
-    let text = String::from_utf8_lossy(&buffer);
+    };
     let lines: Vec<&str> = text.lines().take(TEXT_LINES).collect();
-    let truncated = text.lines().nth(TEXT_LINES).is_some() || (size as usize) > buffer.len();
+    let truncated = text.lines().nth(TEXT_LINES).is_some() || cut;
     let mut body = lines.join("\n");
     if truncated {
         body.push_str("\n…");
@@ -192,6 +243,16 @@ pub fn build_preview(
 
     if metadata.is_dir() {
         return Ok(preview_folder(path, modified, is_hidden));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Only in the cloud (OneDrive): a glance must not download it.
+        const RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
+        if metadata.file_attributes() & RECALL_ON_DATA_ACCESS != 0 {
+            return Ok(ok("binary", String::new(), size, modified));
+        }
     }
 
     let ext = path
@@ -285,9 +346,42 @@ pub fn read_preview_bytes(path: &Path) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|e| format!("无法读取文件: {}", e))
 }
 
+/// Lets the page load the one file it is about to show. The configured scope
+/// only covers the user's own folders, so media on other drives would fail.
+pub fn allow_media(scope: &tauri::scope::fs::Scope, path: &Path, preview: &FilePreview) {
+    if [ASSET, BLOB].contains(&preview.content.as_str()) && !scope.is_allowed(path) {
+        if let Err(e) = scope.allow_file(path) {
+            eprintln!("[FromZero] No preview of {}: {e}", path.display());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_encodings() {
+        let text = |bytes: &[u8]| decode_text(bytes, false);
+        assert_eq!(text("说明\r\n".as_bytes()).unwrap(), "说明\r\n");
+        assert_eq!(text(b"\xEF\xBB\xBFa").unwrap(), "a");
+        assert_eq!(text(b"\xFF\xFE\xF4\x8B\x0EfA\0").unwrap(), "说明A");
+        assert_eq!(text(b"\xFE\xFF\x8B\xF4\0A").unwrap(), "说A");
+        assert_eq!(text(b"MZ\0\0"), None);
+        // UTF-8 cut inside the second character.
+        assert_eq!(decode_text(&"说明".as_bytes()[..5], true).unwrap(), "说");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn gbk_text_is_readable() {
+        // 安装说明 in GBK, as old programs write their readme files.
+        let gbk = b"\xB0\xB2\xD7\xB0\xCB\xB5\xC3\xF7";
+        assert_eq!(decode_text(gbk, false).unwrap(), "安装说明");
+        assert_eq!(decode_text(&gbk[..7], true).unwrap(), "安装说");
+        // Neither UTF-8 nor GBK: shown as before.
+        assert_eq!(decode_text(b"caf\xE9", false).unwrap(), "caf\u{FFFD}");
+    }
 
     #[test]
     fn classify_common_exts() {

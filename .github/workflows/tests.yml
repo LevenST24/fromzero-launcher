@@ -1,0 +1,45 @@
+name: Tests
+
+# Called by windows-build.yml for every pull request and by release.yml before
+# a release is built. On Windows, because much of the Rust code only compiles there.
+on:
+  workflow_call:
+
+jobs:
+  rust:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
+
+      - run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --all-features -- -D warnings
+
+      - run: cargo test --manifest-path src-tauri/Cargo.toml
+
+  frontend:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - run: npm ci
+
+      - run: npm run check:js
+
+      - run: npm run test:notes
+
+      # In the Edge that windows-latest comes with, the engine WebView2 uses.
+      - run: npm run test:browser

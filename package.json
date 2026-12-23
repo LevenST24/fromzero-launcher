@@ -10,14 +10,11 @@
     "format:check": "cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check",
     "check": "npm run check:js && npm run format:check && npm run check:rust",
     "test:browser": "node --test tests/search.test.js",
+    "test:notes": "node --test tests/release-notes.test.js",
     "test": "npm run check:js && cargo test --manifest-path src-tauri/Cargo.toml"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2",
     "playwright-core": "^1.66.1"
-  },
-  "dependencies": {
-    "@tauri-apps/api": "^2.11.0",
-    "@tauri-apps/plugin-global-shortcut": "^2.3.2"
   }
 }

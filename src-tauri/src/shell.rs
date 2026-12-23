@@ -4,19 +4,25 @@
 //! than the work itself, on every launch.
 
 use std::path::Path;
-use windows::core::{Interface, Result, PCWSTR};
+use windows::core::{Interface, Result, PCWSTR, PWSTR};
+use windows::Win32::Foundation::SIZE;
 use windows::Win32::Graphics::Gdi::{
     DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER,
     BI_RGB, DIB_RGB_COLORS, HBITMAP,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
-    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, STGM_READ,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IBindCtx, IPersistFile,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, STGM_READ,
 };
 use windows::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END,
 };
-use windows::Win32::UI::Shell::{ExtractAssociatedIconW, IShellLinkW, ShellLink};
+use windows::Win32::UI::Shell::{
+    BHID_EnumItems, ExtractAssociatedIconW, FOLDERID_AppsFolder, IEnumShellItems, IShellItem,
+    IShellItemImageFactory, IShellLinkW, SHCreateItemFromParsingName, SHGetKnownFolderItem,
+    ShellLink, KF_FLAG_DEFAULT, SIGDN, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
+    SIIGBF_ICONONLY,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, GetIconInfo, PrivateExtractIconsW, HICON, ICONINFO,
 };
@@ -31,6 +37,32 @@ fn wide(path: &Path) -> Vec<u16> {
 fn until_nul(buf: &[u16]) -> String {
     let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..len])
+}
+
+/// Opens a file, folder, shortcut or address like a double click in Explorer
+/// does, in the folder `directory` if given. Returns once it is opened: after
+/// the user has answered, if Windows asks for administrator rights. So not for
+/// the UI thread.
+pub fn open(target: &str, directory: Option<&Path>) -> Result<()> {
+    use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW};
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let _com = ComApartment::enter();
+    let target = wide(Path::new(target));
+    let directory = directory.map(wide);
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        // This thread has no message loop and may end right after.
+        fMask: SEE_MASK_NOASYNC,
+        lpFile: PCWSTR(target.as_ptr()),
+        lpDirectory: directory
+            .as_ref()
+            .map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    // SAFETY: the strings are NUL-terminated and outlive the call.
+    unsafe { ShellExecuteExW(&mut info) }
 }
 
 /// Yields CPU, disk and memory to everything else until dropped.
@@ -126,6 +158,76 @@ impl ShortcutReader {
             Ok((target, arguments))
         }
     }
+}
+
+/// Name and id of every packaged app (Microsoft Store apps, Calculator,
+/// Terminal, …). They have no shortcut files in the Start Menu.
+pub fn packaged_apps() -> Result<Vec<(String, String)>> {
+    let _com = ComApartment::enter();
+    let text = |item: &IShellItem, form: SIGDN| -> Result<String> {
+        // SAFETY: the shell hands over a NUL-terminated string to be freed.
+        unsafe {
+            let name: PWSTR = item.GetDisplayName(form)?;
+            let text = name.to_string();
+            CoTaskMemFree(Some(name.0.cast()));
+            Ok(text?)
+        }
+    };
+    let mut apps = Vec::new();
+    // SAFETY: plain COM calls inside the apartment, which outlives the objects.
+    unsafe {
+        let folder: IShellItem = SHGetKnownFolderItem(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None)?;
+        let items: IEnumShellItems = folder.BindToHandler(None::<&IBindCtx>, &BHID_EnumItems)?;
+        loop {
+            let mut next = [None];
+            items.Next(&mut next, None)?;
+            let [Some(item)] = next else { break };
+            // The folder also lists the desktop programs. Only the id of a
+            // packaged app has the form "package family!app".
+            let Ok(id) = text(&item, SIGDN_PARENTRELATIVEPARSING) else {
+                continue;
+            };
+            if !id.contains('!') {
+                continue;
+            }
+            if let Ok(name) = text(&item, SIGDN_NORMALDISPLAY) {
+                apps.push((name, id));
+            }
+        }
+    }
+    Ok(apps)
+}
+
+/// Saves the tile icon of the packaged app at `path` ("shell:AppsFolder\\id").
+pub fn save_packaged_icon(
+    _com: &ComApartment,
+    path: &str,
+    png: &Path,
+) -> std::result::Result<(), String> {
+    let name = wide(Path::new(path));
+    // SAFETY: `name` is NUL-terminated and outlives the call; `Bitmap` frees
+    // the image.
+    let bitmap = unsafe {
+        SHCreateItemFromParsingName::<_, _, IShellItemImageFactory>(
+            PCWSTR(name.as_ptr()),
+            None::<&IBindCtx>,
+        )
+        .and_then(|item| item.GetImage(SIZE { cx: 256, cy: 256 }, SIIGBF_ICONONLY))
+    };
+    let bitmap = Bitmap(bitmap.map_err(|e| e.to_string())?);
+    let (w, h, color) = pixels(&bitmap).ok_or("icon has no pixels")?;
+    save_png(w, h, &straight_alpha(to_rgba(color, None)), png)
+}
+
+/// The shell's images have their colours already multiplied by alpha.
+fn straight_alpha(mut rgba: Vec<u8>) -> Vec<u8> {
+    for p in rgba.chunks_exact_mut(4).filter(|p| p[3] != 0) {
+        let alpha = u32::from(p[3]);
+        for c in &mut p[..3] {
+            *c = ((u32::from(*c) * 255 + alpha / 2) / alpha).min(255) as u8;
+        }
+    }
+    rgba
 }
 
 struct Icon(HICON);
@@ -262,14 +364,18 @@ pub fn save_icon(_com: &ComApartment, file: &Path, png: &Path) -> std::result::R
             (w, h / 2, to_rgba(image, Some(mask)))
         }
     };
+    save_png(w, h, &rgba, png)
+}
 
+/// Writes the file under another name first, so that it appears complete.
+fn save_png(w: usize, h: usize, rgba: &[u8], png: &Path) -> std::result::Result<(), String> {
     let mut bytes = Vec::new();
     let mut encoder = png::Encoder::new(&mut bytes, w as u32, h as u32);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
     encoder
         .write_header()
-        .and_then(|mut writer| writer.write_image_data(&rgba))
+        .and_then(|mut writer| writer.write_image_data(rgba))
         .map_err(|e| e.to_string())?;
     let tmp = png.with_extension("tmp");
     std::fs::write(&tmp, bytes)
@@ -299,6 +405,37 @@ mod tests {
     }
 
     #[test]
+    fn multiplied_colours_are_restored() {
+        assert_eq!(
+            straight_alpha(vec![64, 128, 0, 128, 9, 9, 9, 0, 200, 10, 0, 255]),
+            [128, 255, 0, 128, 9, 9, 9, 0, 200, 10, 0, 255]
+        );
+    }
+
+    #[test]
+    fn packaged_apps_have_names_ids_and_icons() {
+        // Every desktop Windows has some, Settings at least.
+        let started = std::time::Instant::now();
+        let apps = packaged_apps().unwrap();
+        println!(
+            "{} packaged apps in {:?}: {apps:?}",
+            apps.len(),
+            started.elapsed()
+        );
+        assert!(!apps.is_empty());
+        assert!(apps
+            .iter()
+            .all(|(name, id)| !name.is_empty() && id.contains('!')));
+        let png = std::env::temp_dir().join(format!("fz-tile-{}.png", std::process::id()));
+        let com = ComApartment::enter();
+        save_packaged_icon(&com, &format!("shell:AppsFolder\\{}", apps[0].1), &png).unwrap();
+        let bytes = std::fs::read(&png).unwrap();
+        std::fs::remove_file(&png).unwrap();
+        assert_eq!(&bytes[1..4], b"PNG");
+        assert!(save_packaged_icon(&com, "shell:AppsFolder\\none!App", &png).is_err());
+    }
+
+    #[test]
     fn shortcut_round_trip_and_icon() {
         use windows::core::HSTRING;
         let dir = std::env::temp_dir().join(format!("fz-shell-{}", std::process::id()));
@@ -321,6 +458,20 @@ mod tests {
         let (path, arguments) = ShortcutReader::new().unwrap().read(&lnk).unwrap();
         assert_eq!(path.to_lowercase(), target.to_lowercase());
         assert_eq!(arguments, "--a \"b c\"");
+
+        // Shortcuts and folders open; what is not there is an error.
+        // SAFETY: as above.
+        unsafe {
+            let whoami = std::env::var("SystemRoot").unwrap() + "\\System32\\whoami.exe";
+            reader.link.SetPath(&HSTRING::from(&whoami)).unwrap();
+            reader.link.SetArguments(&HSTRING::new()).unwrap();
+            let lnk = dir.join("whoami.lnk");
+            reader
+                .file
+                .Save(&HSTRING::from(lnk.as_path()), true)
+                .unwrap();
+            open(lnk.to_str().unwrap(), None).unwrap();
+        }
 
         std::fs::write(dir.join("broken.lnk"), b"x").unwrap();
         assert!(reader.read(&dir.join("broken.lnk")).is_err());

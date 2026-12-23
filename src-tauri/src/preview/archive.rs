@@ -81,10 +81,15 @@ pub fn preview_zip(path: &Path) -> Result<String, String> {
     // Prefer a stable sample: first MAX_ENTRIES_LIST entries by index, then sort for display
     let take_n = total.min(MAX_ENTRIES_LIST);
     for i in 0..take_n {
-        let Ok(f) = archive.by_index(i) else {
+        // Raw: only the entry's header, so encrypted archives and compression
+        // methods we cannot unpack are listed too.
+        let Ok(f) = archive.by_index_raw(i) else {
             continue;
         };
-        let name = f.name().replace('\\', "/");
+        // Zip files made by Chinese Windows name their entries in GBK, which
+        // the zip crate takes for an old DOS code page.
+        let name = super::decode_text(f.name_raw(), false).unwrap_or_else(|| f.name().to_string());
+        let name = name.replace('\\', "/");
         let is_dir = f.is_dir() || name.ends_with('/');
         let size = f.size();
         let display = name.trim_end_matches('/').to_string();
@@ -235,4 +240,64 @@ pub fn preview_tar(path: &Path) -> Result<String, String> {
         !truncated_scan,
         &entries,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn listing(label: &str, zip: &[u8]) -> String {
+        let path = std::env::temp_dir().join(format!("fz-{label}-{}.zip", std::process::id()));
+        std::fs::write(&path, zip).unwrap();
+        let text = preview_zip(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        text
+    }
+
+    /// A zip with one stored file of one byte: its raw name and flag bits.
+    fn zip_with(name: &[u8], flags: u16) -> Vec<u8> {
+        let mut common = Vec::new();
+        for n in [20, flags, 0, 0, 0x21, 0, 0] {
+            common.extend(n.to_le_bytes());
+        }
+        for n in [1u32, 1] {
+            common.extend(n.to_le_bytes());
+        }
+        common.extend((name.len() as u16).to_le_bytes());
+        common.extend(0u16.to_le_bytes());
+        let mut zip = b"PK\x03\x04".to_vec();
+        zip.extend(&common);
+        zip.extend(name);
+        zip.push(b'x');
+        let start = zip.len() as u32;
+        zip.extend(b"PK\x01\x02\x14\0");
+        zip.extend(&common);
+        zip.extend([0; 14]);
+        zip.extend(name);
+        let size = zip.len() as u32 - start;
+        zip.extend(b"PK\x05\x06\0\0\0\0\x01\0\x01\0");
+        zip.extend(size.to_le_bytes());
+        zip.extend(start.to_le_bytes());
+        zip.extend([0; 2]);
+        zip
+    }
+
+    #[test]
+    fn encrypted_zips_list_their_files() {
+        let text = listing("locked", &zip_with(b"secret.txt", 1));
+        assert!(text.ends_with("📄 secret.txt  (1 B)"), "{text}");
+    }
+
+    #[test]
+    fn utf8_names_are_kept() {
+        let text = listing("utf8", &zip_with("说明.txt".as_bytes(), 0x800));
+        assert!(text.contains("📄 说明.txt"), "{text}");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn gbk_names_are_readable() {
+        let text = listing("gbk", &zip_with(b"\xCB\xB5\xC3\xF7.txt", 0));
+        assert!(text.contains("📄 说明.txt"), "{text}");
+    }
 }

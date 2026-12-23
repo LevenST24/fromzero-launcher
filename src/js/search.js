@@ -396,6 +396,33 @@ export function handleSearch({ deferFiles = false } = {}) {
   return search.ready;
 }
 
+function appResult(app) {
+  return {
+    type: "app",
+    title: app.name,
+    subtitle: app.target,
+    icon: app.icon_path,
+    badge: "应用",
+    data: app,
+  };
+}
+
+// A query like "g hub" starts with a search prefix and is also an app's name.
+// Apps with the whole query in their name, from the start of a word, come
+// first; pinyin and other loose matches do not, or "b 天气" could open an app.
+async function appsNamed(query) {
+  const text = query.trim().toLowerCase().replace(/\s+/g, " ");
+  try {
+    const apps = await invoke("search_apps", { query: text, limit: APP_LIMIT });
+    return apps
+      .filter((app) => (" " + app.name.toLowerCase()).includes(" " + text))
+      .map(appResult);
+  } catch (error) {
+    console.error("[FromZero] App search failed:", error);
+    return [];
+  }
+}
+
 async function startSearch(search, deferFiles) {
   const { query } = search;
   if (query.startsWith(">")) {
@@ -424,6 +451,10 @@ async function startSearch(search, deferFiles) {
       renderResults({ empty: "请输入文件名" });
       return;
     }
+    const apps = await appsNamed(query);
+    if (activeSearch !== search) return;
+    state.filteredItems = apps;
+    if (apps.length) renderResults({ reveal: true });
     scheduleFiles(search, "search_files", { query: term, isInline: false }, deferFiles);
     return;
   }
@@ -446,7 +477,9 @@ async function startSearch(search, deferFiles) {
   if (typeof engine === "string" && engine) {
     setIndicator("web");
     const url = engine.replace("{}", encodeURIComponent(match[2]));
-    state.filteredItems = [{
+    const apps = await appsNamed(query);
+    if (activeSearch !== search) return;
+    state.filteredItems = [...apps, {
       type: "web",
       title: `在 ${getEngineName(prefix)} 搜索“${match[2]}”`,
       subtitle: url,
@@ -463,14 +496,7 @@ async function startSearch(search, deferFiles) {
   try {
     const apps = await invoke("search_apps", { query, limit: APP_LIMIT });
     if (activeSearch !== search) return;
-    state.filteredItems = apps.map((app) => ({
-      type: "app",
-      title: app.name,
-      subtitle: app.target,
-      icon: app.icon_path,
-      badge: "应用",
-      data: app,
-    }));
+    state.filteredItems = apps.map(appResult);
   } catch (error) {
     if (activeSearch !== search) return;
     console.error("[FromZero] App search failed:", error);
@@ -661,36 +687,37 @@ export function updateSelectionVisual() {
   }
 }
 
+// Turn a row into a question. It must not survive hiding, so the finished
+// list no longer counts as done (see suspendSearch).
+function askInRow(item, title, subtitle) {
+  item.confirmed = true;
+  item.title = title;
+  item.subtitle = subtitle;
+  item.icon = iconRef("warning");
+  if (activeSearch) activeSearch.done = false;
+  renderResults();
+}
+
 let executing = false;
 
 export async function executeItemAction(item) {
   if (executing || state.isComposing) return;
   executing = true;
   const search = activeSearch;
+  let launched = null;
   try {
     if (item.type === "app") {
       const app = item.data;
       await invoke("launch_app", { path: app.path });
-      try {
-        const updatedSettings = await invoke("bump_recent_app", {
-          path: app.path,
-        });
-        state.settings = { ...state.settings, ...updatedSettings };
-        renderRecentApps();
-      } catch (bumpError) {
-        console.error(
-          "[FromZero] Failed thread-safe recent app bump:",
-          bumpError,
-        );
-      }
+      launched = app.path;
     } else if (item.type === "sys") {
       if (item.data === "shutdown" || item.data === "restart") {
         if (!item.confirmed) {
-          item.confirmed = true;
-          item.title = `确认${item.data === "shutdown" ? "关闭" : "重启"}计算机？`;
-          item.subtitle = "再按一次回车或再双击一次确认；未保存的内容会丢失";
-          item.icon = iconRef("warning");
-          renderResults();
+          askInRow(
+            item,
+            `确认${item.data === "shutdown" ? "关闭" : "重启"}计算机？`,
+            "再按一次回车或再双击一次确认；未保存的内容会丢失",
+          );
           return;
         }
       }
@@ -706,7 +733,16 @@ export async function executeItemAction(item) {
       }
       return; // Don't hide the window
     } else if (item.type === "file") {
-      await invoke("open_file", { path: item.data.path });
+      const opened = await invoke("open_file", {
+        path: item.data.path,
+        confirmed: !!item.confirmed,
+      });
+      if (opened === false) {
+        if (activeSearch === search) {
+          askInRow(item, `运行“${item.data.name}”？`, item.data.path);
+        }
+        return;
+      }
     } else if (item.type === "folder") {
       await invoke("open_folder", { path: item.data });
     } else if (item.type === "web") {
@@ -727,5 +763,17 @@ export async function executeItemAction(item) {
       footerStatus.textContent = `${APP_VERSION} · 执行失败: ${error}`;
   } finally {
     executing = false;
+    if (launched) void bumpRecentApp(launched);
+  }
+}
+
+// Writes the settings file, so the launcher does not wait for it to hide.
+async function bumpRecentApp(path) {
+  try {
+    const updatedSettings = await invoke("bump_recent_app", { path });
+    state.settings = { ...state.settings, ...updatedSettings };
+    renderRecentApps();
+  } catch (error) {
+    console.error("[FromZero] Failed thread-safe recent app bump:", error);
   }
 }

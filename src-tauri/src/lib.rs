@@ -4,6 +4,7 @@ mod dwm;
 #[cfg(target_os = "windows")]
 mod idle;
 mod indexer;
+mod matching;
 #[cfg(target_os = "windows")]
 mod native_glass;
 mod preview;
@@ -11,6 +12,7 @@ mod settings;
 mod shared_frame;
 #[cfg(target_os = "windows")]
 mod shell;
+mod usage;
 
 use crate::commands::AppState;
 use std::sync::Mutex;
@@ -46,9 +48,11 @@ fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let show_i = MenuItem::with_id(handle, "show", "呼出启动器", true, None::<&str>)?;
     let menu = Menu::with_items(handle, &[&show_i, &quit_i])?;
 
+    let state = handle.state::<AppState>();
+    let tooltip = commands::shortcut_status(state.clone()).tray_tooltip();
     let tray = TrayIconBuilder::new()
         .icon(tray_icon.clone())
-        .tooltip("FromZero Launcher — 双击呼出，右键菜单")
+        .tooltip(tooltip)
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
@@ -81,7 +85,6 @@ fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .build(app)?;
 
     // Store tray icon in managed state to extend its lifetime and prevent garbage collection drop
-    let state = handle.state::<AppState>();
     if let Ok(mut tray_guard) = state.tray.lock() {
         *tray_guard = Some(tray);
     }
@@ -163,14 +166,19 @@ pub fn run() {
         })
         .manage(AppState {
             apps: Mutex::default(),
+            usage: Mutex::default(),
             refresh_lock: Mutex::new(()),
+            scanned: Mutex::new(None),
             search_epoch: Default::default(),
             settings_lock: Mutex::new(()),
+            shortcut: Mutex::default(),
             tray: Mutex::new(None),
+            pending_program: Mutex::new(None),
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_settings,
             commands::update_settings,
+            commands::shortcut_status,
             commands::bump_recent_app,
             commands::scan_apps,
             commands::search_apps,
@@ -228,6 +236,8 @@ pub fn run() {
                 std::sync::atomic::Ordering::Relaxed,
             );
 
+            *app.state::<AppState>().usage.lock().unwrap() = usage::Usage::load(app.handle());
+
             // 1.5. Clear old low-res icon cache to force extraction of high-res icons
             let cache_dir = app.path().app_cache_dir().unwrap_or_default();
             if !cache_dir.as_os_str().is_empty() {
@@ -256,24 +266,7 @@ pub fn run() {
 
             // 3. Register global shortcut from settings
             eprintln!("[FromZero] Registering shortcut: {}", settings.shortcut);
-            match commands::register_shortcut_internal(app.handle(), &settings.shortcut) {
-                Ok(_) => {}
-                Err(e) => {
-                    eprintln!("[FromZero] ✗ Primary shortcut failed: {e}");
-                    let fallback = "Ctrl+Shift+Space";
-                    eprintln!("[FromZero]   Trying fallback: {fallback}");
-                    match commands::register_shortcut_internal(app.handle(), fallback) {
-                        Ok(_) => {
-                            eprintln!("[FromZero] ✓ Fallback shortcut '{fallback}' registered");
-                            // Persist fallback shortcut back to settings file so configuration matches actual bound key
-                            let mut updated_settings = settings.clone();
-                            updated_settings.shortcut = fallback.to_string();
-                            let _ = settings::save_settings(app.handle(), &updated_settings);
-                        }
-                        Err(e2) => eprintln!("[FromZero] ✗ Fallback also failed: {e2}"),
-                    }
-                }
-            }
+            commands::bind_saved_shortcut(app.handle(), &settings.shortcut);
 
             // 4. Configure System Tray
             setup_tray(app)?;
@@ -287,10 +280,13 @@ pub fn run() {
             {
                 remove_dwm_border(&window);
                 exclude_from_capture(&window);
-                let params = native_glass::GlassParams::from_settings(
-                    &settings.glass_settings,
-                    &settings.theme,
-                );
+                // The first glass; the page keeps it in step from then on.
+                let theme = match settings.theme.as_str() {
+                    "system" if matches!(window.theme(), Ok(tauri::Theme::Light)) => "light",
+                    theme => theme,
+                };
+                let params =
+                    native_glass::GlassParams::from_settings(&settings.glass_settings, theme);
                 match native_glass::init(&window, params) {
                     Ok(()) => eprintln!("[FromZero] ✓ Native glass layer attached"),
                     Err(e) => {

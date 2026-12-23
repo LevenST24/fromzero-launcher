@@ -12,7 +12,9 @@ edition = "2021"
 # to make the lib name unique and wouldn't conflict with the bin name.
 # This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
 name = "fromzero_launcher_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+# Only the program uses it. The static and dynamic libraries of the template
+# are for phones, and each was optimized and linked all over again.
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -56,6 +58,7 @@ windows = { version = "0.61", features = [
     "Graphics_DirectX",
     "Graphics_DirectX_Direct3D11",
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Graphics_CompositionSwapchain",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
@@ -69,6 +72,7 @@ windows = { version = "0.61", features = [
     "Win32_System_Com",
     "Win32_System_LibraryLoader",
     "Win32_System_Performance",
+    "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_System_WinRT",
     "Win32_System_WinRT_Direct3D11",

@@ -148,10 +148,23 @@ function syncSlidersToConfig(config) {
   }
 }
 
+// The app colour chosen in Windows' settings.
+const systemLight = window.matchMedia("(prefers-color-scheme: light)");
+let currentTheme = "dark";
+
 export function applyTheme(theme) {
-  document.documentElement.setAttribute("data-theme", theme);
+  currentTheme = theme;
+  const system = systemLight.matches ? "light" : "dark";
+  document.documentElement.setAttribute(
+    "data-theme",
+    theme === "system" ? system : theme,
+  );
   requestGlassRedraw();
 }
+
+systemLight.addEventListener("change", () => {
+  if (currentTheme === "system") applyTheme(currentTheme);
+});
 
 function switchTab(tab) {
   const tabs = [
@@ -271,6 +284,24 @@ export function closeSettings() {
   previouslyFocusedElement = null;
 }
 
+/** Say so, next to the setting too, when the chosen hotkey does not work. */
+export async function refreshShortcutNotice() {
+  let status = {};
+  try {
+    status = await invoke("shortcut_status");
+  } catch (e) {
+    console.warn("[FromZero] Could not read the shortcut status:", e);
+  }
+  const { wanted, active } = status;
+  if (!wanted || wanted === active) state.shortcutNotice = "";
+  else if (active) state.shortcutNotice = `${wanted} 被占用，请用 ${active}`;
+  else state.shortcutNotice = `${wanted} 被占用，请换一个`;
+  const el = document.getElementById("shortcut-notice");
+  if (!el) return;
+  el.textContent = state.shortcutNotice;
+  el.hidden = !state.shortcutNotice;
+}
+
 function resetToDefaults() {
   currentShortcut = "Ctrl+Alt+Space";
   if (shortcutDisplay) shortcutDisplay.textContent = currentShortcut;
@@ -308,6 +339,10 @@ async function saveSettingsConfig() {
     applyTheme(state.settings.theme);
     backupGlassSettings = null;
     closeSettings();
+    await refreshShortcutNotice();
+    if (footerStatus)
+      footerStatus.textContent =
+        state.shortcutNotice || `${APP_VERSION} · 设置已保存`;
     try {
       await appWindow.hide();
     } catch (e) {

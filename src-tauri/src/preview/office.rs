@@ -8,15 +8,18 @@ use zip::ZipArchive;
 const MAX_OFFICE_SIZE: u64 = 80 * 1024 * 1024;
 const MAX_SLIDES: usize = 12;
 const MAX_CHARS: usize = 6000;
-const MAX_ENTRY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_ROWS: usize = 40;
+const MAX_COLUMNS: usize = 12;
+const MAX_ENTRY_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Decode basic XML character entities found in OOXML text runs.
 fn decode_xml_entities(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
+    s.replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&apos;", "'")
+        // Last, or "&amp;lt;" (the text "&lt;") would be decoded twice.
+        .replace("&amp;", "&")
 }
 
 fn strip_inner_tags(s: &str) -> String {
@@ -33,104 +36,81 @@ fn strip_inner_tags(s: &str) -> String {
     out
 }
 
-/// Extract inner text of every element whose local name equals `local_tag`
-/// (supports prefixes such as `a:t`, `w:t`).
-fn extract_tag_texts(xml: &str, local_tag: &str) -> Vec<String> {
+/// One XML element: its attributes and what is between its tags, both as they
+/// stand in the source.
+#[derive(Debug, PartialEq)]
+struct Element<'a> {
+    attributes: &'a str,
+    inner: &'a str,
+}
+
+impl<'a> Element<'a> {
+    fn attribute(&self, name: &str) -> Option<&'a str> {
+        self.attributes.split_whitespace().find_map(|pair| {
+            pair.strip_prefix(name)?
+                .strip_prefix('=')?
+                .trim_end_matches('/')
+                .strip_prefix(['"', '\''])?
+                .strip_suffix(['"', '\''])
+        })
+    }
+}
+
+/// Every element whose local name equals `local_tag` (supports prefixes such
+/// as `a:t`, `w:t`). Elements of the same name are never nested in the parts
+/// read here. One cut off by the end of `xml` is left out.
+fn elements<'a>(xml: &'a str, local_tag: &str) -> Vec<Element<'a>> {
     let mut out = Vec::new();
     let mut i = 0;
-    let len = xml.len();
-
-    // Pre-build common close tag patterns (avoid per-iteration allocation)
-    let close_b = format!("</{}>", local_tag);
-    let close_c = format!("</a:{}>", local_tag);
-    let close_d = format!("</w:{}>", local_tag);
-    let close_e = format!("</t:{}>", local_tag);
-
-    while i < len {
-        let Some(rel) = xml[i..].find('<') else {
-            break;
-        };
-        i += rel;
-        if i + 1 >= len {
-            break;
-        }
-
-        // Skip closing tags, comments, PI, CDATA
-        let next = xml.as_bytes()[i + 1];
-        if next == b'/' || next == b'!' || next == b'?' {
-            i += 1;
-            continue;
-        }
-
-        // Tag name runs until whitespace, '>', or '/'
-        let name_start = i + 1;
+    while let Some(rel) = xml[i..].find('<') {
+        let name_start = i + rel + 1;
+        // Closing tags, comments, PI and CDATA have no name here.
         let name_end = xml[name_start..]
-            .find([' ', '\t', '\n', '\r', '>', '/'])
-            .map(|n| name_start + n)
-            .unwrap_or(len);
-        if name_end <= name_start {
-            i += 1;
-            continue;
-        }
+            .find([' ', '\t', '\n', '\r', '>', '/', '!', '?'])
+            .map_or(xml.len(), |n| name_start + n);
+        i = name_end;
         let full_name = &xml[name_start..name_end];
-        let local = full_name.rsplit(':').next().unwrap_or(full_name);
-        if local != local_tag {
-            i = name_end;
+        if full_name.rsplit(':').next() != Some(local_tag) {
             continue;
         }
-
-        // End of opening tag
-        let Some(gt_rel) = xml[name_end..].find('>') else {
+        let Some(gt) = xml[name_end..].find('>').map(|n| name_end + n) else {
             break;
         };
-        let open_end = name_end + gt_rel + 1;
-        // Self-closing <a:t ... />
-        if xml[name_end..open_end].contains('/') {
-            i = open_end;
-            continue;
-        }
-
-        // Closing tag: </full_name> or </prefix:local> variants
-        let close_a = format!("</{}>", full_name);
-
-        let search = &xml[open_end..];
-        let close_at = [
-            close_a.as_str(),
-            close_b.as_str(),
-            close_c.as_str(),
-            close_d.as_str(),
-            close_e.as_str(),
-        ]
-        .iter()
-        .filter_map(|p| search.find(p).map(|pos| (pos, p.len())))
-        .min_by_key(|(pos, _)| *pos);
-
-        let Some((cpos, clen)) = close_at else {
-            i = open_end;
-            continue;
+        let attributes = &xml[name_end..gt];
+        i = gt + 1;
+        let inner = if attributes.ends_with('/') {
+            ""
+        } else {
+            let close = format!("</{full_name}>");
+            let Some(end) = xml[i..].find(&close).map(|n| i + n) else {
+                continue;
+            };
+            let inner = &xml[i..end];
+            i = end + close.len();
+            inner
         };
-
-        let raw = &search[..cpos];
-        let plain = strip_inner_tags(raw);
-        let text = decode_xml_entities(&plain);
-        if !text.is_empty() {
-            out.push(text);
-        }
-        i = open_end + cpos + clen;
+        out.push(Element { attributes, inner });
     }
     out
 }
 
+/// The text of every element whose local name equals `local_tag`.
+fn extract_tag_texts(xml: &str, local_tag: &str) -> Vec<String> {
+    elements(xml, local_tag)
+        .iter()
+        .map(|e| decode_xml_entities(&strip_inner_tags(e.inner)))
+        .filter(|text| !text.is_empty())
+        .collect()
+}
+
+/// The start of an entry: all of it, unless it is larger than MAX_ENTRY_BYTES.
 fn read_zip_entry_string<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     name: &str,
 ) -> Option<String> {
-    let mut file = archive.by_name(name).ok()?;
-    if file.size() > MAX_ENTRY_BYTES as u64 {
-        return None;
-    }
+    let file = archive.by_name(name).ok()?;
     let mut buf = Vec::new();
-    file.read_to_end(&mut buf).ok()?;
+    file.take(MAX_ENTRY_BYTES).read_to_end(&mut buf).ok()?;
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
@@ -260,7 +240,91 @@ pub fn preview_docx(path: &Path) -> Result<String, String> {
     Ok(body.trim_end().to_string())
 }
 
-/// XLSX: shared strings + first sheet cell values (limited).
+/// The shared strings, one per `<si>`: cells refer to them by position, so
+/// empty ones count, and the runs of a partly formatted one belong together.
+fn shared_strings(xml: &str) -> Vec<String> {
+    elements(xml, "si")
+        .iter()
+        .map(|si| cell_text(si.inner))
+        .collect()
+}
+
+/// The `<t>` runs of a string joined, without the reading aids (`<rPh>`) that
+/// Excel keeps next to Chinese and Japanese text.
+fn cell_text(xml: &str) -> String {
+    let mut parts = xml.split("<rPh");
+    let first = parts.next().unwrap_or_default();
+    std::iter::once(first)
+        .chain(parts.filter_map(|p| p.split_once("</rPh>").map(|(_, rest)| rest)))
+        .flat_map(|part| extract_tag_texts(part, "t"))
+        .collect()
+}
+
+/// Files keep up to 17 digits (0.30000000000000004); Excel shows 15 at most.
+fn format_number(raw: &str) -> String {
+    match raw.trim().parse::<f64>() {
+        Ok(n) if n.is_finite() => format!("{n:.14e}")
+            .parse::<f64>()
+            .map_or_else(|_| raw.to_string(), |n| n.to_string()),
+        _ => raw.to_string(),
+    }
+}
+
+/// What a `<c>` element holds. Only `t="s"` refers to the shared strings;
+/// without a type it is a number.
+fn cell_value(cell: &Element, shared: &[String]) -> String {
+    let value = extract_tag_texts(cell.inner, "v").concat();
+    match cell.attribute("t") {
+        Some("s") => match value.parse::<usize>().ok().and_then(|i| shared.get(i)) {
+            Some(text) => text.clone(),
+            // Beyond the part of the strings that was read.
+            None => "…".to_string(),
+        },
+        Some("inlineStr") => cell_text(cell.inner),
+        Some("b") => if value == "1" { "TRUE" } else { "FALSE" }.to_string(),
+        Some(_) => value,
+        None if value.is_empty() => value,
+        None => format_number(&value),
+    }
+}
+
+/// Zero-based column of a cell reference such as "AB12".
+fn column_of(reference: &str) -> Option<usize> {
+    let letters = reference.bytes().take_while(u8::is_ascii_uppercase);
+    letters
+        .fold(0usize, |n, b| {
+            n.saturating_mul(26) + usize::from(b - b'A') + 1
+        })
+        .checked_sub(1)
+}
+
+/// The top left of a sheet: one line per row, cells kept in their columns.
+fn sheet_text(xml: &str, shared: &[String]) -> String {
+    let mut lines = Vec::new();
+    for row in elements(xml, "row") {
+        let mut cells: Vec<String> = Vec::new();
+        for (i, cell) in elements(row.inner, "c").iter().enumerate() {
+            let column = cell.attribute("r").and_then(column_of).unwrap_or(i);
+            if column >= MAX_COLUMNS {
+                break;
+            }
+            cells.resize(cells.len().max(column + 1), String::new());
+            // A line break inside a cell would look like a new row.
+            cells[column] = cell_value(cell, shared).replace(['\r', '\n'], " ");
+        }
+        if cells.iter().all(|c| c.trim().is_empty()) {
+            continue;
+        }
+        if lines.len() == MAX_ROWS {
+            lines.push("…".to_string());
+            break;
+        }
+        lines.push(cells.join("\t").trim_end().to_string());
+    }
+    lines.join("\n")
+}
+
+/// XLSX: the top left of the first sheet.
 pub fn preview_xlsx(path: &Path) -> Result<String, String> {
     let meta = std::fs::metadata(path).map_err(|e| format!("无法读取元数据: {}", e))?;
     if meta.len() > MAX_OFFICE_SIZE {
@@ -270,7 +334,7 @@ pub fn preview_xlsx(path: &Path) -> Result<String, String> {
     let mut archive = ZipArchive::new(file).map_err(|e| format!("不是有效的 XLSX 文件: {}", e))?;
 
     let shared = read_zip_entry_string(&mut archive, "xl/sharedStrings.xml").unwrap_or_default();
-    let shared_strings = extract_tag_texts(&shared, "t");
+    let shared = shared_strings(&shared);
 
     let mut sheet_name = None;
     for i in 0..archive.len() {
@@ -287,41 +351,14 @@ pub fn preview_xlsx(path: &Path) -> Result<String, String> {
         return Ok("📊 Excel · （未找到工作表）".to_string());
     };
     let sheet_xml = read_zip_entry_string(&mut archive, &sheet).unwrap_or_default();
-    let values = extract_tag_texts(&sheet_xml, "v");
-
-    let mut out = String::from("📊 Excel 工作表预览\n\n");
-    let mut count = 0;
-    for v in values.iter().take(100) {
-        let display = if let Ok(idx) = v.parse::<usize>() {
-            shared_strings
-                .get(idx)
-                .cloned()
-                .unwrap_or_else(|| v.clone())
-        } else {
-            v.clone()
-        };
-        if display.trim().is_empty() {
-            continue;
-        }
-        out.push_str(&display);
-        out.push('\t');
-        count += 1;
-        if count % 6 == 0 {
-            out.push('\n');
-        }
-        if out.len() >= MAX_CHARS {
-            out.push_str("\n…");
-            break;
-        }
+    let mut text = sheet_text(&sheet_xml, &shared);
+    if text.is_empty() {
+        text = shared[..shared.len().min(MAX_ROWS)].join("\n");
     }
-    if count == 0 {
-        for s in shared_strings.iter().take(40) {
-            out.push_str(s);
-            out.push('\n');
-            if out.len() >= MAX_CHARS {
-                break;
-            }
-        }
+    let mut out = format!("📊 Excel 工作表预览\n\n{text}");
+    if let Some((end, _)) = out.char_indices().nth(MAX_CHARS) {
+        out.truncate(end);
+        out.push_str("\n…");
     }
     Ok(out.trim_end().to_string())
 }
@@ -342,6 +379,70 @@ mod tests {
         let xml = r#"<w:t>A &amp; B &lt;C&gt;</w:t>"#;
         let texts = extract_tag_texts(xml, "t");
         assert_eq!(texts, vec!["A & B <C>"]);
+    }
+
+    #[test]
+    fn entities_are_decoded_once() {
+        assert_eq!(decode_xml_entities("&amp;lt; &lt; &amp;"), "&lt; < &");
+    }
+
+    /// A workbook as Excel writes it: 张三 3, 李四 1, with formatted, empty and
+    /// annotated shared strings before the ones the rows use.
+    fn workbook(name: &str, sheet_data: &str) -> std::path::PathBuf {
+        use std::io::Write;
+        const STRINGS: &str = r#"<sst count="6"><si><t>姓名</t></si><si><r><t>数</t></r><r><rPr><b/></rPr><t>量</t></r></si><si><t/></si><si><t>张三</t><rPh sb="0" eb="1"><t>ZHANG</t></rPh></si><si/><si><t xml:space="preserve">李四 </t></si></sst>"#;
+        let path = std::env::temp_dir().join(format!("fz-{name}-{}.xlsx", std::process::id()));
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        let options = zip::write::SimpleFileOptions::default();
+        for (entry, xml) in [
+            ("xl/sharedStrings.xml", STRINGS.to_string()),
+            (
+                "xl/worksheets/sheet1.xml",
+                format!("<worksheet><sheetData>{sheet_data}</sheetData></worksheet>"),
+            ),
+        ] {
+            zip.start_file(entry, options).unwrap();
+            zip.write_all(xml.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        path
+    }
+
+    fn rows(name: &str, sheet_data: &str) -> Vec<String> {
+        let path = workbook(name, sheet_data);
+        let text = preview_xlsx(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        text.lines().skip(2).map(str::to_string).collect()
+    }
+
+    #[test]
+    fn xlsx_numbers_stay_numbers_and_strings_keep_their_place() {
+        let data = r#"<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row>
+<row r="2"><c r="A2" t="s"><v>3</v></c><c r="B2"><v>3</v></c></row>
+<row r="3"><c r="A3" t="s"><v>5</v></c><c r="B3" s="4"><v>1</v></c></row>"#;
+        assert_eq!(rows("numbers", data), ["姓名\t数量", "张三\t3", "李四 \t1"]);
+    }
+
+    #[test]
+    fn xlsx_cell_types_gaps_and_float_noise() {
+        let data = r#"<row r="1"><c r="A1"><v>0.30000000000000004</v></c><c r="C1" t="b"><v>1</v></c><c r="D1" t="str"><f>"a"</f><v>a&amp;b</v></c><c r="E1" t="inlineStr"><is><t>行内
+文字</t></is></c><c r="F1" t="e"><v>#DIV/0!</v></c></row>
+<row r="2" spans="1:3"/><row r="3"><c r="A3" s="1"/></row>
+<row r="4"><c r="B4"><v>1.5E-3</v></c><c r="C4" t="s"><v>99</v></c><c r="XFD4"><v>7</v></c></row>"#;
+        assert_eq!(
+            rows("types", data),
+            ["0.3\t\tTRUE\ta&b\t行内 文字\t#DIV/0!", "\t0.0015\t…"]
+        );
+    }
+
+    #[test]
+    fn xlsx_shows_the_first_rows_of_a_long_sheet() {
+        let data: String = (1..=100)
+            .map(|i| format!(r#"<row r="{i}"><c r="A{i}"><v>{i}</v></c></row>"#))
+            .collect();
+        let rows = rows("long", &data);
+        assert_eq!(rows.len(), MAX_ROWS + 1);
+        assert_eq!((rows[39].as_str(), rows[40].as_str()), ("40", "…"));
     }
 
     #[test]

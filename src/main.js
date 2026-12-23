@@ -38,6 +38,7 @@ import {
   closeSettings,
   initSettingsUI,
   syncGeneralSettingsUI,
+  refreshShortcutNotice,
 } from "./js/settings-ui.js";
 
 // Global error diagnostics forwarded to the Rust backend console
@@ -128,6 +129,12 @@ function setApps(apps) {
   refreshAppSearch();
 }
 
+// The app count; a hotkey that does not work matters more.
+function showAppStatus(text) {
+  if (footerStatus)
+    footerStatus.textContent = state.shortcutNotice || `${APP_VERSION} · ${text}`;
+}
+
 async function registerTauriListeners() {
   if (!listen) return;
 
@@ -138,8 +145,7 @@ async function registerTauriListeners() {
         `[FromZero] Received background apps update: ${newApps.length} apps`,
       );
       setApps(newApps);
-      if (footerStatus)
-        footerStatus.textContent = `${APP_VERSION} · 已更新 ${state.appItems.length} 个应用`;
+      showAppStatus(`已更新 ${state.appItems.length} 个应用`);
     }),
     listen("icon-ready", (event) => {
       const appPath = event.payload;
@@ -185,13 +191,12 @@ async function loadApps() {
     // A newer apps-updated event can beat the cached scan response.
     if (state.appItems !== previous) return;
     setApps(apps);
-    if (footerStatus)
-      footerStatus.textContent = `${APP_VERSION} · 已成功加载 ${state.appItems.length} 个应用`;
+    showAppStatus(`已成功加载 ${state.appItems.length} 个应用`);
     console.log(`[FromZero] Loaded ${state.appItems.length} apps`);
   } catch (error) {
     console.error("[FromZero] Scan error:", error);
     if (footerStatus)
-      footerStatus.textContent = `${APP_VERSION} · 应用扫描失败，请检查日志`;
+      footerStatus.textContent = `${APP_VERSION} · 应用列表加载失败，请退出后重新打开`;
   }
 }
 
@@ -317,6 +322,7 @@ window.addEventListener("DOMContentLoaded", async () => {
     bindCoreUiEvents();
     initSettingsUI();
     if (searchInput) searchInput.focus();
+    await refreshShortcutNotice();
 
     // Register before scan_apps: a warm-cache scan starts its background
     // refresh immediately and could otherwise emit apps-updated before the UI

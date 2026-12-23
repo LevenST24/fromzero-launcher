@@ -15,7 +15,7 @@ after(async () => browser?.close());
 
 // Serve the actual UI without a network server. All OS actions and disk reads
 // are intercepted so these tests never launch an app or inspect user files.
-async function launcher(t, { delayScan = false } = {}) {
+async function launcher(t, { delayScan = false, shortcut = {}, status = "已成功加载" } = {}) {
   const page = await browser.newPage({ viewport: { width: 640, height: 450 } });
   page.setDefaultTimeout(5000);
   const errors = [];
@@ -33,7 +33,8 @@ async function launcher(t, { delayScan = false } = {}) {
   });
   await page.clock.install({ time: new Date("2025-01-01T00:00:00Z") });
   await page.clock.pauseAt(new Date("2025-01-01T00:01:00Z"));
-  await page.addInitScript((delayScan) => {
+  await page.addInitScript(([delayScan, shortcut]) => {
+    window.shortcut = shortcut;
     window.calls = [];
     window.pending = [];
     window.listeners = {};
@@ -42,6 +43,7 @@ async function launcher(t, { delayScan = false } = {}) {
     const invoke = async (cmd, args) => {
       calls.push({ cmd, ...args });
       if (cmd === "get_settings") return { web_engines: { g: "https://example.org/?q={}" } };
+      if (cmd === "shortcut_status") return window.shortcut;
       if (cmd === "glass_backend") return "native";
       if (cmd === "scan_apps") {
         return delayScan ? new Promise((resolve) => { window.finishScan = resolve; }) : [];
@@ -50,12 +52,18 @@ async function launcher(t, { delayScan = false } = {}) {
         if (args.query === "slow") {
           return new Promise((resolve) => pending.push(resolve));
         }
-        const names = { w: ["微信", "微信助手", "WPS"], wx: ["微信", "微信助手"] }[args.query];
+        const names = {
+          w: ["微信", "微信助手", "WPS"],
+          wx: ["微信", "微信助手"],
+          "g hub": ["Logitech G HUB", "Big Hub"],
+          "f lux": ["F lux"],
+        }[args.query];
         if (names) {
           return names.map((name) => ({ name, path: name + ".lnk", target: name, icon_path: iconPaths[name] }));
         }
         return [];
       }
+      if (cmd === "open_file") return window.answers?.shift() ?? true;
       if (["search_files", "list_directory", "read_preview_bytes"].includes(cmd)) {
         return new Promise((resolve) => pending.push(resolve));
       }
@@ -71,12 +79,12 @@ async function launcher(t, { delayScan = false } = {}) {
       window: { getCurrentWindow: () => ({ hide: () => invoke("hide") }) },
       event: { listen: async (name, cb) => { listeners[name] = cb; } },
     };
-  }, delayScan);
+  }, [delayScan, shortcut]);
   await page.goto("https://launcher.test/index.html");
   if (delayScan) {
     await page.waitForFunction(() => typeof window.finishScan === "function");
   } else {
-    await page.locator("#footer-status").filter({ hasText: "已成功加载" }).waitFor({ state: "attached" });
+    await page.locator("#footer-status").filter({ hasText: status }).waitFor({ state: "attached" });
   }
   return {
     page,
@@ -114,6 +122,10 @@ test("Enter on a matching app bypasses the inline scan", async (t) => {
   await page.clock.runFor(500);
   assert.equal((await calls("search_files")).length, 0);
   assert.equal((await calls("launch_app"))[0].path, "微信.lnk");
+  // The launcher is gone before the settings file is written.
+  const order = await page.evaluate(() =>
+    window.calls.map((c) => c.cmd).filter((cmd) => ["launch_app", "hide", "bump_recent_app"].includes(cmd)));
+  assert.deepEqual(order, ["launch_app", "hide", "bump_recent_app"]);
 });
 
 test("a new query cancels a pending Enter even during debounce", async (t) => {
@@ -161,6 +173,23 @@ test("IME composition, short queries and web prefixes avoid file scans", async (
   await input.press("Enter");
   assert.equal((await calls("open_search"))[0].url, "https://example.org/?q=a%20%26%20b");
   assert.deepEqual(await calls("search_files"), []);
+});
+
+test("an app named like a search prefix comes before the web and file results", async (t) => {
+  const { page, input, calls, titles, resolve } = await launcher(t);
+  await input.fill("G  Hub");
+  // "Big Hub" only contains the text inside a word.
+  assert.deepEqual(await titles(), ["Logitech G HUB", "在 Google 搜索“Hub”"]);
+  await input.press("Enter");
+  assert.equal((await calls("launch_app"))[0].path, "Logitech G HUB.lnk");
+  assert.deepEqual(await calls("open_search"), []);
+
+  await input.fill("f lux");
+  assert.deepEqual(await titles(), ["F lux"]);
+  await page.clock.runFor(180);
+  await resolve([file("lux.txt")]);
+  assert.deepEqual(await titles(), ["F lux", "lux.txt"]);
+  assert.equal(await input.getAttribute("aria-activedescendant"), "result-option-0");
 });
 
 test("directory filtering keeps the drive root and ignores unrelated app refreshes", async (t) => {
@@ -236,6 +265,30 @@ test("holding Enter does not confirm a system action", async (t) => {
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
   await input.press("Enter");
   assert.deepEqual(await calls("execute_sys_command"), []);
+});
+
+test("a found installer runs only after a second Enter, asked again after hiding", async (t) => {
+  const { input, page, calls, titles, resolve } = await launcher(t);
+  await page.evaluate(() => {
+    window.answers = [false, false, true];
+  });
+  await input.fill("f setup");
+  await page.clock.runFor(180);
+  await resolve([file("setup.exe")]);
+  await input.press("Enter");
+  assert.deepEqual(await titles(), ["运行“setup.exe”？"]);
+  assert.equal(await page.locator(".result-item.danger .result-action").textContent(), "↵ 确认");
+  assert.deepEqual(await calls("hide"), []);
+
+  await input.press("Escape");
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await page.clock.runFor(180);
+  await resolve([file("setup.exe")]);
+  assert.deepEqual(await titles(), ["setup.exe"]);
+  await input.press("Enter");
+  await input.press("Enter");
+  assert.deepEqual((await calls("open_file")).map((c) => c.confirmed), [false, false, true]);
+  assert.equal((await calls("hide")).length, 2);
 });
 
 test("a second query can finish before a cancelled disk request", async (t) => {
@@ -410,6 +463,39 @@ test("an app list refresh while hidden waits for the next summon", async (t) => 
   assert.equal((await calls("search_apps")).length, 2);
 });
 
+test("typing right after summoning keeps every letter", async (t) => {
+  const { page, input } = await launcher(t);
+  await input.fill("old");
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await page.keyboard.type("w");
+  await page.clock.runFor(500);
+  await page.keyboard.type("x");
+  assert.equal(await input.inputValue(), "wx");
+  // Settings that were left open keep the keyboard.
+  await page.locator("#settings-toggle").click();
+  await page.clock.runFor(500);
+  await page.locator("#custom-dirs-input").focus();
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await page.clock.runFor(500);
+  assert.equal(await page.evaluate(() => document.activeElement.id), "custom-dirs-input");
+});
+
+test("a click into the PDF is no blur; leaving the launcher from there hides it", async (t) => {
+  const { page, calls } = await launcher(t);
+  await page.clock.runFor(1000);
+  await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+  await page.clock.runFor(500);
+  assert.deepEqual(await calls("stop_bg_capture"), []);
+  assert.deepEqual(await calls("hide"), []);
+  await page.evaluate(() => {
+    document.hasFocus = () => false;
+    listeners["tauri://blur"]({});
+  });
+  await page.clock.runFor(500);
+  assert.equal((await calls("stop_bg_capture")).length, 1);
+  assert.equal((await calls("hide")).length, 1);
+});
+
 test("a late icon replaces the placeholder in a kept row and on the home page", async (t) => {
   const { page, input } = await launcher(t);
   const placeholder = (selector) => page.locator(selector).and(page.locator('[data-kind="app"]'));
@@ -504,6 +590,26 @@ test("the theme previews at once and cancelling restores it", async (t) => {
   assert.equal(await theme(), "dark");
 });
 
+test("the system theme follows Windows until another one is chosen", async (t) => {
+  const { page, calls } = await launcher(t);
+  const theme = () => page.locator("html").getAttribute("data-theme");
+  await page.emulateMedia({ colorScheme: "light" });
+  assert.equal(await theme(), "dark");
+  await page.locator("#settings-toggle").click();
+  await page.locator("#theme-select").selectOption("system");
+  assert.equal(await theme(), "light");
+  await page.locator("#settings-save").click();
+  assert.equal((await calls("update_settings"))[0].settings.theme, "system");
+  await page.emulateMedia({ colorScheme: "dark" });
+  await page.waitForFunction(() => document.documentElement.dataset.theme === "dark");
+  await page.locator("#settings-toggle").click();
+  assert.equal(await page.locator("#theme-select").inputValue(), "system");
+  await page.locator("#theme-select").selectOption("light");
+  await page.emulateMedia({ colorScheme: "light" });
+  await page.emulateMedia({ colorScheme: "dark" });
+  assert.equal(await theme(), "light");
+});
+
 test("dragging a slider leaves only its own row over the launcher", async (t) => {
   const { page } = await launcher(t);
   await page.locator("#settings-toggle").click();
@@ -513,4 +619,24 @@ test("dragging a slider leaves only its own row over the launcher", async (t) =>
   assert.equal(await page.locator(".peek .peeking #slider-search-height").count(), 1);
   await page.clock.runFor(1000);
   assert.equal(await page.locator(".peek").count(), 0);
+});
+
+test("a taken hotkey is named in the footer and in settings until it works", async (t) => {
+  const wanted = "Ctrl+Alt+Space";
+  const { page } = await launcher(t, {
+    shortcut: { wanted, active: "Ctrl+Shift+Space" },
+    status: "Ctrl+Alt+Space 被占用，请用 Ctrl+Shift+Space",
+  });
+  assert.equal(await page.locator("#footer-status").evaluate((el) => el.scrollWidth <= el.clientWidth), true);
+  // An app refresh does not replace it with the app count.
+  await appList(page, 2);
+  assert.match(await page.locator("#footer-status").textContent(), /被占用/);
+  await page.locator("#settings-toggle").click();
+  assert.equal(await page.locator("#shortcut-notice").isVisible(), true);
+  assert.equal(await page.locator("#shortcut-display").textContent(), wanted);
+  await page.evaluate((wanted) => { window.shortcut = { wanted, active: wanted }; }, wanted);
+  await page.locator("#settings-save").click();
+  await page.locator("#footer-status").filter({ hasText: "设置已保存" }).waitFor({ state: "attached" });
+  await page.locator("#settings-toggle").click();
+  assert.equal(await page.locator("#shortcut-notice").isVisible(), false);
 });
