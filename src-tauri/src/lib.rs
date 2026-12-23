@@ -1,6 +1,8 @@
 mod capture;
 mod commands;
 mod dwm;
+#[cfg(any(target_os = "windows", test))]
+mod environment;
 #[cfg(target_os = "windows")]
 mod idle;
 mod indexer;
@@ -296,6 +298,10 @@ pub fn run() {
                 tauri::WindowEvent::Destroyed => crate::capture::stop(),
                 _ => {}
             });
+
+            // From here on, changes to the user's variables are noticed.
+            #[cfg(target_os = "windows")]
+            std::thread::spawn(environment::follow);
 
             // 1. Load settings
             #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]

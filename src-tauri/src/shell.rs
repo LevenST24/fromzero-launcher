@@ -47,6 +47,7 @@ pub fn open(target: &str, directory: Option<&Path>) -> Result<()> {
     use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW};
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
+    crate::environment::follow();
     let _com = ComApartment::enter();
     let target = wide(Path::new(target));
     let directory = directory.map(wide);
