@@ -69,6 +69,8 @@ async function launcher(t, { delayScan = false, shortcut = {}, status = "已成�
         return new Promise((resolve) => pending.push(resolve));
       }
       if (cmd === "get_file_preview") {
+        const media = /\.(wav|wma)$/.test(args.path);
+        if (media) return { file_type: "audio", content: "asset" };
         return args.path.endsWith(".pdf")
           ? { file_type: "pdf", content: "blob" }
           : { file_type: "text", content: "Text of " + args.path };
@@ -266,6 +268,44 @@ test("a delayed PDF cannot replace the next file's preview", async (t) => {
   await resolve([1, 2, 3]);
   assert.equal(await page.locator("#preview-content").textContent(), "Text of C:\\doc.txt");
   assert.equal(await page.locator("iframe").count(), 0);
+});
+
+test("a playing preview stops when the launcher hides; an unplayable one says so", async (t) => {
+  const { page, input, resolve } = await launcher(t);
+  await page.evaluate(() => {
+    // One second of silence.
+    const bytes = new Uint8Array(44 + 8000).fill(128);
+    const view = new DataView(bytes.buffer);
+    const text = (at, s) => [...s].forEach((c, i) => view.setUint8(at + i, c.charCodeAt(0)));
+    text(0, "RIFF"); text(8, "WAVEfmt "); text(36, "data");
+    view.setUint32(4, 36 + 8000, true);
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
+    view.setUint32(24, 8000, true);
+    view.setUint32(28, 8000, true);
+    view.setUint16(32, 1, true);
+    view.setUint16(34, 8, true);
+    view.setUint32(40, 8000, true);
+    const url = (data, type) => URL.createObjectURL(new Blob([data], { type }));
+    iconFiles["C:\\a.wav"] = url(bytes, "audio/wav");
+    iconFiles["C:\\b.wma"] = url(new Uint8Array(64), "audio/x-ms-wma");
+  });
+  await input.fill("f a");
+  await page.clock.runFor(180);
+  await resolve([file("a.wav"), file("b.wma")]);
+  await page.clock.runFor(100);
+  const player = page.locator("#preview-content audio");
+  await player.evaluate(async (audio) => { audio.loop = true; await audio.play(); });
+  assert.equal(await player.evaluate((audio) => audio.paused), false);
+  await page.evaluate(() => {
+    document.hasFocus = () => false;
+    window.dispatchEvent(new Event("blur"));
+  });
+  assert.equal(await player.evaluate((audio) => audio.paused), true);
+  await input.press("ArrowDown");
+  await page.clock.runFor(100);
+  await page.locator("#preview-content", { hasText: "无法在这里播放" }).waitFor();
 });
 
 test("late app results do not replace a newer query or schedule another crawl", async (t) => {
