@@ -207,6 +207,29 @@ test("a folder that cannot be listed is opened by its real path", async (t) => {
   assert.deepEqual((await calls("open_folder")).map((c) => c.path), Array(2).fill("C:\\Users\\me\\AppData\\Roaming\\"));
 });
 
+test("a drive that was not ready is looked at again at the next summon", async (t) => {
+  const { page, input, titles, resolve } = await launcher(t);
+  const hideAndSummon = () => page.evaluate(() => {
+    document.hasFocus = () => false;
+    window.dispatchEvent(new Event("blur"));
+    delete document.hasFocus;
+    window.dispatchEvent(new Event("focus"));
+  });
+  await page.evaluate(() => { window.failures = { list_directory: "没有这个文件夹" }; });
+  await input.fill("E:\\");
+  await page.clock.runFor(180);
+  const failed = page.locator(".result-title", { hasText: "打开文件夹“E:\\”" });
+  await failed.waitFor();
+  await hideAndSummon();
+  assert.deepEqual(await titles(), ["打开文件夹“E:\\”"]);
+  await page.evaluate(() => { window.failures = {}; });
+  await hideAndSummon();
+  await page.waitForFunction(() => pending.length === 1);
+  await resolve([file("photo.jpg")]);
+  await failed.waitFor({ state: "detached" });
+  assert.deepEqual(await titles(), ["photo.jpg"]);
+});
+
 test("a new query cancels a pending Enter even during debounce", async (t) => {
   const { input, calls, resolve, titles, page } = await launcher(t);
   await input.fill("f old");
