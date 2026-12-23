@@ -6,6 +6,8 @@
 mod archive;
 mod office;
 
+use crate::order::Name;
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -46,8 +48,6 @@ const BLOB: &str = "blob";
 
 const MAX_IMAGE: u64 = 25 * 1024 * 1024;
 const MAX_PDF: u64 = 40 * 1024 * 1024;
-const MAX_AUDIO: u64 = 80 * 1024 * 1024;
-const MAX_VIDEO: u64 = 100 * 1024 * 1024;
 const TEXT_BYTES: u64 = 48 * 1024;
 const TEXT_LINES: usize = 40;
 const FOLDER_ITEMS: usize = 20;
@@ -81,9 +81,9 @@ fn classify(ext: &str) -> PreviewKind {
         "mp4" | "webm" | "ogv" | "mov" | "mkv" | "avi" => PreviewKind::Video,
 
         // Office Open XML (text extract)
-        "pptx" | "pptm" => PreviewKind::OfficePptx,
-        "docx" | "docm" => PreviewKind::OfficeDocx,
-        "xlsx" | "xlsm" => PreviewKind::OfficeXlsx,
+        "pptx" | "pptm" | "ppsx" | "potx" => PreviewKind::OfficePptx,
+        "docx" | "docm" | "dotx" => PreviewKind::OfficeDocx,
+        "xlsx" | "xlsm" | "xltx" => PreviewKind::OfficeXlsx,
 
         // Archives (entry list)
         "7z" => PreviewKind::Archive7z,
@@ -127,27 +127,41 @@ fn preview_folder(
     modified: u64,
     is_hidden: &dyn Fn(&std::fs::DirEntry) -> bool,
 ) -> FilePreview {
-    let mut items = Vec::new();
+    // The first ones as in Explorer, folders before files.
+    let mut items = BTreeMap::new();
+    let mut more = 0;
     if let Ok(entries) = std::fs::read_dir(path) {
-        for entry in entries.flatten() {
-            if items.len() >= FOLDER_ITEMS {
-                break;
-            }
+        for (position, entry) in entries.flatten().enumerate() {
             if is_hidden(&entry) {
                 continue;
             }
-            let name = entry.file_name().to_string_lossy().to_string();
-            let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-            items.push(format!("{} {}", if is_dir { "📁" } else { "📄" }, name));
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+            let key = (!is_dir, Name::new(&name), position);
+            if items.len() == FOLDER_ITEMS {
+                more += 1;
+                if items.last_key_value().is_some_and(|(last, _)| key >= *last) {
+                    continue;
+                }
+                items.pop_last();
+            }
+            items.insert(key, name);
         }
     }
-    ok("folder", items.join("\n"), 0, modified)
+    let mut lines: Vec<_> = items
+        .iter()
+        .map(|((is_file, ..), name)| format!("{} {name}", if *is_file { "📄" } else { "📁" }))
+        .collect();
+    if more > 0 {
+        lines.push(format!("… 另有 {more} 项未显示"));
+    }
+    ok("folder", lines.join("\n"), 0, modified)
 }
 
 /// UTF-8, UTF-16 with a byte order mark (Notepad's "Unicode"), or else GBK,
 /// which older Chinese programs write. None if it is not text. `cut`: the file
 /// goes on after `bytes`, which may then end inside a character.
-fn decode_text(bytes: &[u8], cut: bool) -> Option<String> {
+pub fn decode_text(bytes: &[u8], cut: bool) -> Option<String> {
     let utf16 = |unit: fn([u8; 2]) -> u16| {
         let units: Vec<u16> = bytes[2..]
             .chunks_exact(2)
@@ -237,9 +251,12 @@ fn extract_or_err(
 ) -> FilePreview {
     match result {
         Ok(content) => ok(label, content, size, modified),
-        Err(e) => ok(label, format!("预览失败: {}", e), size, modified),
+        Err(e) => ok(label, format!("无法预览：{}", e), size, modified),
     }
 }
+
+/// For a path on the network, or one that leads there.
+pub const NOT_LOCAL: &str = "不支持网络位置";
 
 /// A result can be older than the file.
 pub const GONE: &str = "文件不在了，可能已移走或删除";
@@ -259,7 +276,7 @@ pub fn build_preview(
     path: &Path,
     is_hidden: &dyn Fn(&std::fs::DirEntry) -> bool,
 ) -> Result<FilePreview, String> {
-    let metadata = std::fs::metadata(path).map_err(|e| format!("无法读取元数据: {}", e))?;
+    let metadata = std::fs::metadata(path).map_err(|e| read_error(&e, GONE))?;
     let size = metadata.len();
     let modified = metadata
         .modified()
@@ -302,8 +319,9 @@ pub fn build_preview(
             size,
             modified,
         ),
-        PreviewKind::Audio => ok(label, asset_or_too_large(size, MAX_AUDIO), size, modified),
-        PreviewKind::Video => ok(label, asset_or_too_large(size, MAX_VIDEO), size, modified),
+        // Of any size: the player asks for the parts it needs, and the asset
+        // protocol answers with at most 1 MB at a time.
+        PreviewKind::Audio | PreviewKind::Video => ok(label, ASSET.to_string(), size, modified),
         PreviewKind::Text => preview_text_file(path, size, modified),
         PreviewKind::OfficePptx => {
             extract_or_err(label, office::preview_pptx(path), size, modified)
@@ -349,11 +367,11 @@ pub fn build_preview(
 pub fn resolve_preview_path(raw: &str, is_safe: &dyn Fn(&Path) -> bool) -> Result<PathBuf, String> {
     let path = PathBuf::from(raw);
     if !is_safe(&path) {
-        return Err("安全限制: 不允许访问网络或共享(UNC)路径。".to_string());
+        return Err(NOT_LOCAL.to_string());
     }
-    let path = path.canonicalize().map_err(|e| read_error(&e, GONE))?;
+    let path = crate::commands::real_path(&path).map_err(|e| read_error(&e, GONE))?;
     if !is_safe(&path) {
-        return Err("安全限制: 路径解析后指向网络、共享或设备路径。".to_string());
+        return Err(NOT_LOCAL.to_string());
     }
     if !path.exists() {
         return Err(format!("文件不存在: {}", raw));
@@ -405,6 +423,29 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_shows_its_first_names_and_counts_the_rest() {
+        let dir = std::env::temp_dir().join(format!("fz-{}-folder", std::process::id()));
+        std::fs::create_dir_all(dir.join("练习")).unwrap();
+        for i in 1..=19 {
+            std::fs::write(dir.join(format!("第{i}章.txt")), b"x").unwrap();
+        }
+        let lines = || -> Vec<String> {
+            let preview = build_preview(&dir, &|entry| entry.file_name() == "hidden").unwrap();
+            preview.content.lines().map(str::to_string).collect()
+        };
+        let mut wanted = vec!["📁 练习".to_string()];
+        wanted.extend((1..=19).map(|i| format!("📄 第{i}章.txt")));
+        std::fs::write(dir.join("hidden"), b"x").unwrap();
+        assert_eq!(lines(), wanted);
+        for i in 20..=22 {
+            std::fs::write(dir.join(format!("第{i}章.txt")), b"x").unwrap();
+        }
+        wanted.push("… 另有 3 项未显示".to_string());
+        assert_eq!(lines(), wanted);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn text_encodings() {
         let text = |bytes: &[u8]| decode_text(bytes, false);
         assert_eq!(text("说明\r\n".as_bytes()).unwrap(), "说明\r\n");
@@ -446,6 +487,22 @@ mod tests {
         assert_eq!(preview("c.dat", b"ab\xFF\xFF\x80c"), nothing);
         assert_eq!(preview("empty", b""), nothing);
         assert_eq!(preview("a.rtf", b"{\\rtf1 x}"), nothing);
+    }
+
+    #[test]
+    fn long_films_and_recordings_are_played() {
+        for (name, kind) in [("film.mp4", "video"), ("concert.wav", "audio")] {
+            let path = std::env::temp_dir().join(format!("fz-{}-{name}", std::process::id()));
+            // Sparse: only its length is large.
+            let file = std::fs::File::create(&path).unwrap();
+            file.set_len(3 * 1024 * 1024 * 1024).unwrap();
+            let preview = build_preview(&path, &|_| false).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(
+                (preview.file_type.as_str(), &*preview.content),
+                (kind, ASSET)
+            );
+        }
     }
 
     #[test]

@@ -70,6 +70,25 @@ function resultIndexFromEvent(event) {
     : null;
 }
 
+// A Chinese input method types 》 for >, C：、 for C:\ and baidu。com for
+// baidu.com. Put right where only a command, a path or an address makes sense.
+function useLatinPunctuation(event) {
+  // Deleting back to a 、 is no typing.
+  if (event?.inputType?.startsWith("delete")) return;
+  const typed = searchInput.value;
+  const text = typed
+    .replace(/^》/, ">")
+    .replace(/^(\s*(?:[a-z]|https?))：/i, "$1:")
+    // Not in "一、总结.docx".
+    .replace(/^(\s*[a-z]:(?:.*\\(?!(?:\d{1,2}|[一二三四五六七八九十]+)、$)[^\\]*)?)、$/i, "$1\\")
+    .replace(/^\s*[a-z\d-]+(?:[.。][a-z\d-]+)+(?=$|[/:?#])/i, (host) =>
+      host.replaceAll("。", "."));
+  if (text === typed) return;
+  const caret = searchInput.selectionStart;
+  searchInput.value = text;
+  searchInput.setSelectionRange(caret, caret);
+}
+
 function bindCoreUiEvents() {
   if (searchInput) {
     searchInput.addEventListener("compositionstart", () => {
@@ -78,10 +97,13 @@ function bindCoreUiEvents() {
     });
     searchInput.addEventListener("compositionend", () => {
       state.isComposing = false;
+      useLatinPunctuation();
       void handleSearch({ deferFiles: true });
     });
-    searchInput.addEventListener("input", () => {
-      if (!state.isComposing) void handleSearch({ deferFiles: true });
+    searchInput.addEventListener("input", (event) => {
+      if (state.isComposing) return;
+      useLatinPunctuation(event);
+      void handleSearch({ deferFiles: true });
     });
   }
 
@@ -108,6 +130,14 @@ function bindCoreUiEvents() {
     const field = event.target instanceof Element &&
       event.target.closest('input[type="text"], .preview-content');
     if (!field) event.preventDefault();
+  });
+  // Names and paths that are cut off show whole in a tooltip.
+  const mayBeCut =
+    ".recent-name, .result-title, .result-subtitle, .preview-header, .folder-list span";
+  window.addEventListener("pointermove", ({ target }) => {
+    if (!(target instanceof Element) || !target.matches(mayBeCut)) return;
+    if (target.scrollWidth > target.clientWidth) target.title = target.textContent;
+    else target.removeAttribute("title");
   });
   window.addEventListener("focus", resumeSearch);
 
@@ -143,6 +173,7 @@ function bindCoreUiEvents() {
 
 function setApps(apps) {
   state.appItems = apps;
+  state.appsLoaded = true;
   state.appsByPath = new Map(apps.map((app) => [app.path, app]));
   renderRecentApps();
   refreshAppSearch();
@@ -168,7 +199,14 @@ async function registerTauriListeners() {
         `[FromZero] Received background apps update: ${newApps.length} apps`,
       );
       setApps(newApps);
-      showAppStatus(`已更新 ${state.appItems.length} 个应用`);
+      showAppStatus(`应用列表已更新，共 ${state.appItems.length} 个`);
+    }),
+    // The program that held the hotkey was closed.
+    listen("shortcut-works", async () => {
+      const notice = state.shortcutNotice;
+      await refreshShortcutNotice();
+      if (notice && footerStatus?.textContent === notice)
+        showAppStatus(`共 ${state.appItems.length} 个应用`);
     }),
     listen("icon-ready", (event) => {
       const appPath = event.payload;
@@ -207,7 +245,7 @@ async function registerTauriListeners() {
 
 async function loadApps() {
   if (footerStatus)
-    footerStatus.textContent = `${APP_VERSION} · 正在扫描开始菜单...`;
+    footerStatus.textContent = `${APP_VERSION} · 正在加载应用…`;
   try {
     const previous = state.appItems;
     const apps = await invoke("scan_apps");
@@ -218,9 +256,18 @@ async function loadApps() {
     console.log(`[FromZero] Loaded ${state.appItems.length} apps`);
   } catch (error) {
     console.error("[FromZero] Scan error:", error);
+    state.appsLoaded = true;
+    renderRecentApps();
     if (footerStatus)
       footerStatus.textContent = `${APP_VERSION} · 应用列表加载失败，请退出后重新打开`;
   }
+}
+
+// The arrow keys go on from the card that Tab had reached.
+function highlightCard(button) {
+  const index = [...(recentGrid?.children ?? [])].indexOf(button);
+  clearHomeSelection();
+  for (let i = 0; i <= index; i++) handleHomeKey("ArrowRight");
 }
 
 async function handleGlobalKeys(e) {
@@ -235,12 +282,17 @@ async function handleGlobalKeys(e) {
   // Typing always searches, also after a click into the preview or with Tab on
   // a button. The key itself lands in the box, as the focus moves before that.
   const button = e.target instanceof HTMLButtonElement;
-  if (
-    e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey &&
-    !(button && e.key === " ")
-  ) {
-    searchInput?.focus();
-  }
+  const plain = !e.ctrlKey && !e.altKey && !e.metaKey;
+  const edits = plain
+    ? e.key.length === 1
+      ? !(button && e.key === " ")
+      : e.key === "Backspace" || e.key === "Delete"
+    : e.ctrlKey && !e.altKey && e.key.toLowerCase() === "v";
+  // So do the arrow keys on a button: Enter would press that button instead of
+  // opening what they highlight.
+  const leaves = button && plain && e.key.startsWith("Arrow");
+  if (edits || leaves) searchInput?.focus();
+  if (leaves) highlightCard(e.target);
   // Enter on a focused button (reached with Tab) presses that button.
   if (e.key === "Enter" && button) return;
   if (isHome() && !e.shiftKey && !e.ctrlKey && !e.altKey) {
@@ -372,6 +424,6 @@ window.addEventListener("DOMContentLoaded", async () => {
   } catch (error) {
     console.error("[FromZero] Initialization error:", error);
     if (footerStatus)
-      footerStatus.textContent = `${APP_VERSION} · 初始化失败，请重试`;
+      footerStatus.textContent = `${APP_VERSION} · 启动出错，请退出后重新打开`;
   }
 });

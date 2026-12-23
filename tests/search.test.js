@@ -68,10 +68,11 @@ async function launcher(t, { delayScan = false, shortcut = {}, status = "已成�
       if (cmd === "open_file") return window.answers?.shift() ?? true;
       if (["search_files", "list_directory", "read_preview_bytes"].includes(cmd)) {
         const answer = await new Promise((resolve) => pending.push(resolve));
-        const whole = cmd === "search_files" && Array.isArray(answer);
+        const whole = cmd !== "read_preview_bytes" && Array.isArray(answer);
         return whole ? { files: answer, complete: true } : answer;
       }
       if (cmd === "get_file_preview") {
+        if (window.previews?.[args.path]) return window.previews[args.path];
         const media = /\.(wav|wma)$/.test(args.path);
         if (media) return { file_type: "audio", content: "asset" };
         return args.path.endsWith(".pdf")
@@ -86,7 +87,8 @@ async function launcher(t, { delayScan = false, shortcut = {}, status = "已成�
       event: { listen: async (name, cb) => { listeners[name] = cb; } },
     };
   }, [delayScan, shortcut]);
-  await page.goto("https://launcher.test/index.html");
+  // The first page also waits for Edge itself, which takes long on a busy machine.
+  await page.goto("https://launcher.test/index.html", { timeout: 30_000 });
   if (delayScan) {
     await page.waitForFunction(() => typeof window.finishScan === "function");
   } else {
@@ -175,6 +177,36 @@ test("pasted paths and addresses are understood", async (t) => {
   assert.deepEqual(await titles(), ["在百度搜索“notes.md”"]);
 });
 
+test("an address is opened, not searched for, and its row says so", async (t) => {
+  const { page, input, resolve } = await launcher(t);
+  const shown = async () => [
+    await page.locator(".result-item.selected .result-action").textContent(),
+    (await page.locator("#footer-hints").textContent()).match(/Enter(..)/)[1],
+  ];
+  await input.fill("g cats");
+  assert.deepEqual(await shown(), ["↵ 搜索", "搜索"]);
+  await input.fill("https://example.org/");
+  assert.deepEqual(await shown(), ["↵ 打开", "打开"]);
+  await input.fill("D:\\Foo\\");
+  await page.clock.runFor(180);
+  await resolve([{ name: "..", path: "D:\\", is_dir: true }]);
+  await page.locator(".result-title", { hasText: "返回上级目录" }).waitFor();
+  assert.deepEqual(await shown(), ["↵ 返回", "返回"]);
+});
+
+test("a folder that cannot be listed is opened by its real path", async (t) => {
+  const { page, input, titles, calls } = await launcher(t);
+  await page.evaluate(() => { window.failures = { list_directory: "没有权限" }; });
+  for (const query of ['"C:\\Users\\me\\AppData\\Roaming\\"', "%appdata%"]) {
+    await input.fill(query);
+    await page.clock.runFor(180);
+    await page.locator(".result-title", { hasText: "打开文件夹" }).waitFor();
+    assert.deepEqual(await titles(), ["打开文件夹“C:\\Users\\me\\AppData\\Roaming\\”"], query);
+    await input.press("Enter");
+  }
+  assert.deepEqual((await calls("open_folder")).map((c) => c.path), Array(2).fill("C:\\Users\\me\\AppData\\Roaming\\"));
+});
+
 test("a new query cancels a pending Enter even during debounce", async (t) => {
   const { input, calls, resolve, titles, page } = await launcher(t);
   await input.fill("f old");
@@ -222,6 +254,42 @@ test("IME composition, short queries and web prefixes avoid file scans", async (
   assert.deepEqual(await calls("search_files"), []);
 });
 
+test("Chinese punctuation works in commands, paths and addresses", async (t) => {
+  const { page, input, titles, calls } = await launcher(t);
+  const typed = async (text) => {
+    await input.fill("");
+    await page.keyboard.insertText(text);
+    return input.inputValue();
+  };
+  assert.equal(await typed("》关机"), ">关机");
+  assert.deepEqual(await titles(), ["关闭计算机"]);
+  assert.equal(await typed("C："), "C:");
+  await page.keyboard.insertText("、");
+  assert.equal(await input.inputValue(), "C:\\");
+  await page.keyboard.insertText("文档");
+  await page.keyboard.insertText("、");
+  assert.equal(await input.inputValue(), "C:\\文档\\");
+  // But not in the name of a file.
+  for (const part of ["一", "、", "总结"]) await page.keyboard.insertText(part);
+  await page.clock.runFor(180);
+  assert.deepEqual(
+    (await calls("list_directory")).at(-1),
+    { cmd: "list_directory", path: "C:\\文档\\", searchTerm: "一、总结" },
+  );
+  await typed("C:\\第一章、二");
+  await input.press("Backspace");
+  assert.equal(await input.inputValue(), "C:\\第一章、");
+  assert.equal(await typed("baidu。com"), "baidu.com");
+  assert.equal(await typed("你好。world"), "你好。world");
+
+  // The caret stays where it was.
+  await input.fill("关机");
+  await input.press("Home");
+  await page.keyboard.insertText("》");
+  await page.keyboard.insertText(" ");
+  assert.equal(await input.inputValue(), "> 关机");
+});
+
 test("an app named like a search prefix comes before the web and file results", async (t) => {
   const { page, input, calls, titles, resolve } = await launcher(t);
   await input.fill("G  Hub");
@@ -237,6 +305,21 @@ test("an app named like a search prefix comes before the web and file results", 
   await resolve([file("lux.txt")]);
   assert.deepEqual(await titles(), ["F lux", "lux.txt"]);
   assert.equal(await input.getAttribute("aria-activedescendant"), "result-option-0");
+});
+
+test("the shortcut file of a listed app is not listed again", async (t) => {
+  const { page, input, titles, resolve } = await launcher(t);
+  const shortcut = (path) => ({ name: path.split("\\").pop(), path, extension: "lnk" });
+  await input.fill("wx");
+  await page.clock.runFor(180);
+  // The app's path in the mock is only the file name.
+  await resolve([shortcut("微信.LNK"), shortcut("D:\\old\\微信.lnk"), file("wx.txt")]);
+  assert.deepEqual(await titles(), ["微信", "微信助手", "微信.lnk", "wx.txt", "在百度搜索“wx”"]);
+  // An app that is not listed keeps its file.
+  await input.fill("f 微信");
+  await page.clock.runFor(180);
+  await resolve([shortcut("微信.lnk")]);
+  assert.deepEqual(await titles(), ["微信.lnk"]);
 });
 
 test("system commands are found by what people call them", async (t) => {
@@ -305,6 +388,8 @@ test("directory filtering keeps the drive root and ignores unrelated app refresh
 
 test("Shift+Enter on the parent row opens the folder shown; a failure is told", async (t) => {
   const { page, input, calls, resolve } = await launcher(t);
+  const footer = page.locator("#footer-status");
+  const before = await footer.textContent();
   await input.fill("D:\\Foo\\");
   await page.clock.runFor(180);
   await resolve([{ name: "..", path: "D:\\", is_dir: true }, file("a.txt")]);
@@ -314,7 +399,10 @@ test("Shift+Enter on the parent row opens the folder shown; a failure is told", 
   await page.evaluate(() => { window.failures = { show_in_folder: "文件不存在" }; });
   await input.press("ArrowDown");
   await input.press("Shift+Enter");
-  await page.locator("#footer-status", { hasText: "打开失败: 文件不存在" }).waitFor();
+  await footer.filter({ hasText: "没能打开：文件不存在" }).waitFor();
+  // Until the user goes on, like any other failure.
+  await input.fill("w");
+  assert.equal(await footer.textContent(), before);
 });
 
 test("a screen reader is not made to read every file it passes", async (t) => {
@@ -342,6 +430,21 @@ test("a delayed PDF cannot replace the next file's preview", async (t) => {
   await resolve([1, 2, 3]);
   assert.equal(await page.locator("#preview-content").textContent(), "Text of C:\\doc.txt");
   assert.equal(await page.locator("iframe").count(), 0);
+});
+
+test("a folder's preview says how many entries it leaves out", async (t) => {
+  const { page, input, resolve } = await launcher(t);
+  await page.evaluate(() => {
+    const content = "📁 图\n📄 a.txt\n… 另有 3 项未显示";
+    window.previews = { "C:\\big": { file_type: "folder", content } };
+  });
+  await input.fill("f big");
+  await page.clock.runFor(180);
+  await resolve([{ ...file("big"), is_dir: true }]);
+  await page.clock.runFor(80);
+  const lines = page.locator("#preview-content li");
+  assert.deepEqual(await lines.allTextContents(), ["图", "a.txt", "… 另有 3 项未显示"]);
+  assert.equal(await lines.locator("svg").count(), 2);
 });
 
 test("a playing preview stops when the launcher hides; an unplayable one says so", async (t) => {
@@ -456,6 +559,15 @@ test("typing reaches the search box after a click and after the settings", async
   await page.getByText("Text of C:\\notes.txt").dblclick();
   assert.notEqual(await page.evaluate(() => getSelection().toString()), "");
   assert.equal(await typed("a"), "C:\\a");
+
+  // So do Backspace and paste.
+  const leave = () => input.evaluate((box) => box.blur());
+  await leave();
+  await page.keyboard.press("Backspace");
+  assert.equal(await input.inputValue(), "C:\\");
+  await leave();
+  await page.keyboard.press("Control+V");
+  assert.equal(await page.evaluate(() => document.activeElement.id), "search-input");
 });
 
 test("holding Enter does not confirm a system action", async (t) => {
@@ -495,6 +607,46 @@ test("a found installer runs only after a second Enter, asked again after hiding
   assert.equal((await calls("hide")).length, 2);
 });
 
+test("summoned again while Windows still asks about a program, Enter works", async (t) => {
+  const { input, page, calls, resolve } = await launcher(t);
+  await page.evaluate(() => { window.answers = [new Promise(() => {})]; });
+  await input.fill("f setup");
+  await page.clock.runFor(180);
+  await resolve([file("setup.exe")]);
+  await input.press("Enter");
+  // A second Enter does not open it twice.
+  await input.press("Enter");
+  assert.equal((await calls("open_file")).length, 1);
+  await page.evaluate(() => {
+    document.hasFocus = () => false;
+    window.dispatchEvent(new Event("blur"));
+    delete document.hasFocus;
+    window.dispatchEvent(new Event("focus"));
+  });
+  await input.fill("wx");
+  await input.press("Enter");
+  assert.deepEqual((await calls("launch_app")).map((c) => c.path), ["微信.lnk"]);
+});
+
+test("hiding stops the reading of deeper folders; the next summon goes on", async (t) => {
+  const { input, page, calls, resolve, titles } = await launcher(t);
+  await input.fill("f report");
+  await page.clock.runFor(180);
+  await resolve({ files: [file("report.txt")], complete: false });
+  await page.waitForFunction(() => pending.length === 1);
+  await input.press("Escape");
+  assert.equal((await calls("cancel_file_search")).length, 1);
+  // The list stays, and what a cancelled search still answers is not shown.
+  assert.deepEqual(await titles(), ["report.txt"]);
+  await resolve({ files: [], complete: true });
+  assert.deepEqual(await titles(), ["report.txt"]);
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await page.waitForFunction(() => pending.length === 1);
+  assert.equal((await calls("search_files")).length, 3);
+  await resolve([file("report.txt"), file("report 2.txt")]);
+  assert.deepEqual(await titles(), ["report.txt", "report 2.txt"]);
+});
+
 test("a second query can finish before a cancelled disk request", async (t) => {
   const { input, page, titles, resolve } = await launcher(t);
   await input.fill("f old");
@@ -529,6 +681,13 @@ test("a delayed startup cache cannot overwrite the refreshed app list", async (t
   assert.deepEqual(await page.locator(".recent-name").allTextContents(), ["Editor", "绘图"]);
   await page.locator(".recent-card").last().dispatchEvent("click");
   assert.equal((await calls("launch_app"))[0].path, "Draw.exe");
+});
+
+test("the home page says that apps are still loading, not that there are none", async (t) => {
+  const { page } = await launcher(t, { delayScan: true });
+  assert.equal(await page.locator(".recent-empty").textContent(), "正在加载应用…");
+  await page.evaluate(() => finishScan([]));
+  await page.locator(".recent-empty").filter({ hasText: "无可用应用" }).waitFor();
 });
 
 test("clear the search while files are loading without restoring results", async (t) => {
@@ -654,6 +813,19 @@ test("refining a path keeps the rows until the new listing patches them", async 
   assert.equal(await page.evaluate(() => rows[0] === document.querySelector(".result-item")), true);
 });
 
+test("a folder with too many files says how many are missing", async (t) => {
+  const { page, input, titles, calls, resolve } = await launcher(t);
+  await input.fill("C:\\Big\\");
+  await page.clock.runFor(180);
+  const files = Array.from({ length: 200 }, (_, i) => file(`${i}.txt`));
+  await resolve({ files, more: 4312 });
+  const shown = await titles();
+  assert.equal(shown.length, 201);
+  assert.deepEqual(shown.slice(-2), ["199.txt", "还有 4312 项没有列出"]);
+  await page.locator(".result-item").last().dispatchEvent("dblclick");
+  assert.deepEqual(await calls("open_folder"), [{ cmd: "open_folder", path: "C:\\Big\\" }]);
+});
+
 test("hiding keeps a finished list, so summoning again repaints and asks for nothing", async (t) => {
   const { page, input, calls, resolve } = await launcher(t);
   await input.fill("wx");
@@ -760,6 +932,45 @@ test("a click into the PDF is no blur; leaving the launcher from there hides it"
   assert.equal((await calls("hide")).length, 1);
 });
 
+test("a press on an app's icon that moves a little still opens the app", async (t) => {
+  const { page, calls } = await launcher(t);
+  await page.evaluate(() => {
+    iconFiles["a.png"] = document.createElement("canvas").toDataURL();
+    listeners["apps-updated"]({
+      payload: [{ name: "App", path: "a.lnk", target: "a.exe", icon_path: "a.png" }],
+    });
+  });
+  await page.waitForFunction(() => document.querySelector("img.recent-icon")?.naturalWidth > 0);
+  const box = await page.locator("img.recent-icon").boundingBox();
+  await page.mouse.move(box.x + 12, box.y + 20);
+  await page.mouse.down();
+  await page.mouse.move(box.x + 24, box.y + 24, { steps: 6 });
+  await page.mouse.up();
+  assert.equal((await calls("launch_app"))[0]?.path, "a.lnk");
+});
+
+test("a name that is cut off shows whole in a tooltip", async (t) => {
+  const { page, input, resolve } = await launcher(t);
+  const long = "很长的名字".repeat(12);
+  const tooltip = async (selector) => {
+    await page.locator(selector).hover();
+    return page.locator(selector).getAttribute("title");
+  };
+  await page.evaluate((long) => listeners["apps-updated"]({
+    payload: ["App", long].map((name) => ({ name, path: name + ".lnk", target: "a.exe" })),
+  }), long);
+  assert.equal(await tooltip("#recent-card-0 .recent-name"), null);
+  assert.equal(await tooltip("#recent-card-1 .recent-name"), long);
+  await input.fill("C:\\");
+  await page.clock.runFor(180);
+  await resolve([file(long + ".txt"), file("b.txt")]);
+  assert.equal(await tooltip("#result-option-1 .result-title"), null);
+  assert.equal(await tooltip("#result-option-0 .result-title"), long + ".txt");
+  assert.equal(await tooltip("#result-option-0 .result-subtitle"), "C:\\" + long + ".txt");
+  await page.clock.runFor(80);
+  assert.equal(await tooltip("#preview-header"), long + ".txt");
+});
+
 test("a late icon replaces the placeholder in a kept row and on the home page", async (t) => {
   const { page, input } = await launcher(t);
   const placeholder = (selector) => page.locator(selector).and(page.locator('[data-kind="app"]'));
@@ -820,6 +1031,22 @@ test("arrow keys pick a home page app while the search box keeps focus", async (
   assert.equal(await input.getAttribute("aria-activedescendant"), "result-option-0");
 });
 
+test("the selection shows in a Windows contrast theme", async (t) => {
+  const { page, input } = await launcher(t);
+  await page.emulateMedia({ forcedColors: "active" });
+  await appList(page, 8);
+  const marked = (selector) => page.locator(selector).evaluateAll((elements) =>
+    elements.flatMap((element, i) => {
+      const { outlineStyle, backgroundImage, boxShadow } = getComputedStyle(element);
+      return [outlineStyle, backgroundImage, boxShadow].some((v) => v !== "none") ? i : [];
+    }));
+  await input.press("ArrowDown");
+  assert.deepEqual(await marked(".recent-card"), [0]);
+  await input.fill("wx");
+  await input.press("ArrowDown");
+  assert.deepEqual(await marked(".result-item"), [1]);
+});
+
 test("Enter presses a button focused with Tab", async (t) => {
   const { page, calls } = await launcher(t);
   await appList(page, 2);
@@ -827,6 +1054,25 @@ test("Enter presses a button focused with Tab", async (t) => {
   assert.equal((await calls("launch_app"))[0].path, "1.lnk");
   await page.locator("#settings-toggle").press("Enter");
   assert.equal(await page.locator("#settings-overlay.active").count(), 1);
+});
+
+test("arrow keys after Tab take Enter along to what they highlight", async (t) => {
+  const { page, input, calls } = await launcher(t);
+  const focused = () => page.evaluate(() => document.activeElement.id);
+  await appList(page, 8);
+  await page.locator(".recent-card").nth(1).focus();
+  await page.keyboard.press("ArrowRight");
+  assert.deepEqual(await page.locator(".recent-card.selected .recent-name").allTextContents(), ["App2"]);
+  assert.equal(await focused(), "search-input");
+  await page.keyboard.press("Enter");
+  assert.deepEqual((await calls("launch_app")).map((c) => c.path), ["2.lnk"]);
+
+  await input.fill("wx");
+  await page.locator("#settings-toggle").focus();
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Enter");
+  assert.deepEqual((await calls("launch_app")).map((c) => c.path), ["2.lnk", "微信助手.lnk"]);
+  assert.equal(await page.locator("#settings-overlay.active").count(), 0);
 });
 
 test("footer hints follow the selection", async (t) => {
@@ -860,6 +1106,67 @@ test("a file that does not open is reported until the user goes on", async (t) =
   assert.equal(await footer.textContent(), before);
 });
 
+// Contrast of a text with the background of the element it stands on.
+const contrast = (page, selector) => page.locator(selector).evaluate((element) => {
+  const canvas = document.createElement("canvas");
+  const context = canvas.getContext("2d");
+  context.fillStyle = "#808080"; // Whatever is behind the settings.
+  context.fillRect(0, 0, 1, 1);
+  const paint = (colour) => {
+    context.fillStyle = colour;
+    context.fillRect(0, 0, 1, 1);
+    const [r, g, b] = [...context.getImageData(0, 0, 1, 1).data].map((v) =>
+      v / 255 <= 0.03928 ? v / 255 / 12.92 : ((v / 255 + 0.055) / 1.055) ** 2.4);
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const below = [];
+  for (let e = element; e; e = e.parentElement) below.unshift(getComputedStyle(e).backgroundColor);
+  const back = below.map(paint).at(-1);
+  const text = paint(getComputedStyle(element).color);
+  return (Math.max(back, text) + 0.05) / (Math.min(back, text) + 0.05);
+});
+
+test("the coloured texts of the settings can be read in both themes", async (t) => {
+  const { page } = await launcher(t);
+  await page.addStyleTag({ content: "* { transition: none !important; }" });
+  await page.locator("#settings-toggle").click();
+  await page.locator("#record-btn").evaluate((button) => button.classList.add("recording"));
+  for (const theme of ["dark", "light"]) {
+    await page.locator("#theme-select").selectOption(theme);
+    for (const selector of [".tab-btn.active", "#record-btn", "#settings-error", "#settings-save"]) {
+      const ratio = await contrast(page, selector);
+      assert.ok(ratio >= 4.5, `${theme} ${selector}: ${ratio.toFixed(2)}`);
+    }
+  }
+});
+
+test("switches, sliders and the open tab show in a Windows contrast theme", async (t) => {
+  const { page } = await launcher(t);
+  await page.addStyleTag({ content: "* { transition: none !important; }" });
+  await page.emulateMedia({ forcedColors: "active" });
+  await page.locator("#settings-toggle").click();
+  const colour = (selector, pseudo) => page.locator(selector).evaluate((element, pseudo) =>
+    getComputedStyle(element, pseudo).backgroundColor, pseudo);
+  const toggle = "#autostart-toggle + .slider";
+  const off = [await colour(toggle), await colour(toggle, "::before")];
+  await page.locator(toggle).click();
+  const on = [await colour(toggle), await colour(toggle, "::before")];
+  assert.notEqual(off[0], off[1]);
+  assert.notEqual(on[0], on[1]);
+  assert.notEqual(on[0], off[0]);
+  assert.notEqual(await colour("#tab-btn-general"), await colour("#tab-btn-glass"));
+  await page.locator("#theme-select").selectOption("light");
+  assert.notEqual(
+    await page.locator("#tab-btn-general").evaluate((el) => getComputedStyle(el).color),
+    "rgb(34, 85, 204)",
+  );
+  await page.locator("#tab-btn-glass").click();
+  assert.match(
+    await page.locator("#slider-strength").evaluate((el) => getComputedStyle(el).backgroundImage),
+    /gradient/,
+  );
+});
+
 test("the theme previews at once and cancelling restores it", async (t) => {
   const { page } = await launcher(t);
   const theme = () => page.locator("html").getAttribute("data-theme");
@@ -885,6 +1192,7 @@ test("recorded hotkeys have the names Windows registers", async (t) => {
   assert.equal(await record({ key: "@", code: "Digit2", ctrlKey: true, shiftKey: true }), "Ctrl+Shift+2");
   assert.equal(await record({ key: "?", code: "Slash", shiftKey: true, ...alt }), "Alt+Shift+/");
   assert.equal(await record({ key: "+", code: "NumpadAdd", ...alt }), "Alt+NumAdd");
+  assert.equal(await record({ key: "z", code: "KeyZ", metaKey: true, ...alt }), "Alt+Win+Z");
   assert.equal(await record({ key: "Process", code: "KeyQ", ...alt }), "Alt+Q");
   assert.equal(await record({ key: "a", code: "KeyQ", ...alt }), "Alt+A");
   assert.equal(await record({ key: " ", code: "Space", ...alt }), "Alt+Space");
@@ -893,6 +1201,23 @@ test("recorded hotkeys have the names Windows registers", async (t) => {
   assert.equal(await record({ key: "x", code: "KeyX" }), "需含 Ctrl/Alt/Win");
   await page.locator("#record-btn").click();
   assert.equal(await shown.textContent(), "F9");
+});
+
+test("the hotkey in use can be recorded again", async (t) => {
+  const { page, calls } = await launcher(t);
+  await page.locator("#settings-toggle").click();
+  const shown = page.locator("#shortcut-display");
+  const press = () => page.evaluate(() => listeners["shortcut-pressed"]({ payload: "Alt+Space" }));
+  await press();
+  assert.equal(await shown.textContent(), "Ctrl+Alt+Space");
+  await page.locator("#record-btn").click();
+  await press();
+  assert.equal(await shown.textContent(), "Alt+Space");
+  assert.equal(await page.locator("#record-btn").textContent(), "录制");
+  // Closing the settings stops the recording too.
+  await page.locator("#record-btn").click();
+  await page.locator("#settings-cancel").click();
+  assert.deepEqual((await calls("record_shortcut")).map((c) => c.on), [true, false, true, false]);
 });
 
 test("the system theme follows Windows until another one is chosen", async (t) => {
@@ -924,6 +1249,26 @@ test("settings that cannot be applied stay open and say why", async (t) => {
   assert.deepEqual(await calls("hide"), []);
 });
 
+test("saving changes nothing that was not changed", async (t) => {
+  const { page, calls } = await launcher(t);
+  const defaults = await page.evaluate(async () => {
+    const { DEFAULT_GLASS_SETTINGS, GLASS_SETTINGS_KEYS } = await import("/js/glass.js");
+    return Object.fromEntries(Object.entries(DEFAULT_GLASS_SETTINGS)
+      .map(([key, value]) => [GLASS_SETTINGS_KEYS[key], value]));
+  });
+  await page.locator("#settings-toggle").click();
+  await page.locator("#settings-save").click();
+  assert.deepEqual((await calls("update_settings"))[0].settings.glass_settings, defaults);
+  // 恢复默认 gives the same values.
+  await page.locator("#settings-toggle").click();
+  await page.locator("#tab-btn-glass").click();
+  await page.locator("#slider-brightness").press("ArrowRight");
+  await page.clock.runFor(1000);
+  await page.locator("#settings-reset").click();
+  await page.locator("#settings-save").click();
+  assert.deepEqual((await calls("update_settings"))[1].settings.glass_settings, defaults);
+});
+
 test("dragging a slider leaves only its own row over the launcher", async (t) => {
   const { page } = await launcher(t);
   await page.locator("#settings-toggle").click();
@@ -933,6 +1278,19 @@ test("dragging a slider leaves only its own row over the launcher", async (t) =>
   assert.equal(await page.locator(".peek .peeking #slider-search-height").count(), 1);
   await page.clock.runFor(1000);
   assert.equal(await page.locator(".peek").count(), 0);
+});
+
+test("the notice goes once the program that held the hotkey is closed", async (t) => {
+  const wanted = "Ctrl+Alt+Space";
+  const { page } = await launcher(t, {
+    shortcut: { wanted, active: "Ctrl+Shift+Space" },
+    status: "Ctrl+Alt+Space 被占用，请用 Ctrl+Shift+Space",
+  });
+  await page.evaluate((wanted) => {
+    window.shortcut = { wanted, active: wanted };
+    return listeners["shortcut-works"]({});
+  }, wanted);
+  assert.match(await page.locator("#footer-status").textContent(), /共 \d+ 个应用$/);
 });
 
 test("a taken hotkey is named in the footer and in settings until it works", async (t) => {

@@ -1,11 +1,12 @@
 use crate::indexer::{self, AppItem};
 use crate::matching::{AppKeys, Query};
+use crate::order::Name;
 use crate::settings::{self, Settings};
 use crate::usage::{self, Usage};
 use crate::walk::Walk;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -24,7 +25,7 @@ impl AppIndex {
             items: Arc::from(apps),
             keys: apps
                 .iter()
-                .map(|app| AppKeys::new(&app.name, &app.program))
+                .map(|app| AppKeys::new(&app.name, &app.program).or_name(app.file_name()))
                 .collect(),
         }
     }
@@ -139,11 +140,11 @@ pub fn update_settings(
     state: State<'_, AppState>,
     settings: Settings,
     old_settings: Option<Settings>,
-) -> Result<(), String> {
+) -> Result<Settings, String> {
     let _guard = state.settings_lock.lock().map_err(|e| e.to_string())?;
 
-    // Use caller-provided old settings to avoid a synchronous disk read under lock
-    let old_settings = old_settings.unwrap_or_else(|| settings::load_settings(&app_handle));
+    let file = settings::load_settings(&app_handle);
+    let old_settings = old_settings.unwrap_or(file);
 
     if old_settings.autostart != settings.autostart {
         eprintln!(
@@ -174,13 +175,17 @@ pub fn update_settings(
         }
     }
 
+    // With a slip in the file, the window's copies are the better ones.
+    if let Some(file) = settings::load_intact(&app_handle) {
+        settings.keep_from_file(file);
+    }
     settings::save_settings(&app_handle, &settings)?;
 
     if old_settings.custom_app_dirs != settings.custom_app_dirs {
         refresh_apps(app_handle, None, false, true);
     }
 
-    Ok(())
+    Ok(settings)
 }
 
 #[tauri::command]
@@ -295,12 +300,13 @@ fn refresh_apps(app: AppHandle, menu: Option<Arc<[AppItem]>>, quiet: bool, libra
                 }
             },
         };
-        if libraries {
-            indexer::scan_libraries(&app, &mut apps);
-        } else {
+        let previous = {
             let index = state.apps.lock().unwrap_or_else(|e| e.into_inner());
-            let previous = Arc::clone(&index.items);
-            drop(index);
+            Arc::clone(&index.items)
+        };
+        if libraries {
+            indexer::scan_libraries(&app, &mut apps, &previous);
+        } else {
             indexer::keep_libraries(&mut apps, &previous);
         }
         // Publishing takes the lock that searches wait for.
@@ -322,6 +328,7 @@ fn refresh_apps(app: AppHandle, menu: Option<Arc<[AppItem]>>, quiet: bool, libra
             let items = publish_apps(&state, &apps);
             follow_moved_apps(&app, &state, &apps);
             let _ = app.emit("apps-updated", &apps);
+            indexer::remove_old_icons(&app, &apps);
             indexer::trigger_icon_extraction(app.clone(), items, menu.map_or(0, |m| m.len()));
         }
     });
@@ -413,7 +420,8 @@ fn shell_open(target: &str, directory: Option<&std::path::Path>) -> Result<(), S
 pub async fn launch_app(path: String, state: State<'_, AppState>) -> Result<(), String> {
     let path = clean_path_str(path);
     let path_buf = std::path::PathBuf::from(&path);
-    if !indexer::is_packaged(&path) && !path_buf.exists() {
+    let is_file = !indexer::is_packaged(&path) && !crate::libraries::is_link(&path);
+    if is_file && !path_buf.exists() {
         return Err("找不到这个程序，可能已经卸载".to_string());
     }
 
@@ -438,6 +446,8 @@ pub async fn launch_app(path: String, state: State<'_, AppState>) -> Result<(), 
             .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
         let folder = path_buf.parent().filter(|_| is_exe);
         if let Some(folder) = folder {
+            #[cfg(target_os = "windows")]
+            crate::environment::follow();
             match std::process::Command::new(&path_buf)
                 .current_dir(folder)
                 .spawn()
@@ -475,14 +485,13 @@ pub async fn open_folder(path: String) -> Result<(), String> {
     // Security restriction: reject network/share (UNC) paths, matching the
     // boundary enforced by list_directory/get_file_preview/open_file.
     if !is_safe_path(&path_buf) {
-        return Err("安全限制: 不允许访问网络或共享(UNC)路径。".to_string());
+        return Err(crate::preview::NOT_LOCAL.to_string());
     }
     tokio::task::spawn_blocking(move || {
-        let path_buf = path_buf
-            .canonicalize()
-            .map_err(|e| crate::preview::read_error(&e, "没有这个文件夹"))?;
+        let path_buf =
+            real_path(&path_buf).map_err(|e| crate::preview::read_error(&e, "没有这个文件夹"))?;
         if !is_safe_path(&path_buf) {
-            return Err("安全限制: 路径解析后指向网络、共享或设备路径。".to_string());
+            return Err(crate::preview::NOT_LOCAL.to_string());
         }
 
         // Security restriction: Force path to be a directory, preventing EXE execution
@@ -551,16 +560,16 @@ pub fn execute_sys_command(app: AppHandle, command: String) -> Result<(), String
                 .map_err(|e| e.to_string())?;
         }
         "sleep" => {
-            // Not through rundll32: it calls every function with a window
-            // handle first, which this one takes for "hibernate". In a thread,
-            // as it returns when the computer wakes up.
+            // In a thread, as it returns when the computer wakes up.
             #[cfg(target_os = "windows")]
-            std::thread::spawn(|| unsafe {
-                if !windows::Win32::System::Power::SetSuspendState(false, false, false) {
-                    let error = windows::core::Error::from_win32();
-                    eprintln!("[FromZero] ✗ Failed to put the computer to sleep: {error}");
-                }
-            });
+            {
+                let window = window.hwnd().map_err(|e| e.to_string())?.0 as isize;
+                std::thread::spawn(move || {
+                    if let Err(error) = crate::shell::sleep(window) {
+                        eprintln!("[FromZero] ✗ Failed to put the computer to sleep: {error}");
+                    }
+                });
+            }
         }
         "shutdown" => {
             std::process::Command::new(shutdown_path)
@@ -638,8 +647,13 @@ fn follow_mouse(window: &tauri::WebviewWindow) {
 pub fn show_and_focus_window(window: &tauri::WebviewWindow) {
     #[cfg(target_os = "windows")]
     {
+        // Not where it lasts: Windows sometimes takes half a second for this.
+        if crate::native_glass::is_windows_10() && !window.is_visible().unwrap_or(false) {
+            crate::exclude_from_capture(window);
+        }
         crate::idle::wake(window);
         follow_mouse(window);
+        crate::text_size::follow(window);
     }
     let _ = window.show();
     let _ = window.set_focus();
@@ -736,15 +750,27 @@ pub fn shortcut_status(state: State<'_, AppState>) -> ShortcutStatus {
     status.clone()
 }
 
+/// Whether the settings wait for the user to press a new hotkey.
+static RECORDING: AtomicBool = AtomicBool::new(false);
+
+#[tauri::command]
+pub fn record_shortcut(on: bool) {
+    RECORDING.store(on, Ordering::Relaxed);
+}
+
 impl ShortcutStatus {
+    fn works(&self) -> bool {
+        self.active.as_ref() == Some(&self.wanted)
+    }
+
     /// What to do about a hotkey that does not work, for the tray icon.
     pub fn tray_tooltip(&self) -> String {
         let hint = match &self.active {
             Some(active) if *active == self.wanted => "单击呼出，右键菜单".to_string(),
             Some(active) => format!("{} 被占用，用 {active} 呼出", self.wanted),
-            None => format!("{} 被占用，双击呼出", self.wanted),
+            None => format!("{} 被占用，单击呼出", self.wanted),
         };
-        format!("FromZero Launcher — {hint}")
+        format!("FromZero Launcher — {}", hint.replace("Super+", "Win+"))
     }
 
     /// Switch to `new`. If `register` (which releases the previous binding)
@@ -779,7 +805,7 @@ impl ShortcutStatus {
 }
 
 /// Bind the saved shortcut at start. While another program holds it the
-/// fallback works instead; the setting stays, so the next start tries again.
+/// fallback works instead; the setting stays, and is tried again now and then.
 pub fn bind_saved_shortcut(app: &AppHandle, saved: &str) {
     let state = app.state::<AppState>();
     let mut status = state.shortcut.lock().unwrap_or_else(|e| e.into_inner());
@@ -791,22 +817,88 @@ pub fn bind_saved_shortcut(app: &AppHandle, saved: &str) {
 fn bind_shortcut(app: &AppHandle, shortcut: &str) -> Result<(), String> {
     let state = app.state::<AppState>();
     let mut status = state.shortcut.lock().unwrap_or_else(|e| e.into_inner());
-    let (new, result) = status.switch_to(shortcut, |s| register_shortcut_internal(app, s));
+    let (new, result) = status.switch_to(shortcut, |s| register_shortcut_internal(app, s, true));
     if new != *status {
-        if let Some(tray) = state
-            .tray
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-        {
-            let _ = tray.set_tooltip(Some(new.tray_tooltip()));
-        }
-        *status = new;
+        set_shortcut_status(&state, &mut status, new);
     }
+    wait_for_wanted_shortcut(app, &status);
     result
 }
 
-fn register_shortcut_internal(app_handle: &AppHandle, shortcut_str: &str) -> Result<(), String> {
+fn set_shortcut_status(state: &AppState, status: &mut ShortcutStatus, new: ShortcutStatus) {
+    if let Some(tray) = state
+        .tray
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        let _ = tray.set_tooltip(Some(new.tray_tooltip()));
+    }
+    *status = new;
+}
+
+/// While another program holds the chosen shortcut, look now and then whether
+/// it has been closed.
+fn wait_for_wanted_shortcut(app: &AppHandle, status: &ShortcutStatus) {
+    use std::sync::atomic::AtomicBool;
+    use tauri_plugin_global_shortcut::Shortcut;
+    static WAITING: AtomicBool = AtomicBool::new(false);
+    // A shortcut the settings file has wrong stays wrong.
+    if status.works()
+        || status.wanted.parse::<Shortcut>().is_err()
+        || WAITING.swap(true, Ordering::Relaxed)
+    {
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(10));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let own_app = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            let done = take_wanted_shortcut(&own_app);
+            if done {
+                WAITING.store(false, Ordering::Relaxed);
+            }
+            let _ = tx.send(done);
+        });
+        if rx.recv() != Ok(false) {
+            return;
+        }
+    });
+}
+
+/// Whether the chosen shortcut works now. The one used instead is only given
+/// up once it does.
+fn take_wanted_shortcut(app: &AppHandle) -> bool {
+    use tauri_plugin_global_shortcut::GlobalShortcutExt;
+    let state = app.state::<AppState>();
+    let mut status = state.shortcut.lock().unwrap_or_else(|e| e.into_inner());
+    if status.works() {
+        return true;
+    }
+    if register_shortcut_internal(app, &status.wanted, false).is_err() {
+        return false;
+    }
+    if let Some(other) = status.active.as_deref() {
+        let _ = app.global_shortcut().unregister(other);
+    }
+    let new = ShortcutStatus {
+        wanted: status.wanted.clone(),
+        active: Some(status.wanted.clone()),
+    };
+    set_shortcut_status(&state, &mut status, new);
+    drop(status);
+    let _ = app.emit("shortcut-works", ());
+    true
+}
+
+/// `release` gives up every other shortcut first.
+fn register_shortcut_internal(
+    app_handle: &AppHandle,
+    shortcut_str: &str,
+    release: bool,
+) -> Result<(), String> {
     use std::str::FromStr;
     use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
 
@@ -819,7 +911,9 @@ fn register_shortcut_internal(app_handle: &AppHandle, shortcut_str: &str) -> Res
     // attempt to bind the new one. This keeps the function single-purpose:
     // it either ends with exactly the target shortcut bound (Ok), or it
     // reports an error to the caller, who owns the fallback/rollback policy.
-    let _ = app_handle.global_shortcut().unregister_all();
+    if release {
+        let _ = app_handle.global_shortcut().unregister_all();
+    }
     // Defensively unregister the target shortcut specifically: unregister_all()
     // does not always evict an identical combo from the underlying manager, which
     // otherwise surfaces as "HotKey already registered" when re-binding the same
@@ -827,12 +921,20 @@ fn register_shortcut_internal(app_handle: &AppHandle, shortcut_str: &str) -> Res
     // raised when it simply wasn't registered.
     let _ = app_handle.global_shortcut().unregister(shortcut);
 
+    let name = shortcut_str.to_string();
     match app_handle
         .global_shortcut()
         .on_shortcut(shortcut, move |app, _shortcut, event| {
             if let tauri_plugin_global_shortcut::ShortcutState::Pressed = event.state {
                 if let Some(window) = app.get_webview_window("main") {
-                    toggle_window_visibility(&window);
+                    // A registered hotkey never reaches the page as a key.
+                    // Pressed for a recording, it must not hide the launcher.
+                    let recording = RECORDING.load(Ordering::Relaxed);
+                    if recording && window.is_focused().unwrap_or(false) {
+                        let _ = window.emit("shortcut-pressed", &name);
+                    } else {
+                        toggle_window_visibility(&window);
+                    }
                 }
             }
         }) {
@@ -848,7 +950,7 @@ fn register_shortcut_internal(app_handle: &AppHandle, shortcut_str: &str) -> Res
                 "[FromZero] ✗ Failed to register shortcut '{}': {}",
                 shortcut_str, e
             );
-            Err(format!("快捷键 '{}' 注册失败: {}", shortcut_str, e))
+            Err(format!("{shortcut_str} 被占用，请换一个"))
         }
     }
 }
@@ -910,11 +1012,38 @@ fn is_safe_path(path: &std::path::Path) -> bool {
     true
 }
 
-fn clean_path_str(path: String) -> String {
+pub fn clean_path_str(path: String) -> String {
     if let Some(stripped) = path.strip_prefix(r"\\?\") {
         stripped.to_string()
     } else {
         path
+    }
+}
+
+/// Where a path leads: no `..`, no links.
+pub fn real_path(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    path.canonicalize()
+        .or_else(|error| path_as_written(path, error))
+}
+
+/// RAM disks such as those of ImDisk and OSFMount do not tell Windows' mount
+/// manager about their letter. Windows can read every file there, but fails to
+/// say where it is. The `error` stays for anything else: files that are gone,
+/// drives on the network, and `..` or "a.exe.", which stand for another name.
+fn path_as_written(
+    path: &std::path::Path,
+    error: std::io::Error,
+) -> std::io::Result<std::path::PathBuf> {
+    use std::path::Component;
+    let plain = path.components().all(|part| match part {
+        Component::Normal(name) => !name.to_string_lossy().ends_with(['.', ' ']),
+        Component::ParentDir | Component::CurDir => false,
+        _ => true,
+    });
+    if plain && indexer::on_local_drive(path) && path.exists() {
+        Ok(path.components().collect())
+    } else {
+        Err(error)
     }
 }
 
@@ -1056,12 +1185,22 @@ pub fn expand_variables(text: String) -> String {
     out + rest
 }
 
+/// More than anyone scrolls through; the page says how many are left out.
+const MAX_LISTED: usize = 200;
+
+/// The first files of a folder, and how many `more` there are.
+#[derive(serde::Serialize, Default)]
+pub struct Listing {
+    files: Vec<FileItem>,
+    more: usize,
+}
+
 #[tauri::command]
 pub async fn list_directory(
     path: String,
     search_term: String,
     state: State<'_, AppState>,
-) -> Result<Vec<FileItem>, String> {
+) -> Result<Listing, String> {
     let token = SearchToken::new(&state.search_epoch);
     tokio::task::spawn_blocking(move || list_directory_sync(&path, &search_term, &token))
         .await
@@ -1072,20 +1211,19 @@ fn list_directory_sync(
     path: &str,
     search_term: &str,
     token: &SearchToken,
-) -> Result<Vec<FileItem>, String> {
+) -> Result<Listing, String> {
     if token.cancelled() {
-        return Ok(Vec::new());
+        return Ok(Listing::default());
     }
     let dir_path = std::path::PathBuf::from(path);
     if !is_safe_path(&dir_path) {
-        return Err("安全限制: 不允许访问网络或共享(UNC)路径。".to_string());
+        return Err(crate::preview::NOT_LOCAL.to_string());
     }
     // Canonicalize to resolve .. and symlinks for security
-    let dir_path = dir_path
-        .canonicalize()
-        .map_err(|e| crate::preview::read_error(&e, "没有这个文件夹"))?;
+    let dir_path =
+        real_path(&dir_path).map_err(|e| crate::preview::read_error(&e, "没有这个文件夹"))?;
     if !is_safe_path(&dir_path) {
-        return Err("安全限制: 路径解析后指向网络、共享或设备路径。".to_string());
+        return Err(crate::preview::NOT_LOCAL.to_string());
     }
     if !dir_path.is_dir() {
         return Err("这不是文件夹".to_string());
@@ -1111,11 +1249,11 @@ fn list_directory_sync(
     let search_lower = search_term.to_lowercase();
     // Keep only the first page, even in directories with thousands of entries.
     // Position is the stable tie-breaker for names differing only in case.
-    let limit = 50 - items.len();
     let mut page = BTreeMap::new();
+    let mut more = 0;
     for (position, entry) in entries.flatten().enumerate() {
         if token.cancelled() {
-            return Ok(Vec::new());
+            return Ok(Listing::default());
         }
         let Some((name, metadata)) = visible_or_typed(&entry, &search_lower) else {
             continue;
@@ -1130,8 +1268,9 @@ fn list_directory_sync(
         } else {
             2 - u8::from(lower.starts_with(&search_lower))
         };
-        let key = (rank, !metadata.is_dir(), lower, position);
-        if page.len() == limit {
+        let key = (rank, !metadata.is_dir(), Name::new(&name), position);
+        if page.len() == MAX_LISTED {
+            more += 1;
             if page.last_key_value().is_some_and(|(last, _)| key >= *last) {
                 continue;
             }
@@ -1140,7 +1279,7 @@ fn list_directory_sync(
         page.insert(key, file_item_from_meta(name, entry.path(), &metadata));
     }
     items.extend(page.into_values());
-    Ok(items)
+    Ok(Listing { files: items, more })
 }
 
 /// Files whose name fits the query, best first. `complete` is false while the
@@ -1323,13 +1462,12 @@ pub async fn open_file(app: AppHandle, path: String, confirmed: bool) -> Result<
         let state = app.state::<AppState>();
         let file_path = std::path::PathBuf::from(&path);
         if !is_safe_path(&file_path) {
-            return Err("安全限制: 不允许访问网络或共享(UNC)路径。".to_string());
+            return Err(crate::preview::NOT_LOCAL.to_string());
         }
-        let file_path = file_path
-            .canonicalize()
+        let file_path = real_path(&file_path)
             .map_err(|e| crate::preview::read_error(&e, crate::preview::GONE))?;
         if !is_safe_path(&file_path) {
-            return Err("安全限制: 路径解析后指向网络、共享或设备路径。".to_string());
+            return Err(crate::preview::NOT_LOCAL.to_string());
         }
         let path_clean = clean_path_str(file_path.to_string_lossy().to_string());
         let metadata = file_path.metadata().map_err(|e| e.to_string())?;
@@ -1484,6 +1622,24 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    fn a_drive_that_windows_cannot_name_is_used_as_written() {
+        let error = || std::io::Error::from_raw_os_error(1);
+        let dir = TestDir::new("written");
+        let file = dir.0.join("记录.txt");
+        std::fs::write(&file, b"x").unwrap();
+        assert_eq!(path_as_written(&file, error()).unwrap(), file);
+        let folder = path_as_written(&dir.0.join(""), error()).unwrap();
+        assert_eq!(folder.as_os_str(), dir.0.as_os_str());
+        // What is not there stays an error, the first one.
+        for other in ["gone.txt", "../记录.txt", "记录.txt."] {
+            let other = path_as_written(&dir.0.join(other), error()).unwrap_err();
+            assert_eq!(other.raw_os_error(), Some(1));
+        }
+        assert!(real_path(&dir.0.join("gone.txt")).is_err());
+        assert_eq!(real_path(&file).unwrap(), file.canonicalize().unwrap());
+    }
+
+    #[test]
     fn test_is_safe_path_allows_normal() {
         assert!(is_safe_path(Path::new(r"C:\Users\me\file.txt")));
         assert!(is_safe_path(Path::new(r"D:\folder")));
@@ -1542,6 +1698,11 @@ mod tests {
         assert_eq!(
             status.tray_tooltip(),
             "FromZero Launcher — Alt+Space 被占用，用 Ctrl+Shift+Space 呼出"
+        );
+        // The Windows key goes by the name on the keyboard.
+        assert_eq!(
+            shortcut("Super+Alt+Z", None).tray_tooltip(),
+            "FromZero Launcher — Win+Alt+Z 被占用，单击呼出"
         );
         // Saving other settings neither fails nor drops the fallback, and
         // takes the shortcut back once it is free.
@@ -1785,31 +1946,35 @@ mod tests {
     }
 
     #[test]
-    fn directory_page_keeps_best_fifty_and_filters_parent() {
+    fn directory_page_keeps_the_first_names_counts_the_rest_and_filters_parent() {
         let dir = TestDir::new("page");
         let path = dir.0.to_str().unwrap();
-        for i in (0..80).rev() {
-            std::fs::write(dir.0.join(format!("Doc{i:02}.TXT")), b"x").unwrap();
+        for i in (0..230).rev() {
+            std::fs::write(dir.0.join(format!("Doc{i:03}.TXT")), b"x").unwrap();
         }
         std::fs::create_dir(dir.0.join("zDoc")).unwrap();
         std::fs::create_dir(dir.0.join("node_modules")).unwrap();
         let token = SearchToken::new(&Arc::default());
-        let page = list_directory_sync(path, "", &token).unwrap();
-        assert_eq!(page.len(), 50);
+        let Listing { files: page, more } = list_directory_sync(path, "", &token).unwrap();
+        assert_eq!((page.len(), more), (201, 32));
         assert_eq!(page[0].name, "..");
         // Search skips it, but it is there.
         assert_eq!(page[1].name, "node_modules");
         assert_eq!(page[2].name, "zDoc");
-        assert_eq!(page[49].name, "Doc46.TXT");
-        let filtered = list_directory_sync(path, "DOC", &token).unwrap();
-        assert_eq!(filtered.len(), 50);
+        assert_eq!(page[200].name, "Doc197.TXT");
+        let Listing {
+            files: filtered,
+            more,
+        } = list_directory_sync(path, "DOC", &token).unwrap();
+        assert_eq!((filtered.len(), more), (200, 31));
         // What starts with the typed text comes before a folder that only
         // contains it.
-        assert_eq!(filtered[0].name, "Doc00.TXT");
-        assert_eq!(filtered[49].name, "Doc49.TXT");
-        assert_eq!(filtered[49].extension, "txt");
-        let exact = list_directory_sync(path, "doc48.txt", &token).unwrap();
-        assert_eq!(exact[0].name, "Doc48.TXT");
+        assert_eq!(filtered[0].name, "Doc000.TXT");
+        assert_eq!(filtered[199].name, "Doc199.TXT");
+        assert_eq!(filtered[199].extension, "txt");
+        let exact = list_directory_sync(path, "doc228.txt", &token).unwrap();
+        assert_eq!((exact.files.len(), exact.more), (1, 0));
+        assert_eq!(exact.files[0].name, "Doc228.TXT");
         std::fs::create_dir(dir.0.join(".hidden")).unwrap();
         #[cfg(target_os = "windows")]
         std::process::Command::new("attrib")
@@ -1818,7 +1983,7 @@ mod tests {
             .status()
             .unwrap();
         let names = |term: &str| -> Vec<String> {
-            let items = list_directory_sync(path, term, &token).unwrap();
+            let items = list_directory_sync(path, term, &token).unwrap().files;
             items.into_iter().map(|item| item.name).collect()
         };
         assert!(!names("").contains(&".hidden".to_string()));
@@ -1826,7 +1991,32 @@ mod tests {
         assert_eq!(names(".HID"), [".hidden"]);
         assert!(list_directory_sync(path, "missing", &token)
             .unwrap()
+            .files
             .is_empty());
+    }
+
+    #[test]
+    fn a_folder_is_listed_in_the_order_of_explorer() {
+        let dir = TestDir::new("order");
+        for i in 1..=210 {
+            std::fs::write(dir.0.join(format!("第{i}章.txt")), b"x").unwrap();
+        }
+        for name in ["Part 10", "part 9"] {
+            std::fs::create_dir(dir.0.join(name)).unwrap();
+        }
+        std::fs::write(dir.0.join("my 第2章.txt"), b"x").unwrap();
+        let token = SearchToken::new(&Arc::default());
+        let names = |term: &str| -> Vec<String> {
+            let listing = list_directory_sync(dir.0.to_str().unwrap(), term, &token).unwrap();
+            listing.files.into_iter().map(|item| item.name).collect()
+        };
+        let chapters = |from, to| (from..=to).map(|i| format!("第{i}章.txt"));
+        let all = names("");
+        assert_eq!(all[..4], ["..", "part 9", "Part 10", "my 第2章.txt"]);
+        // The page holds the first ones of all, not just of those read first.
+        assert!(all[4..].iter().cloned().eq(chapters(1, 197)));
+        assert!(names("第").into_iter().eq(chapters(1, 200)));
+        assert_eq!(names("第2章"), ["第2章.txt", "my 第2章.txt"]);
     }
 
     #[test]
@@ -1839,9 +2029,10 @@ mod tests {
         std::fs::write(dir.0.join("当前.TXT"), b"a").unwrap();
         assert!(list_directory_sync(dir.0.to_str().unwrap(), "", &old)
             .unwrap()
+            .files
             .is_empty());
         let listed = list_directory_sync(dir.0.to_str().unwrap(), "当前", &current).unwrap();
-        assert_eq!(listed[0].name, "当前.TXT");
+        assert_eq!(listed.files[0].name, "当前.TXT");
     }
 
     #[cfg(target_os = "windows")]
@@ -1860,7 +2051,9 @@ mod tests {
             .unwrap();
         assert!(created.status.success(), "{created:?}");
         let token = SearchToken::new(&Arc::default());
-        let listed = list_directory_sync(dir.0.to_str().unwrap(), "link", &token).unwrap();
+        let listed = list_directory_sync(dir.0.to_str().unwrap(), "link", &token)
+            .unwrap()
+            .files;
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].name, "link");
         let preview =

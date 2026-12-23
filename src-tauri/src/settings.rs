@@ -242,6 +242,16 @@ impl Default for Settings {
     }
 }
 
+impl Settings {
+    /// Before saving what the settings window sends: the search engines can
+    /// only be changed in the file, and the window's copy of them is as old as
+    /// the launcher's start.
+    pub fn keep_from_file(&mut self, file: Settings) {
+        self.web_engines = file.web_engines;
+        self.recent_apps = file.recent_apps;
+    }
+}
+
 pub fn get_settings_path(app_handle: &AppHandle) -> Option<PathBuf> {
     let mut config_dir = app_handle.path().app_config_dir().ok()?;
     // Ensure parent directory exists
@@ -269,6 +279,13 @@ fn parse_settings(content: &str) -> (Settings, bool) {
     }
     let settings = serde_json::from_value(good.into()).unwrap_or_default();
     (settings, false)
+}
+
+/// None unless the file can be read as a whole.
+pub fn load_intact(app_handle: &AppHandle) -> Option<Settings> {
+    let content = fs::read(get_settings_path(app_handle)?).ok()?;
+    let (settings, complete) = parse_settings(&String::from_utf8_lossy(&content));
+    complete.then_some(settings)
 }
 
 pub fn load_settings(app_handle: &AppHandle) -> Settings {
@@ -324,12 +341,14 @@ fn save_settings_win_atomic(
 
     let ok = unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_REPLACE_EXISTING) };
     if ok == 0 {
-        return Err(format!(
-            "Failed to atomically replace settings file: Windows OS Error {}",
-            std::io::Error::last_os_error()
-        ));
+        return Err(not_written(std::io::Error::last_os_error()));
     }
     Ok(())
+}
+
+/// For the user: the settings window shows it.
+fn not_written(e: std::io::Error) -> String {
+    format!("设置文件无法写入（{e}）")
 }
 
 pub fn save_settings(app_handle: &AppHandle, settings: &Settings) -> Result<(), String> {
@@ -351,12 +370,9 @@ pub fn save_settings(app_handle: &AppHandle, settings: &Settings) -> Result<(), 
 
         // Write temporary file and sync to disk
         {
-            let mut file = File::create(&tmp_path)
-                .map_err(|e| format!("Failed to create temporary settings file: {}", e))?;
-            file.write_all(content.as_bytes())
-                .map_err(|e| format!("Failed to write temporary settings file: {}", e))?;
-            file.sync_all()
-                .map_err(|e| format!("Failed to sync temporary settings file: {}", e))?;
+            let mut file = File::create(&tmp_path).map_err(not_written)?;
+            file.write_all(content.as_bytes()).map_err(not_written)?;
+            file.sync_all().map_err(not_written)?;
         }
 
         // Perform atomic replacement: MoveFileExW on Windows (NTFS single-step transaction),
@@ -368,8 +384,7 @@ pub fn save_settings(app_handle: &AppHandle, settings: &Settings) -> Result<(), 
             }
             #[cfg(not(target_os = "windows"))]
             {
-                fs::rename(&tmp_path, &path)
-                    .map_err(|e| format!("Failed to replace settings file: {}", e))
+                fs::rename(&tmp_path, &path).map_err(not_written)
             }
         };
 
@@ -409,6 +424,30 @@ pub fn startup_disabled_in_windows(app_name: &str) -> bool {
     found.is_ok() && state[0] % 2 == 1
 }
 
+/// Writes the command Windows runs at login again, with the path in quotes.
+/// The plugin leaves them out, and Windows then cuts the command at the first
+/// space: `C:\Program Files\...` shows up in Task Manager as "Program", and
+/// does not start where a `C:\Program.exe` exists.
+#[cfg(target_os = "windows")]
+fn quote_autostart_path(app_name: &str, exe: &std::path::Path) -> Result<(), String> {
+    use windows::core::{w, HSTRING};
+    use windows::Win32::System::Registry::{RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ};
+    let command = HSTRING::from(format!("\"{}\" --autostart", exe.display()));
+    let bytes = (command.len() + 1) * 2;
+    // SAFETY: an HSTRING ends with a zero, so the value is as long as said.
+    let done = unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Run"),
+            &HSTRING::from(app_name),
+            REG_SZ.0,
+            Some(command.as_ptr().cast()),
+            bytes as u32,
+        )
+    };
+    done.ok().map_err(|e| e.message())
+}
+
 pub fn apply_autostart_setting(app_handle: &tauri::AppHandle, enabled: bool) -> Result<(), String> {
     use tauri_plugin_autostart::ManagerExt;
     let autostart_manager = app_handle.autolaunch();
@@ -417,13 +456,17 @@ pub fn apply_autostart_setting(app_handle: &tauri::AppHandle, enabled: bool) -> 
         autostart_manager
             .enable()
             .map_err(|e| format!("Failed to enable autostart: {}", e))?;
+        #[cfg(target_os = "windows")]
+        if let Ok(exe) = std::env::current_exe() {
+            quote_autostart_path(&app_handle.package_info().name, &exe)?;
+        }
     } else {
         // If the key is already missing (e.g. manually deleted or not yet registered),
         // disable returns os error 2. We robustly ignore this expected error.
         if let Err(e) = autostart_manager.disable() {
             let err_msg = e.to_string();
             if !err_msg.contains("os error 2") && !err_msg.contains("找不到指定的文件") {
-                return Err(format!("Failed to disable autostart: {}", e));
+                return Err(err_msg);
             }
         }
     }
@@ -481,6 +524,43 @@ mod tests {
         let _ = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key, &HSTRING::from(&name)) };
     }
 
+    /// Reads the command back and has Windows split it.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn autostart_works_from_a_folder_with_a_space() {
+        use windows::core::{w, HSTRING, PCWSTR};
+        use windows::Win32::System::Registry::{
+            RegDeleteKeyValueW, RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ,
+        };
+        use windows::Win32::UI::Shell::CommandLineToArgvW;
+        let name = HSTRING::from(format!("fromzero-test-{}", std::process::id()));
+        let key = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+        let exe = r"C:\Program Files\fromzero-launcher\fromzero-launcher.exe";
+        quote_autostart_path(&name.to_string(), std::path::Path::new(exe)).unwrap();
+        let mut value = [0u16; 260];
+        let mut len = std::mem::size_of_val(&value) as u32;
+        // SAFETY: the buffers outlive the calls; only this test's value goes.
+        let parts: Vec<String> = unsafe {
+            let read = RegGetValueW(
+                HKEY_CURRENT_USER,
+                key,
+                &name,
+                RRF_RT_REG_SZ,
+                None,
+                Some(value.as_mut_ptr().cast()),
+                Some(&mut len),
+            );
+            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, key, &name);
+            assert!(read.is_ok(), "{read:?}");
+            let mut count = 0;
+            let parts = CommandLineToArgvW(PCWSTR(value.as_ptr()), &mut count);
+            (0..count as usize)
+                .map(|i| (*parts.add(i)).to_string().unwrap())
+                .collect()
+        };
+        assert_eq!(parts, [exe, "--autostart"]);
+    }
+
     #[test]
     fn a_settings_file_edited_by_hand_keeps_what_is_right() {
         let (settings, complete) = parse_settings("\u{FEFF}{\"theme\": \"light\"}");
@@ -498,6 +578,22 @@ mod tests {
         // A missing comma: nothing can be read.
         let (settings, complete) = parse_settings(r#"{"theme": "light" "autostart": true}"#);
         assert_eq!((settings.theme.as_str(), complete), ("dark", false));
+    }
+
+    #[test]
+    fn saving_keeps_the_search_engines_added_to_the_file() {
+        let (file, _) = parse_settings(
+            r#"{"theme": "dark", "recent_apps": ["a.lnk"],
+                "web_engines": {"z": "https://zhihu.com/search?q={}"}}"#,
+        );
+        let mut settings = Settings {
+            theme: "light".into(),
+            ..Settings::default()
+        };
+        settings.keep_from_file(file);
+        assert_eq!(settings.theme, "light");
+        assert_eq!(settings.recent_apps, ["a.lnk"]);
+        assert_eq!(settings.web_engines.keys().collect::<Vec<_>>(), ["z"]);
     }
 
     #[test]

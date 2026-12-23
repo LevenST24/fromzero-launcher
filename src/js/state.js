@@ -8,6 +8,8 @@ export const APP_VERSION = "v0.4.0";
 export const state = {
   appItems: [],
   appsByPath: new Map(),
+  // Until then the list is not empty, only not known.
+  appsLoaded: false,
   filteredItems: [],
   selectedIndex: 0,
   settings: {},
