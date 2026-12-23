@@ -282,12 +282,32 @@ fn program_name<'a>(path: &'a str, target: &'a str) -> &'a str {
     }
 }
 
+/// Whether the file is on another computer. Just asking about it takes many
+/// seconds while that one is off.
+fn on_network(path: &str) -> bool {
+    match path.as_bytes() {
+        [b'\\', b'\\', ..] => true,
+        #[cfg(target_os = "windows")]
+        [letter, b':', ..] => {
+            const DRIVE_REMOTE: u32 = 4;
+            let root = [*letter, b':', b'\\', 0];
+            // SAFETY: `root` ends with a zero.
+            unsafe { winapi::um::fileapi::GetDriveTypeA(root.as_ptr().cast()) == DRIVE_REMOTE }
+        }
+        _ => false,
+    }
+}
+
 /// Build an AppItem, deriving the cached icon path from `path` and from when
 /// its files were changed: a new version may bring a new icon.
 /// Shared by every scan source. `icons_dir` must already exist.
 fn make_app_item(name: String, path: String, target: String, icons_dir: &Path) -> AppItem {
     let changed = |file: &str| fs::metadata(file).and_then(|m| m.modified()).ok();
-    let version = (!is_packaged(&path)).then(|| (changed(&path), changed(&target)));
+    let version = (!is_packaged(&path)).then(|| {
+        // The app list waits for this.
+        let program = (!on_network(&target)).then(|| changed(&target));
+        (changed(&path), program.flatten())
+    });
     let icon_path = icons_dir
         .join(format!(
             "{:x}.png",
@@ -802,20 +822,22 @@ struct IconExtractionItem {
 }
 
 /// Icons that are not cached yet. Recently used apps come first, because the
-/// home page is already showing them.
+/// home page is already showing them; those from other computers last.
 fn missing_icons(apps: &[AppItem], recent: &[String]) -> Vec<IconExtractionItem> {
     let mut items: Vec<_> = apps
         .iter()
         // Only files and packaged apps have an icon to extract.
         .filter(|app| !Path::new(&app.icon_path).exists())
-        .filter(|app| is_packaged(&app.path) || Path::new(&app.target).is_file())
+        .filter(|app| {
+            is_packaged(&app.path) || on_network(&app.target) || Path::new(&app.target).is_file()
+        })
         .map(|app| IconExtractionItem {
             target: app.target.clone(),
             icon_path: app.icon_path.clone(),
             path: app.path.clone(),
         })
         .collect();
-    items.sort_by_key(|item| !recent.contains(&item.path));
+    items.sort_by_key(|item| (on_network(&item.target), !recent.contains(&item.path)));
     items
 }
 
@@ -870,21 +892,23 @@ mod tests {
             path.to_string_lossy().into_owned()
         };
         let exe = file("app.exe");
-        let mut apps: Vec<AppItem> = ["a", "cached", "b", "dead", "folder", "c"]
+        let mut apps: Vec<AppItem> = ["nas", "a", "cached", "b", "dead", "folder", "c"]
             .iter()
             .map(|name| make_app_item(name.to_string(), name.to_string(), exe.clone(), &dir))
             .collect();
-        apps[1].icon_path = file("cached.png");
-        apps[3].target = dir.join("gone.exe").to_string_lossy().into_owned();
-        apps[4].target = dir.to_string_lossy().into_owned();
+        // Not looked at yet: that can take long.
+        apps[0].target = r"\\nas\tools\app.exe".into();
+        apps[2].icon_path = file("cached.png");
+        apps[4].target = dir.join("gone.exe").to_string_lossy().into_owned();
+        apps[5].target = dir.to_string_lossy().into_owned();
 
-        let recent = ["c".to_string(), "not installed".to_string()];
+        let recent = ["nas", "c", "not installed"].map(str::to_string);
         let paths: Vec<_> = missing_icons(&apps, &recent)
             .into_iter()
             .map(|item| item.path)
             .collect();
         fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(paths, ["c", "a", "b"]);
+        assert_eq!(paths, ["c", "a", "b", "nas"]);
     }
 
     #[test]
