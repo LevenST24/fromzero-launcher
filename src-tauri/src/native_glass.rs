@@ -142,8 +142,6 @@ pub struct GlassParams {
     pub corner_radius: f32,
     pub z_radius: f32,
     pub opacity: f32,
-    pub shadow_opacity: f32,
-    pub shadow_spread: f32,
     pub distortion: f32,
     pub saturation: f32,
     pub brightness: f32,
@@ -170,8 +168,6 @@ impl GlassParams {
             corner_radius: g.corner_radius as f32,
             z_radius: g.z_radius as f32,
             opacity: g.opacity as f32,
-            shadow_opacity: g.shadow_opacity as f32,
-            shadow_spread: g.shadow_spread as f32,
             distortion: g.distortion as f32,
             saturation: g.saturation as f32,
             brightness: g.brightness as f32,
@@ -217,9 +213,7 @@ struct Constants {
     has_frame: f32,
     blur: f32,
     opacity: f32,
-    shadow_alpha: f32,
-    shadow_spread: f32,
-    shadow_off_y: f32,
+    _pad0: [f32; 3],
     top_mip: f32,
     target_off: [f32; 2],
     adapt: f32,
@@ -491,9 +485,7 @@ cbuffer Glass : register(b0)
     float gHasFrame;     // 0 without captured pixels; fades in to 1 once they come
     float gBlur;         // px
     float gOpacity;
-    float gShadowAlpha;
-    float gShadowSpread;
-    float gShadowOffY;
+    float3 gPad0;
     float gTopMip;       // mip level of the source copy that is 1x1 (its average)
     float2 gTargetOff;   // where this update lands inside the surface texture
     float gAdapt;        // 0..1: dim/lift the body tone to keep the UI readable
@@ -729,13 +721,8 @@ float4 PSMain(VSOut i) : SV_Target
     float sdf = shapeSDF(px);
     float aa = 0.75 * gPx;
 
-    // Outside the panel: optional drop shadow.
     if (sdf > aa)
-    {
-        float s = max(shapeSDF(px - float2(0.0, gShadowOffY)), 0.0);
-        float spread = max(gShadowSpread, 1.0);
-        return float4(0, 0, 0, exp(-s * s / (spread * spread)) * 0.6 * gShadowAlpha);
-    }
+        return float4(0, 0, 0, 0);
 
     float mask = saturate(0.5 - sdf / aa);
     float d = max(-sdf, 0.0);                // distance to the rim, inward
@@ -2396,9 +2383,6 @@ impl Gpu {
             has_frame,
             blur: p.glass_blur * 0.18,
             opacity: p.opacity,
-            shadow_alpha: p.shadow_opacity,
-            shadow_spread: p.shadow_spread * scale,
-            shadow_off_y: 8.0 * scale,
             top_mip,
             adapt: 1.0,
             thick_r: RIM_THICKNESS,
