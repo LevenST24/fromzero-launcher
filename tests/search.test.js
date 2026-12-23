@@ -757,6 +757,15 @@ test("the system theme follows Windows until another one is chosen", async (t) =
   assert.equal(await theme(), "light");
 });
 
+test("settings that cannot be applied stay open and say why", async (t) => {
+  const { page, calls } = await launcher(t);
+  await page.evaluate(() => { window.failures = { update_settings: "无法更改开机自启动：拒绝访问" }; });
+  await page.locator("#settings-toggle").click();
+  await page.locator("#settings-save").click();
+  await page.getByText("保存失败：无法更改开机自启动：拒绝访问").waitFor();
+  assert.deepEqual(await calls("hide"), []);
+});
+
 test("dragging a slider leaves only its own row over the launcher", async (t) => {
   const { page } = await launcher(t);
   await page.locator("#settings-toggle").click();

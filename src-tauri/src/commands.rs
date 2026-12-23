@@ -146,7 +146,9 @@ pub fn update_settings(
             "[FromZero] Autostart setting changed: {} -> {}",
             old_settings.autostart, settings.autostart
         );
-        let _ = settings::apply_autostart_setting(&app_handle, settings.autostart);
+        // Not saved then: the switch would show what Windows does not do.
+        settings::apply_autostart_setting(&app_handle, settings.autostart)
+            .map_err(|e| format!("无法更改开机自启动：{e}"))?;
     }
 
     // Register first, so if it fails, settings are not saved to disk.
