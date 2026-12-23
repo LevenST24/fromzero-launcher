@@ -818,7 +818,24 @@ pub fn scan_libraries(app_handle: &AppHandle, apps: &mut Vec<AppItem>, previous:
         state.scan_dirs(&settings.custom_app_dirs);
     }
 
-    state.add_to(apps, previous);
+    let mut searched = secondary_drives(false);
+    searched.extend(settings.custom_app_dirs);
+    state.add_to(apps, &still_searched(previous, &searched));
+}
+
+/// The programs below `folders`, without those of a folder that the user has
+/// taken off the list.
+fn still_searched(apps: &[AppItem], folders: &[String]) -> Vec<AppItem> {
+    let folders: Vec<_> = folders
+        .iter()
+        .map(|folder| PathBuf::from(folder.trim().to_lowercase()))
+        .filter(|folder| !folder.as_os_str().is_empty())
+        .collect();
+    let below = |app: &&AppItem| {
+        let path = PathBuf::from(app.path.to_lowercase());
+        folders.iter().any(|folder| path.starts_with(folder))
+    };
+    apps.iter().filter(below).cloned().collect()
 }
 
 struct IconExtractionItem {
@@ -1078,6 +1095,12 @@ mod tests {
         };
         assert_eq!(names(true), ["Riddle"]);
         assert_eq!(names(false), ["Riddle", "Tool"]);
+        let folders = [
+            dir.join("Tool").to_string_lossy().to_uppercase(),
+            " ".into(),
+        ];
+        let kept = still_searched(&previous, &folders);
+        assert_eq!(kept.iter().map(|a| &a.name).collect::<Vec<_>>(), ["Tool"]);
         fs::remove_dir_all(&dir).unwrap();
     }
 
