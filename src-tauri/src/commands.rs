@@ -317,8 +317,20 @@ pub fn search_apps(
     }
 }
 
+/// Opens something the way Explorer does. Can take as long as the user needs to
+/// answer a question of Windows, so never on the UI thread.
+fn shell_open(target: &str, directory: Option<&std::path::Path>) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    return crate::shell::open(target, directory).map_err(|e| e.message());
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = directory;
+        open::that(target).map_err(|e| e.to_string())
+    }
+}
+
 #[tauri::command]
-pub fn launch_app(path: String, state: State<'_, AppState>) -> Result<(), String> {
+pub async fn launch_app(path: String, state: State<'_, AppState>) -> Result<(), String> {
     let path = clean_path_str(path);
     let path_buf = std::path::PathBuf::from(&path);
     if !path_buf.exists() {
@@ -336,38 +348,36 @@ pub fn launch_app(path: String, state: State<'_, AppState>) -> Result<(), String
         return Err("Security Error: Target application is not in the whitelist".to_string());
     }
 
-    // Direct .exe entries (custom-dir apps): launch with the exe's own folder
-    // as the working directory — many portable games load assets relative to
-    // CWD and crash when it points elsewhere. Shortcuts (.lnk) keep using the
-    // shell so their embedded working directory applies.
-    let is_exe = path_buf
-        .extension()
-        .map(|e| e.eq_ignore_ascii_case("exe"))
-        .unwrap_or(false);
-    if is_exe {
-        if let Some(parent) = path_buf.parent() {
+    tokio::task::spawn_blocking(move || {
+        // Direct .exe entries (custom-dir apps): launch with the exe's own
+        // folder as the working directory — many portable games load assets
+        // relative to CWD and crash when it points elsewhere. Shortcuts (.lnk)
+        // keep using the shell so their embedded working directory applies.
+        let is_exe = path_buf
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+        let folder = path_buf.parent().filter(|_| is_exe);
+        if let Some(folder) = folder {
             match std::process::Command::new(&path_buf)
-                .current_dir(parent)
+                .current_dir(folder)
                 .spawn()
             {
                 Ok(_) => return Ok(()),
+                // e.g. os error 740 (elevation required) — fall back to the
+                // shell, which handles the UAC prompt.
                 Err(e) => {
-                    // e.g. os error 740 (elevation required) — fall back to the
-                    // shell, which handles the UAC prompt.
-                    eprintln!(
-                        "[FromZero] Direct spawn failed ({}), falling back to shell open",
-                        e
-                    );
+                    eprintln!("[FromZero] Direct spawn failed ({e}), falling back to shell open")
                 }
             }
         }
-    }
-
-    open::that(&path).map_err(|e| format!("Failed to launch app: {}", e))
+        shell_open(&path, folder).map_err(|e| format!("Failed to launch app: {}", e))
+    })
+    .await
+    .map_err(|e| format!("Launch thread failed: {}", e))?
 }
 
 #[tauri::command]
-pub fn open_folder(path: String) -> Result<(), String> {
+pub async fn open_folder(path: String) -> Result<(), String> {
     // Clean and translate Unix-style folder paths to Windows paths
     let mut resolved = path.replace('/', "\\");
 
@@ -387,23 +397,28 @@ pub fn open_folder(path: String) -> Result<(), String> {
     if !is_safe_path(&path_buf) {
         return Err("安全限制: 不允许访问网络或共享(UNC)路径。".to_string());
     }
-    let path_buf = path_buf
-        .canonicalize()
-        .map_err(|e| format!("路径解析失败: {}", e))?;
-    if !is_safe_path(&path_buf) {
-        return Err("安全限制: 路径解析后指向网络、共享或设备路径。".to_string());
-    }
+    tokio::task::spawn_blocking(move || {
+        let path_buf = path_buf
+            .canonicalize()
+            .map_err(|e| format!("路径解析失败: {}", e))?;
+        if !is_safe_path(&path_buf) {
+            return Err("安全限制: 路径解析后指向网络、共享或设备路径。".to_string());
+        }
 
-    // Security restriction: Force path to be a directory, preventing EXE execution
-    if !path_buf.is_dir() {
-        return Err("Security Error: The path is not a folder directory".to_string());
-    }
+        // Security restriction: Force path to be a directory, preventing EXE execution
+        if !path_buf.is_dir() {
+            return Err("Security Error: The path is not a folder directory".to_string());
+        }
 
-    open::that(&path_buf).map_err(|e| format!("Failed to open folder: {}", e))
+        let folder = clean_path_str(path_buf.to_string_lossy().into_owned());
+        shell_open(&folder, None).map_err(|e| format!("Failed to open folder: {}", e))
+    })
+    .await
+    .map_err(|e| format!("Open thread failed: {}", e))?
 }
 
 #[tauri::command]
-pub fn open_search(url: String) -> Result<(), String> {
+pub async fn open_search(url: String) -> Result<(), String> {
     // Security restriction: Only allow standard HTTP/HTTPS schemes to prevent protocol handler abuses
     let trimmed = url.trim();
     let lower = trimmed.to_lowercase();
@@ -413,7 +428,11 @@ pub fn open_search(url: String) -> Result<(), String> {
                 .to_string(),
         );
     }
-    open::that(trimmed).map_err(|e| format!("Failed to open search: {}", e))
+    let url = trimmed.to_string();
+    tokio::task::spawn_blocking(move || shell_open(&url, None))
+        .await
+        .map_err(|e| format!("Open thread failed: {}", e))?
+        .map_err(|e| format!("Failed to open search: {}", e))
 }
 
 #[tauri::command]

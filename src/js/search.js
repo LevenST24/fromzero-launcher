@@ -667,22 +667,12 @@ export async function executeItemAction(item) {
   if (executing || state.isComposing) return;
   executing = true;
   const search = activeSearch;
+  let launched = null;
   try {
     if (item.type === "app") {
       const app = item.data;
       await invoke("launch_app", { path: app.path });
-      try {
-        const updatedSettings = await invoke("bump_recent_app", {
-          path: app.path,
-        });
-        state.settings = { ...state.settings, ...updatedSettings };
-        renderRecentApps();
-      } catch (bumpError) {
-        console.error(
-          "[FromZero] Failed thread-safe recent app bump:",
-          bumpError,
-        );
-      }
+      launched = app.path;
     } else if (item.type === "sys") {
       if (item.data === "shutdown" || item.data === "restart") {
         if (!item.confirmed) {
@@ -727,5 +717,17 @@ export async function executeItemAction(item) {
       footerStatus.textContent = `${APP_VERSION} · 执行失败: ${error}`;
   } finally {
     executing = false;
+    if (launched) void bumpRecentApp(launched);
+  }
+}
+
+// Writes the settings file, so the launcher does not wait for it to hide.
+async function bumpRecentApp(path) {
+  try {
+    const updatedSettings = await invoke("bump_recent_app", { path });
+    state.settings = { ...state.settings, ...updatedSettings };
+    renderRecentApps();
+  } catch (error) {
+    console.error("[FromZero] Failed thread-safe recent app bump:", error);
   }
 }

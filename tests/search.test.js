@@ -114,6 +114,10 @@ test("Enter on a matching app bypasses the inline scan", async (t) => {
   await page.clock.runFor(500);
   assert.equal((await calls("search_files")).length, 0);
   assert.equal((await calls("launch_app"))[0].path, "微信.lnk");
+  // The launcher is gone before the settings file is written.
+  const order = await page.evaluate(() =>
+    window.calls.map((c) => c.cmd).filter((cmd) => ["launch_app", "hide", "bump_recent_app"].includes(cmd)));
+  assert.deepEqual(order, ["launch_app", "hide", "bump_recent_app"]);
 });
 
 test("a new query cancels a pending Enter even during debounce", async (t) => {
