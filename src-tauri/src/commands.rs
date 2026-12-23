@@ -230,7 +230,7 @@ fn publish_apps(state: &AppState, apps: &[AppItem]) -> Arc<[AppItem]> {
 /// or a settings change needs a fresh Start Menu scan as well. `quiet` is for
 /// a refresh nobody waits for: it yields to everything else on the computer.
 /// Without `libraries`, the portable programs on the other drives are kept as
-/// they were.
+/// they were, unless a drive has come since.
 fn refresh_apps(app: AppHandle, menu: Option<Arc<[AppItem]>>, quiet: bool, libraries: bool) {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
@@ -261,7 +261,7 @@ fn refresh_apps(app: AppHandle, menu: Option<Arc<[AppItem]>>, quiet: bool, libra
             let index = state.apps.lock().unwrap_or_else(|e| e.into_inner());
             Arc::clone(&index.items)
         };
-        if libraries {
+        if libraries || indexer::has_new_folder(&app) {
             indexer::scan_libraries(&app, &mut apps, &previous);
         } else {
             indexer::keep_libraries(&mut apps, &previous);

@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use tauri::Manager;
 use tauri::{AppHandle, Emitter};
@@ -967,16 +967,46 @@ pub fn scan_libraries(app_handle: &AppHandle, apps: &mut Vec<AppItem>, previous:
     add_games(apps, crate::libraries::installed(), &mut seen, &icons_dir);
     let mut state = ScanState::new(&icons_dir, seen);
 
+    let settings = crate::settings::load_settings(app_handle);
+    let searched = searched_folders(&settings);
+    *READ.lock().unwrap_or_else(|e| e.into_inner()) = readable(&searched, &[]);
+
     state.auto_scan();
 
-    let settings = crate::settings::load_settings(app_handle);
     if !settings.custom_app_dirs.is_empty() {
         state.scan_dirs(&settings.custom_app_dirs);
     }
 
-    let mut searched = secondary_drives(false);
-    searched.extend(settings.custom_app_dirs);
     state.add_to(apps, &still_searched(previous, &searched));
+}
+
+/// The folders that could be read when programs were last looked for in them.
+static READ: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Where programs are looked for besides the Start Menu and the desktop.
+fn searched_folders(settings: &crate::settings::Settings) -> Vec<String> {
+    let mut folders = secondary_drives(false);
+    folders.extend(settings.custom_app_dirs.iter().cloned());
+    folders
+}
+
+/// Those of `folders` that can be read, less the ones `known` to be. A computer
+/// that is off would take long to say so.
+fn readable(folders: &[String], known: &[String]) -> Vec<String> {
+    let new = folders
+        .iter()
+        .filter(|folder| !known.contains(folder) && !on_network(folder.trim()));
+    new.filter(|folder| fs::read_dir(folder.trim()).is_ok())
+        .cloned()
+        .collect()
+}
+
+/// Whether a drive or folder can be read now that could not be the last time: a
+/// disk that was plugged in or unlocked since. Leaves the other ones asleep.
+pub fn has_new_folder(app_handle: &AppHandle) -> bool {
+    let known = READ.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let folders = searched_folders(&crate::settings::load_settings(app_handle));
+    !readable(&folders, &known).is_empty()
 }
 
 /// The programs below `folders`, without those of a folder that the user has
@@ -1467,6 +1497,22 @@ mod tests {
         let kept = still_searched(&previous, &folders);
         assert_eq!(kept.iter().map(|a| &a.name).collect::<Vec<_>>(), ["Tool"]);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_disk_that_was_plugged_in_since_is_noticed() {
+        let disk = std::env::temp_dir().join(format!("fz-disk-{}", std::process::id()));
+        let folders = [
+            std::env::temp_dir().to_string_lossy().into_owned(),
+            format!(" {} ", disk.display()),
+            r"\\nas\tools".to_string(),
+        ];
+        let known = readable(&folders, &[]);
+        assert_eq!(known, folders[..1]);
+        assert!(readable(&folders, &known).is_empty());
+        fs::create_dir(&disk).unwrap();
+        assert_eq!(readable(&folders, &known), folders[1..2]);
+        fs::remove_dir(&disk).unwrap();
     }
 
     /// The names found below a folder `name` that holds `files`.
