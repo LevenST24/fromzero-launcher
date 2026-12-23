@@ -373,6 +373,9 @@ test("system commands are found by what people call them", async (t) => {
     await input.fill(query);
     assert.deepEqual(await titles(), [title], query);
   }
+  // What starts so comes before what only contains it ("lock screen").
+  await input.fill("> re");
+  assert.deepEqual(await titles(), ["重启计算机", "锁定屏幕"]);
   // Without the ">" the whole word is needed.
   await input.fill("sleep");
   assert.equal(await page.locator(".result-item", { hasText: "睡眠" }).count(), 0);
