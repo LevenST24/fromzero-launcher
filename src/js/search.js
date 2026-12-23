@@ -360,7 +360,10 @@ async function loadFiles(search) {
   const apps = state.filteredItems.slice();
   const limit = includeApps ? 15 : command === "search_files" ? 20 : 50;
   const showFiles = (files) => {
-    state.filteredItems = [...apps, ...files.slice(0, limit).map(fileResult)];
+    // The shortcut of an app that is listed already is the same thing again.
+    const listed = new Set(apps.map((app) => app.data.path?.toLowerCase()));
+    const others = files.filter((file) => !listed.has(file.path.toLowerCase()));
+    state.filteredItems = [...apps, ...others.slice(0, limit).map(fileResult)];
     if (includeApps) appendFallback(query);
   };
   showFiles(files);
