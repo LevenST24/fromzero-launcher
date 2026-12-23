@@ -401,6 +401,8 @@ pub async fn launch_app(path: String, state: State<'_, AppState>) -> Result<(), 
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
         let folder = path_buf.parent().filter(|_| is_exe);
+        #[cfg(target_os = "windows")]
+        crate::shell::let_next_to_front();
         if let Some(folder) = folder {
             #[cfg(target_os = "windows")]
             crate::environment::follow();
