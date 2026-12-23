@@ -81,9 +81,9 @@ fn classify(ext: &str) -> PreviewKind {
         "mp4" | "webm" | "ogv" | "mov" | "mkv" | "avi" => PreviewKind::Video,
 
         // Office Open XML (text extract)
-        "pptx" | "pptm" => PreviewKind::OfficePptx,
-        "docx" | "docm" => PreviewKind::OfficeDocx,
-        "xlsx" | "xlsm" => PreviewKind::OfficeXlsx,
+        "pptx" | "pptm" | "ppsx" | "potx" => PreviewKind::OfficePptx,
+        "docx" | "docm" | "dotx" => PreviewKind::OfficeDocx,
+        "xlsx" | "xlsm" | "xltx" => PreviewKind::OfficeXlsx,
 
         // Archives (entry list)
         "7z" => PreviewKind::Archive7z,

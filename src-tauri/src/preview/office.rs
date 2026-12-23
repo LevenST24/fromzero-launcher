@@ -6,7 +6,6 @@ use std::io::{Read, Seek};
 use std::path::Path;
 use zip::ZipArchive;
 
-const MAX_OFFICE_SIZE: u64 = 80 * 1024 * 1024;
 const MAX_SLIDES: usize = 12;
 const MAX_CHARS: usize = 6000;
 const MAX_ROWS: usize = 40;
@@ -151,6 +150,120 @@ fn read_zip_entry_start<R: Read + Seek>(
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
+/// However large a file is, only its table of contents and the parts with the
+/// text are read: what makes presentations big are their pictures and videos.
+fn open_package(path: &Path, kind: &str) -> Result<ZipArchive<std::fs::File>, String> {
+    let mut file = std::fs::File::open(path).map_err(|e| format!("无法打开文件: {}", e))?;
+    // With a password the zip is wrapped in the container of the old formats.
+    let mut start = [0; 4];
+    if file.read_exact(&mut start).is_ok() && start == *b"\xD0\xCF\x11\xE0" {
+        return Err("文件可能加了密码".to_string());
+    }
+    ZipArchive::new(file).map_err(|e| format!("不是有效的 {kind} 文件: {e}"))
+}
+
+/// The end of the element whose name starts at `start`, others of that name
+/// inside it included. None if it is cut off.
+fn end_of(xml: &str, start: usize, full_name: &str) -> Option<usize> {
+    let (mut depth, mut i) = (0, start);
+    loop {
+        let closing = xml[..i].ends_with('/');
+        let gt = i + xml[i..].find('>')?;
+        // Not a longer name that only begins the same.
+        if !xml[i + full_name.len()..].starts_with(|c: char| c.is_ascii_alphanumeric()) {
+            match (closing, xml[..gt].ends_with('/')) {
+                (true, _) => depth -= 1,
+                (false, false) => depth += 1,
+                (false, true) => {}
+            }
+        }
+        if depth == 0 {
+            return Some(gt + 1);
+        }
+        i = gt;
+        loop {
+            i += xml[i..].find(full_name)?;
+            if xml[..i].ends_with(['<', '/']) {
+                break;
+            }
+            i += full_name.len();
+        }
+    }
+}
+
+/// The text of a Word document or a slide, one line per paragraph or table
+/// row, about `max` bytes of it.
+fn body_text(xml: &str, max: usize) -> String {
+    let mut out = String::new();
+    let mut line = String::new();
+    // Tables can stand in the cells of others.
+    let mut in_cells = 0usize;
+    let mut i = 0;
+    while let Some(rel) = xml[i..].find('<') {
+        let tag = i + rel + 1;
+        let closing = xml[tag..].starts_with('/');
+        let name_start = tag + usize::from(closing);
+        let name_end = xml[name_start..]
+            .find([' ', '\t', '\n', '\r', '>', '/', '!', '?'])
+            .map_or(xml.len(), |n| name_start + n);
+        let Some(gt) = xml[name_end..].find('>').map(|n| name_end + n) else {
+            break;
+        };
+        i = gt + 1;
+        let full_name = &xml[name_start..name_end];
+        let name = full_name.rsplit(':').next().unwrap_or_default();
+        match (name, closing) {
+            ("t", false) if !xml[..gt].ends_with('/') => {
+                let end = xml[i..].find('<').map_or(xml.len(), |n| i + n);
+                line.push_str(&decode_xml_entities(&xml[i..end]));
+                i = end;
+            }
+            // Text boxes are written twice, the second time for old programs;
+            // moved text also stands where it was; and tab stops are no tabs.
+            ("Fallback" | "moveFrom" | "tabs" | "tabLst", false) => {
+                match end_of(xml, name_start, full_name) {
+                    Some(end) => i = end,
+                    None => break,
+                }
+            }
+            ("tab", false) => line.push(if in_cells > 0 { ' ' } else { '\t' }),
+            ("p", _) | ("br" | "cr", false) if in_cells > 0 => {
+                if !line.is_empty() && !line.ends_with([' ', '\t']) {
+                    line.push(' ');
+                }
+            }
+            ("p", _) | ("br" | "cr", false) => {
+                if !line.trim().is_empty() {
+                    out.push_str(line.trim());
+                    out.push('\n');
+                }
+                line.clear();
+            }
+            ("tc", false) => in_cells += usize::from(!xml[..gt].ends_with('/')),
+            ("tc", true) => {
+                in_cells = in_cells.saturating_sub(1);
+                line.truncate(line.trim_end_matches(' ').len());
+                line.push('\t');
+            }
+            // Only the end is trimmed: the first cells may be empty.
+            ("tr", true) if in_cells == 0 => {
+                if !line.trim().is_empty() {
+                    out.push_str(line.trim_end());
+                    out.push('\n');
+                }
+                line.clear();
+            }
+            _ => {}
+        }
+        if out.len() + line.len() >= max {
+            out.push_str(line.trim_end());
+            out.push_str("\n…\n");
+            return out;
+        }
+    }
+    out
+}
+
 /// The parts that `document` lists as `<tag r:id="…">`, in its order: the
 /// numbers in their file names only say in which order they were made.
 fn parts_in_order<R: Read + Seek>(
@@ -198,12 +311,7 @@ fn list_slide_names<R: Read + Seek>(archive: &mut ZipArchive<R>) -> Vec<String> 
 
 /// Build a human-readable PPTX preview (per-slide body text).
 pub fn preview_pptx(path: &Path) -> Result<String, String> {
-    let meta = std::fs::metadata(path).map_err(|e| format!("无法读取元数据: {}", e))?;
-    if meta.len() > MAX_OFFICE_SIZE {
-        return Err("PPTX 文件过大，无法预览".to_string());
-    }
-    let file = std::fs::File::open(path).map_err(|e| format!("无法打开文件: {}", e))?;
-    let mut archive = ZipArchive::new(file).map_err(|e| format!("不是有效的 PPTX 文件: {}", e))?;
+    let mut archive = open_package(path, "PPTX")?;
 
     let slide_names = list_slide_names(&mut archive);
     if slide_names.is_empty() {
@@ -216,43 +324,18 @@ pub fn preview_pptx(path: &Path) -> Result<String, String> {
 
     for (idx, slide_name) in slide_names.iter().take(MAX_SLIDES).enumerate() {
         if out.len() >= MAX_CHARS {
-            out.push_str("\n…");
             break;
         }
         let Some(xml) = read_zip_entry_string(&mut archive, slide_name) else {
             continue;
         };
-        // Paragraphs are </a:p>; runs inside a paragraph are many <a:t> fragments.
         out.push_str(&format!("\n── 第 {} 页 ──\n", idx + 1));
-        let mut wrote_any = false;
-        for part in xml.split("</a:p>") {
-            if out.len() >= MAX_CHARS {
-                out.push_str("…\n");
-                break;
-            }
-            let texts = extract_tag_texts(part, "t");
-            if texts.is_empty() {
-                continue;
-            }
-            let line = texts.join("");
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            wrote_any = true;
-            out.push_str(line);
-            out.push('\n');
-        }
-        if !wrote_any {
-            // Fallback: dump all text runs if paragraph split failed
-            let texts = extract_tag_texts(&xml, "t");
-            if texts.is_empty() {
-                out.push_str("（无文本内容）\n");
-            } else {
-                out.push_str(&texts.join(""));
-                out.push('\n');
-            }
-        }
+        let text = body_text(&xml, MAX_CHARS.saturating_sub(out.len()));
+        out.push_str(if text.is_empty() {
+            "（无文本内容）\n"
+        } else {
+            &text
+        });
     }
 
     if total > MAX_SLIDES {
@@ -264,38 +347,26 @@ pub fn preview_pptx(path: &Path) -> Result<String, String> {
 
 /// DOCX body text preview.
 pub fn preview_docx(path: &Path) -> Result<String, String> {
-    let meta = std::fs::metadata(path).map_err(|e| format!("无法读取元数据: {}", e))?;
-    if meta.len() > MAX_OFFICE_SIZE {
-        return Err("DOCX 文件过大，无法预览".to_string());
-    }
-    let file = std::fs::File::open(path).map_err(|e| format!("无法打开文件: {}", e))?;
-    let mut archive = ZipArchive::new(file).map_err(|e| format!("不是有效的 DOCX 文件: {}", e))?;
+    let mut archive = open_package(path, "DOCX")?;
 
-    let xml = read_zip_entry_string(&mut archive, "word/document.xml")
+    // Word on the web names it document2.xml, so ask the package.
+    let links = read_zip_entry_string(&mut archive, "_rels/.rels").unwrap_or_default();
+    let main = elements(&links, "Relationship")
+        .iter()
+        .filter(|l| {
+            l.attribute("Type")
+                .is_some_and(|t| t.ends_with("/officeDocument"))
+        })
+        .find_map(|l| l.attribute("Target"))
+        .map_or("word/document.xml", |t| t.trim_start_matches('/'));
+    let xml = read_zip_entry_string(&mut archive, main)
         .ok_or_else(|| "无法读取 Word 文档内容".to_string())?;
 
-    let mut body = String::from("📝 Word 文档\n\n");
-    for part in xml.split("</w:p>") {
-        if body.len() >= MAX_CHARS {
-            body.push_str("\n…");
-            break;
-        }
-        let texts = extract_tag_texts(part, "t");
-        if texts.is_empty() {
-            continue;
-        }
-        let line = texts.join("");
-        if line.trim().is_empty() {
-            continue;
-        }
-        body.push_str(line.trim());
-        body.push('\n');
+    let mut text = body_text(&xml, MAX_CHARS);
+    if text.is_empty() {
+        text.push_str("（无文本内容）");
     }
-
-    if body.trim() == "📝 Word 文档" {
-        body.push_str("（无文本内容）");
-    }
-    Ok(body.trim_end().to_string())
+    Ok(format!("📝 Word 文档\n\n{}", text.trim_end()))
 }
 
 /// Those of the shared strings, one per `<si>`, that a sheet asks for by their
@@ -574,12 +645,7 @@ fn sheet_text(rows: &[Vec<(usize, Element)>], book: &Workbook) -> String {
 
 /// XLSX: the top left of the first sheet that has anything in it.
 pub fn preview_xlsx(path: &Path) -> Result<String, String> {
-    let meta = std::fs::metadata(path).map_err(|e| format!("无法读取元数据: {}", e))?;
-    if meta.len() > MAX_OFFICE_SIZE {
-        return Err("XLSX 文件过大，无法预览".to_string());
-    }
-    let file = std::fs::File::open(path).map_err(|e| format!("无法打开文件: {}", e))?;
-    let mut archive = ZipArchive::new(file).map_err(|e| format!("不是有效的 XLSX 文件: {}", e))?;
+    let mut archive = open_package(path, "XLSX")?;
 
     let mut entry = |name: &str| read_zip_entry_string(&mut archive, name).unwrap_or_default();
     let workbook = entry("xl/workbook.xml");
@@ -743,6 +809,75 @@ mod tests {
             text.find("开头").unwrap() < text.find("结尾").unwrap(),
             "{text}"
         );
+    }
+
+    #[test]
+    fn word_tables_tabs_and_line_breaks_stay_apart() {
+        let cell =
+            |text: &str| format!("<w:tc><w:tcPr/><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:tc>");
+        let row =
+            |a: &str, b: &str, c: &str| format!("<w:tr>{}{}{}</w:tr>", cell(a), cell(b), cell(c));
+        let xml = [
+            r#"<w:p><w:pPr><w:tabs><w:tab w:val="left" w:pos="420"/></w:tabs></w:pPr>"#,
+            "<w:r><w:t>甲方：</w:t><w:tab/><w:t>张三</w:t><w:br/><w:t>第二行</w:t></w:r></w:p>",
+            r#"<w:p w:rsidR="1"/><w:tbl>"#,
+            &row("姓名", "数量", "金额"),
+            &row("", "3", ""),
+            "<w:tr><w:tc><w:p><w:r><w:t>一</w:t></w:r></w:p><w:p><w:r><w:t>二</w:t></w:r></w:p></w:tc></w:tr>",
+            "</w:tbl><w:p><w:r><w:t>A &amp;lt; B</w:t></w:r></w:p>",
+        ]
+        .concat();
+        assert_eq!(
+            body_text(&xml, 1000),
+            "甲方：\t张三\n第二行\n姓名\t数量\t金额\n\t3\n一 二\nA &lt; B\n"
+        );
+    }
+
+    #[test]
+    fn word_text_boxes_are_shown_once() {
+        let text = |t: &str| format!("<w:p><w:r><w:t>{t}</w:t></w:r></w:p>");
+        // The copy for old programs can hold another box with its own copy.
+        let nested = format!("<mc:Fallback>{}</mc:Fallback>", text("旧"));
+        let xml = format!(
+            "<w:p><w:r><w:t>前</w:t></w:r><w:r><mc:AlternateContent><mc:Choice>{}</mc:Choice>\
+<mc:Fallback><v:textbox>{nested}{}</v:textbox></mc:Fallback></mc:AlternateContent></w:r>\
+<w:r><w:t>后</w:t></w:r></w:p>",
+            text("框"),
+            text("旧")
+        );
+        assert_eq!(body_text(&xml, 1000), "前\n框\n后\n");
+    }
+
+    #[test]
+    fn long_and_cut_off_text_ends() {
+        let xml = "<w:p><w:t>一二三四</w:t></w:p>".repeat(100);
+        assert_eq!(body_text(&xml, 30), "一二三四\n一二三四\n一二三四\n…\n");
+        for end in 0..xml.len().min(60) {
+            if xml.is_char_boundary(end) {
+                body_text(&xml[..end], 1000);
+            }
+        }
+    }
+
+    #[test]
+    fn word_text_can_have_another_file_name() {
+        let path = zip_file(
+            "online.docx",
+            &[
+                (
+                    "_rels/.rels",
+                    r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document2.xml"/></Relationships>"#,
+                ),
+                ("word/document2.xml", "<w:p><w:t>正文</w:t></w:p>"),
+            ],
+        );
+        let text = preview_docx(&path);
+        // A password turns the file into another kind of container.
+        std::fs::write(&path, b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1").unwrap();
+        let locked = preview_docx(&path);
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(text.unwrap(), "📝 Word 文档\n\n正文");
+        assert!(locked.unwrap_err().contains("密码"));
     }
 
     /// A workbook as Excel writes it: 张三 3, 李四 1, with formatted, empty and
