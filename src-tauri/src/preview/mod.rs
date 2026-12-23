@@ -126,27 +126,28 @@ fn preview_folder(
     path: &Path,
     modified: u64,
     is_hidden: &dyn Fn(&std::fs::DirEntry) -> bool,
-) -> FilePreview {
+) -> Result<FilePreview, String> {
+    // Not to be called empty: the old user folder after Windows was installed
+    // again cannot be read either.
+    let entries = std::fs::read_dir(path).map_err(|e| read_error(&e, GONE))?;
     // The first ones as in Explorer, folders before files.
     let mut items = BTreeMap::new();
     let mut more = 0;
-    if let Ok(entries) = std::fs::read_dir(path) {
-        for (position, entry) in entries.flatten().enumerate() {
-            if is_hidden(&entry) {
+    for (position, entry) in entries.flatten().enumerate() {
+        if is_hidden(&entry) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let is_dir = entry.file_type().is_ok_and(crate::commands::is_folder);
+        let key = (!is_dir, Name::new(&name), position);
+        if items.len() == FOLDER_ITEMS {
+            more += 1;
+            if items.last_key_value().is_some_and(|(last, _)| key >= *last) {
                 continue;
             }
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
-            let key = (!is_dir, Name::new(&name), position);
-            if items.len() == FOLDER_ITEMS {
-                more += 1;
-                if items.last_key_value().is_some_and(|(last, _)| key >= *last) {
-                    continue;
-                }
-                items.pop_last();
-            }
-            items.insert(key, name);
+            items.pop_last();
         }
+        items.insert(key, name);
     }
     let mut lines: Vec<_> = items
         .iter()
@@ -155,7 +156,7 @@ fn preview_folder(
     if more > 0 {
         lines.push(format!("… 另有 {more} 项未显示"));
     }
-    ok("folder", lines.join("\n"), 0, modified)
+    Ok(ok("folder", lines.join("\n"), 0, modified))
 }
 
 /// UTF-8, UTF-16 with a byte order mark (Notepad's "Unicode"), or else GBK,
@@ -286,7 +287,7 @@ pub fn build_preview(
         .unwrap_or(0);
 
     if metadata.is_dir() {
-        return Ok(preview_folder(path, modified, is_hidden));
+        return preview_folder(path, modified, is_hidden);
     }
 
     #[cfg(target_os = "windows")]
@@ -443,6 +444,25 @@ mod tests {
         wanted.push("… 另有 3 项未显示".to_string());
         assert_eq!(lines(), wanted);
         std::fs::remove_dir_all(&dir).unwrap();
+        // One that cannot be read is not empty.
+        assert_eq!(preview_folder(&dir, 0, &|_| false).unwrap_err(), GONE);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_folder_without_permission_is_not_called_empty() {
+        let dir = std::env::temp_dir().join(format!("fz-{}-closed", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // S-1-1-0 is everyone; RD is the right to list.
+        let icacls = |args: [&str; 2]| {
+            let mut command = std::process::Command::new("icacls");
+            assert!(command.arg(&dir).args(args).status().unwrap().success());
+        };
+        icacls(["/deny", "*S-1-1-0:(RD)"]);
+        let preview = build_preview(&dir, &|_| false);
+        icacls(["/remove:d", "*S-1-1-0"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(preview.unwrap_err(), "没有权限查看");
     }
 
     #[test]
