@@ -358,8 +358,9 @@ async function loadFiles(search) {
   let files = [];
   let complete = true;
   let more = 0;
+  let stage;
   try {
-    ({ files, complete = true, more = 0 } = await invoke(command, args));
+    ({ files, complete = true, more = 0, stage } = await invoke(command, args));
     if (activeSearch !== search) return;
     if (command === "list_directory") state.currentDirPath = args.path;
   } catch (error) {
@@ -409,10 +410,10 @@ async function loadFiles(search) {
   };
   showFiles(files, more);
   search.done = true;
-  renderResults({ reveal: !apps.length });
+  renderResults({ reveal: !apps.length, empty: complete ? undefined : "正在搜索…" });
   if (!apps.length && files.length) triggerPreview(state.filteredItems[0]);
   search.showFiles = showFiles;
-  if (!complete) void loadRemainingFiles(search);
+  if (!complete) void loadRemainingFiles(search, stage);
 }
 
 // Null if it failed, or was stopped because the user left or typed on.
@@ -431,10 +432,12 @@ async function scanAgain(search, args) {
   }
 }
 
-// Folders further down were still being read. Their files join the list,
-// unless the user has begun to choose from it.
-async function loadRemainingFiles(search) {
-  const found = await scanAgain(search, { ...search.args, wait: true });
+// Folders were still being read. Their files join the list, unless the user has
+// begun to choose from it: at the end, and on a slow disk also in between, once
+// the first file is found and once the folders further up have all been read.
+async function loadRemainingFiles(search, stage) {
+  const next = ["nothing", "early"].includes(stage) ? { after: stage } : { wait: true };
+  const found = await scanAgain(search, { ...search.args, ...next });
   if (!found || search.userSelected) return;
   const before = state.filteredItems[state.selectedIndex];
   if (before?.confirmed) return;
@@ -445,6 +448,7 @@ async function loadRemainingFiles(search) {
   renderResults();
   const selected = state.filteredItems[state.selectedIndex];
   if (["file", "dir"].includes(selected?.type)) triggerPreview(selected);
+  if (found.complete === false) void loadRemainingFiles(search, found.stage);
 }
 
 const pathOf = (item) => item?.data?.path ?? item?.data;
