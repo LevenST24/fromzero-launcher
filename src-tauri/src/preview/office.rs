@@ -2,9 +2,11 @@
 //! These formats are ZIP archives; we only read the relevant XML parts.
 
 use std::collections::{HashMap, HashSet};
-use std::io::{Read, Seek};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use zip::ZipArchive;
+
+use super::PreviewKind;
 
 const MAX_SLIDES: usize = 12;
 const MAX_CHARS: usize = 6000;
@@ -155,20 +157,83 @@ fn read_zip_entry_start<R: Read + Seek>(
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
+/// The container of the formats before 2007.
+pub const OLD_OFFICE: &[u8] = b"\xD0\xCF\x11\xE0";
+
+/// A new document with a password is put into the old container too. Whether
+/// this is one that was old all along and only renamed, by the names in the
+/// container's list of contents.
+fn is_old_document(file: &mut std::fs::File) -> bool {
+    let mut read = |at: u64, len: u64| {
+        let mut bytes = Vec::new();
+        file.seek(SeekFrom::Start(at)).ok()?;
+        file.by_ref().take(len).read_to_end(&mut bytes).ok()?;
+        Some(bytes)
+    };
+    let Some(Ok(header)) = read(0, 512).map(<[u8; 512]>::try_from) else {
+        return false;
+    };
+    let sector = 1u64 << u16::from_le_bytes([header[30], header[31]]).min(16);
+    let list = u32::from_le_bytes([header[48], header[49], header[50], header[51]]);
+    let list = read((u64::from(list) + 1) * sector, 4096).unwrap_or_default();
+    let names = ["WordDocument", "Workbook", "Book", "PowerPoint Document"];
+    let names = names.map(|n| n.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
+    let names = names.map(Vec::from_iter);
+    list.chunks(128)
+        .any(|entry| names.iter().any(|name| entry.starts_with(name)))
+}
+
+/// Which kind of document a package holds, whatever it is called; `named` if
+/// that cannot be told.
+pub fn kind_of_package(path: &Path, named: PreviewKind) -> PreviewKind {
+    let kinds = [
+        (PreviewKind::OfficeDocx, "word/"),
+        (PreviewKind::OfficeXlsx, "xl/"),
+        (PreviewKind::OfficePptx, "ppt/"),
+    ];
+    let archive = open_package(path);
+    let holds = |folder| {
+        let archive = archive.as_ref();
+        archive.is_ok_and(|a| a.file_names().any(|name| name.starts_with(folder)))
+    };
+    let found = kinds.iter().filter(|(_, folder)| holds(folder));
+    let found: Vec<_> = found.map(|(kind, _)| *kind).collect();
+    match found.first() {
+        Some(first) if !found.contains(&named) => *first,
+        _ => named,
+    }
+}
+
+const INCOMPLETE: &str = "文件不完整，或不是这种格式";
+
 /// However large a file is, only its table of contents and the parts with the
 /// text are read: what makes presentations big are their pictures and videos.
 fn open_package(path: &Path) -> Result<ZipArchive<std::fs::File>, String> {
     let mut file = std::fs::File::open(path).map_err(|e| super::read_error(&e, super::GONE))?;
-    // With a password the zip is wrapped in the container of the old formats.
-    let mut start = [0; 4];
-    if file.read_exact(&mut start).is_ok() && start == *b"\xD0\xCF\x11\xE0" {
-        return Err("文件可能加了密码".to_string());
+    let mut start = [0; 8];
+    if file.read_exact(&mut start).is_ok() && start.starts_with(OLD_OFFICE) {
+        return Err(if is_old_document(&mut file) {
+            "这是旧版 Office 文件（doc、xls 或 ppt）"
+        } else {
+            "文件可能加了密码"
+        }
+        .to_string());
     }
     // Explorer's menu for a new document makes one of no length.
     if file.metadata().is_ok_and(|m| m.len() == 0) {
         return Err("文件是空的".to_string());
     }
-    ZipArchive::new(file).map_err(|_| "文件不完整，或不是这种格式".to_string())
+    // Only its last 64 KB can say where the table of contents is. ZipArchive
+    // would look for that through all of a half-copied presentation.
+    let size = file.metadata().map_or(0, |m| m.len());
+    let mut end = Vec::new();
+    let read = file
+        .seek(SeekFrom::Start(size.saturating_sub(22 + 0xFFFF)))
+        .and_then(|_| file.read_to_end(&mut end));
+    if read.is_err() || !end.windows(4).any(|bytes| bytes == b"PK\x05\x06") {
+        return Err(INCOMPLETE.to_string());
+    }
+    ZipArchive::new(file).map_err(|_| INCOMPLETE.to_string())
 }
 
 /// The end of the element whose name starts at `start`, others of that name
@@ -701,12 +766,192 @@ pub fn preview_xlsx(path: &Path) -> Result<String, String> {
     if text.is_empty() {
         text.push_str("（没有内容）");
     }
-    let mut out = format!("📊 Excel 工作表预览\n\n{text}");
+    Ok(sheet_preview(&text))
+}
+
+fn sheet_preview(text: &str) -> String {
+    first_chars(format!("📊 Excel 工作表预览\n\n{text}"))
+}
+
+fn first_chars(mut out: String) -> String {
     if let Some((end, _)) = out.char_indices().nth(MAX_CHARS) {
         out.truncate(end);
         out.push_str("\n…");
     }
-    Ok(out.trim_end().to_string())
+    out.trim_end().to_string()
+}
+
+/// What web systems export under the name of an Excel or Word file: a web
+/// page, the XML of Office 2003, or for sheets lines of cells between tabs.
+/// Office opens them all. None if it is something else.
+pub fn preview_export(path: &Path, sheet: bool) -> Option<String> {
+    let mut bytes = Vec::new();
+    let file = std::fs::File::open(path).ok()?;
+    file.take(MAX_ENTRY_BYTES).read_to_end(&mut bytes).ok()?;
+    let text = super::decode_text(&bytes, bytes.len() as u64 == MAX_ENTRY_BYTES)?;
+    let is_page = text.trim_start().starts_with('<');
+    let mut lines = if is_page && text.contains("<w:p") {
+        return Some(format!(
+            "📝 Word 文档\n\n{}",
+            body_text(&text, MAX_CHARS).trim_end()
+        ));
+    } else if is_page {
+        page_lines(&text, sheet)
+    } else if sheet && text.lines().next()?.contains('\t') {
+        text.lines()
+            .take(MAX_ROWS + 1)
+            .map(str::to_string)
+            .collect()
+    } else {
+        return None;
+    };
+    if lines.is_empty() {
+        return None;
+    }
+    if lines.len() > MAX_ROWS {
+        lines.truncate(MAX_ROWS);
+        lines.push("…".to_string());
+    }
+    let lines = lines.join("\n");
+    Some(if sheet {
+        sheet_preview(&lines)
+    } else {
+        first_chars(format!("📝 Word 文档\n\n{lines}"))
+    })
+}
+
+/// The first lines of a web page: paragraphs, and the rows of tables with
+/// their cells in their columns. For a sheet, only the rows.
+fn page_lines(page: &str, sheet: bool) -> Vec<String> {
+    // The ends of the last cell, row and table can be missing.
+    let page = &(page.to_string() + "</table>");
+    let mut lines = Vec::new();
+    let mut text = String::new();
+    let mut row: Option<Vec<String>> = None;
+    // How many more rows a cell from above reaches down in each column.
+    let mut reach: Vec<usize> = Vec::new();
+    // Columns that the open cell takes up beside its first.
+    let mut wide = 0;
+    let mut in_cell = false;
+    let mut i = 0;
+    while lines.len() <= MAX_ROWS {
+        let tag = page[i..].find('<').map(|n| i + n);
+        push_words(&mut text, &page[i..tag.unwrap_or(page.len())]);
+        let Some(tag) = tag else { break };
+        if page[tag..].starts_with("<!--") {
+            let Some(end) = page[tag..].find("-->") else {
+                break;
+            };
+            i = tag + end + 3;
+            continue;
+        }
+        let Some(end) = page[tag..].find('>').map(|n| tag + n) else {
+            break;
+        };
+        i = end + 1;
+        let inside = &page[tag + 1..end];
+        let closing = inside.starts_with('/');
+        let inside = inside.trim_matches('/');
+        let name_end = inside
+            .find(|c: char| c.is_whitespace())
+            .unwrap_or(inside.len());
+        let (name, attributes) = inside.split_at(name_end);
+        let name = name
+            .rsplit(':')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let number = |attribute: &str| {
+            let attributes = attributes.to_ascii_lowercase();
+            let value = attributes.split_once(attribute)?.1.strip_prefix('=')?;
+            let value = value.trim_start_matches(['"', '\'']);
+            let end = value.find(|c: char| !c.is_ascii_digit());
+            value[..end.unwrap_or(value.len())].parse::<usize>().ok()
+        };
+        match name.as_str() {
+            "style" | "script" | "title" | "xml" if !closing && !page[..end].ends_with('/') => {
+                let close = page[i..].match_indices("</").find(|(at, _)| {
+                    let rest = &page.as_bytes()[i + at + 2..];
+                    rest.get(..name.len())
+                        .is_some_and(|n| n.eq_ignore_ascii_case(name.as_bytes()))
+                });
+                let Some((at, _)) = close else { break };
+                i += at;
+            }
+            "td" | "th" | "cell" | "tr" | "row" | "table" => {
+                if let Some(cells) = row.as_mut().filter(|_| in_cell) {
+                    cells.push(std::mem::take(&mut text).trim_end().to_string());
+                    cells.resize(cells.len() + wide, String::new());
+                    (in_cell, wide) = (false, 0);
+                }
+                let is_cell = matches!(name.as_str(), "td" | "th" | "cell");
+                if !is_cell {
+                    // The end of a row can be left out.
+                    if let Some(mut cells) = row.take() {
+                        cells.truncate(MAX_COLUMNS);
+                        let line = cells.join("\t");
+                        if !line.trim().is_empty() {
+                            lines.push(line.trim_end().to_string());
+                        }
+                        reach.iter_mut().for_each(|n| *n = n.saturating_sub(1));
+                    } else if !sheet && !text.trim().is_empty() {
+                        lines.push(std::mem::take(&mut text).trim_end().to_string());
+                    }
+                    text.clear();
+                }
+                match &mut row {
+                    _ if closing => {}
+                    None if !is_cell && name != "table" => row = Some(Vec::new()),
+                    Some(cells) if is_cell => {
+                        // Office 2003 passes over empty cells and counts from 1.
+                        let at = number("index").unwrap_or(0).min(MAX_COLUMNS);
+                        cells.resize(cells.len().max(at.saturating_sub(1)), String::new());
+                        while reach.get(cells.len()).is_some_and(|&n| n > 0) {
+                            cells.push(String::new());
+                        }
+                        in_cell = true;
+                        wide = number("colspan").map_or(0, |n| n.saturating_sub(1));
+                        wide = number("mergeacross").unwrap_or(wide).min(MAX_COLUMNS);
+                        let down = number("rowspan").unwrap_or(1);
+                        let columns = cells.len()..=cells.len() + wide;
+                        reach.resize(reach.len().max(columns.end() + 1), 0);
+                        // This row counts too, and is taken off at its end.
+                        reach[columns].fill(down);
+                        text.clear();
+                    }
+                    _ => {}
+                }
+            }
+            "p" | "br" | "div" | "li" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                if row.is_some() {
+                    push_words(&mut text, " ");
+                } else {
+                    if !sheet && !text.trim().is_empty() {
+                        lines.push(text.trim_end().to_string());
+                    }
+                    text.clear();
+                }
+            }
+            _ => {}
+        }
+    }
+    if !sheet && !text.trim().is_empty() {
+        lines.push(text.trim_end().to_string());
+    }
+    lines
+}
+
+/// Text of a web page, where any blanks and line breaks count as one blank.
+fn push_words(text: &mut String, source: &str) {
+    let source = source.replace("&nbsp;", " ").replace("&ldquo;", "“");
+    let source = source.replace("&rdquo;", "”").replace("&mdash;", "—");
+    for c in decode_xml_entities(&source).chars() {
+        if !c.is_whitespace() {
+            text.push(c);
+        } else if !text.is_empty() && !text.ends_with(' ') {
+            text.push(' ');
+        }
+    }
 }
 
 #[cfg(test)]
@@ -747,6 +992,79 @@ mod tests {
         }
         std::fs::remove_file(&path).unwrap();
         assert_eq!(preview_docx(&path).unwrap_err(), super::super::GONE);
+    }
+
+    /// The container of the old formats with entries of these names.
+    fn old_container(names: &[&str]) -> Vec<u8> {
+        let mut file = OLD_OFFICE.to_vec();
+        file.resize(512, 0);
+        file[30] = 9;
+        file[48] = 1;
+        file.resize(1024, 0xFF);
+        for name in names {
+            let mut entry: Vec<_> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            entry.resize(128, 0);
+            file.extend(entry);
+        }
+        file
+    }
+
+    #[test]
+    fn renamed_old_documents_are_not_said_to_have_a_password() {
+        let path = std::env::temp_dir().join(format!("fz-{}-old.docx", std::process::id()));
+        for (names, why) in [
+            (["Root Entry", "WordDocument"], "旧版 Office"),
+            (["Root Entry", "Workbook"], "旧版 Office"),
+            (["Root Entry", "EncryptedPackage"], "密码"),
+        ] {
+            std::fs::write(&path, old_container(&names)).unwrap();
+            let error = preview_docx(&path).unwrap_err();
+            assert!(error.contains(why), "{names:?}: {error}");
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn exported_pages_show_their_table() {
+        let page = r#"<html><head><style><!-- td{} --></style><title>报表</title></head><body>
+<!--[if gte mso 9]><xml><tr><td>no</td></tr></xml><![endif]-->标题
+<TABLE><TR><TD COLSPAN=2>2026&#24180;</TD><th colspan="2">合计</th><td>x</td></TR>
+<tr><td rowspan="2">华东</td><td>上海<br/>浦东</td><td>1 &lt;
+ 2&nbsp;元</td></tr>
+<tr><td>杭州</td><td><font color=red>30%</font></td></tr>
+<tr><td></td></tr>
+<tr><td>华南<td>深圳"#;
+        let rows = page_lines(page, true);
+        assert_eq!(
+            rows,
+            [
+                "2026年\t\t合计\t\tx",
+                "华东\t上海 浦东\t1 < 2 元",
+                "\t杭州\t30%",
+                "华南\t深圳"
+            ]
+        );
+        // A document keeps what is outside of tables.
+        let lines = page_lines(page, false);
+        assert_eq!(lines[..2], ["标题", "2026年\t\t合计\t\tx"]);
+
+        let xml = r#"<?xml version="1.0"?><Workbook><Author>a</Author><Styles><Style ss:ID="s1"/></Styles><Worksheet><Table>
+<Row><Cell><Data ss:Type="String">员工</Data></Cell><Cell ss:Index="3"><Data ss:Type="Number">5</Data></Cell></Row>
+<Row/></Table></Worksheet></Workbook>"#;
+        assert_eq!(page_lines(xml, true), ["员工\t\t5"]);
+    }
+
+    #[test]
+    fn half_a_presentation_is_said_to_be_incomplete_without_reading_all_of_it() {
+        let path = std::env::temp_dir().join(format!("fz-{}-half.pptx", std::process::id()));
+        let file = std::fs::File::create(&path).unwrap();
+        // Sparse. Looking through all of it takes seconds.
+        file.set_len(3 << 30).unwrap();
+        let start = std::time::Instant::now();
+        let error = preview_pptx(&path).unwrap_err();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(error, INCOMPLETE);
+        assert!(start.elapsed().as_millis() < 500, "{:?}", start.elapsed());
     }
 
     fn zip_file(name: &str, entries: &[(&str, &str)]) -> std::path::PathBuf {
