@@ -43,8 +43,9 @@ impl AppIndex {
             return self.items[..limit].to_vec();
         }
 
-        // Keep only the best visible rows. The original position breaks ties
-        // between shortcuts with identical display names, as in a stable sort.
+        // Keep only the best visible rows. Of equally good ones, those typed out to
+        // their end come first; the original position breaks ties between
+        // shortcuts with identical display names, as in a stable sort.
         let mut best = BinaryHeap::new();
         for (i, (app, keys)) in self.items.iter().zip(&self.keys).enumerate() {
             let score = keys.score(&query);
@@ -53,7 +54,7 @@ impl AppIndex {
             }
             let (bonus, launches) = used(&app.path);
             let order = (Reverse(score + bonus), Reverse(launches));
-            let key = (order, keys.name.as_str(), i);
+            let key = (order, !keys.is_typed_out(&query), keys.name.as_str(), i);
             if best.len() < limit {
                 best.push(key);
             } else if let Some(mut worst) = best.peek_mut() {
@@ -64,7 +65,7 @@ impl AppIndex {
         }
         best.into_sorted_vec()
             .into_iter()
-            .map(|(_, _, i)| self.items[i].clone())
+            .map(|(.., i)| self.items[i].clone())
             .collect()
     }
 }
@@ -1658,12 +1659,14 @@ mod tests {
                 .iter()
                 .filter_map(|app| {
                     let name = app.name.to_lowercase();
-                    let score = AppKeys::new(&app.name, &app.program).score(&q);
-                    (q.is_empty() || score > 0).then_some((Reverse(score), name, &app.path))
+                    let keys = AppKeys::new(&app.name, &app.program);
+                    let score = keys.score(&q);
+                    let key = (Reverse(score), !keys.is_typed_out(&q), name);
+                    (q.is_empty() || score > 0).then_some((key, &app.path))
                 })
                 .collect();
             if !q.is_empty() {
-                expected.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+                expected.sort_by(|a, b| a.0.cmp(&b.0));
             }
             for limit in [Some(0), Some(1), Some(7), Some(100), None] {
                 let actual = index.search(query, limit, |_| (0, 0));
@@ -1672,12 +1675,57 @@ mod tests {
                     expected
                         .iter()
                         .take(limit.unwrap_or(usize::MAX))
-                        .map(|item| item.2)
+                        .map(|item| item.1)
                         .collect::<Vec<_>>(),
                     "query={query:?}, limit={limit:?}"
                 );
             }
         }
+    }
+
+    #[test]
+    fn of_equal_matches_the_name_that_was_typed_out_comes_first() {
+        let app = |name: &str| AppItem {
+            name: name.to_string(),
+            program: String::new(),
+            path: name.to_string(),
+            target: String::new(),
+            icon_path: String::new(),
+        };
+        let index = AppIndex::new(
+            &[
+                "AMD Software: Adrenalin Edition",
+                "Android Studio",
+                "OBS Studio",
+                "Obsidian",
+                "万兴喵影",
+                "仙剑奇侠传七",
+                "印象笔记",
+                "微信",
+                "相机",
+                "角色扮演",
+                "记事本",
+                "运行",
+            ]
+            .map(app),
+        );
+        for (query, name) in [
+            ("as", "Android Studio"),
+            ("obs", "OBS Studio"),
+            ("wx", "微信"),
+            ("xj", "相机"),
+            ("jsb", "记事本"),
+            ("yx", "运行"),
+        ] {
+            assert_eq!(
+                index.search(query, Some(1), |_| (0, 0))[0].name,
+                name,
+                "{query}"
+            );
+        }
+        // One launch of the other app counts for more.
+        let used = |path: &str| (if path == "印象笔记" { 6 } else { 0 }, 0);
+        assert_eq!(index.search("yx", Some(1), used)[0].name, "印象笔记");
     }
 
     #[test]
