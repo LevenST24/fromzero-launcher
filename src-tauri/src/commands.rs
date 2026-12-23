@@ -615,35 +615,9 @@ pub fn show_and_focus_window(window: &tauri::WebviewWindow) {
     let _ = window.set_focus();
     refresh_on_summon(window.app_handle());
     #[cfg(target_os = "windows")]
-    {
-        use std::ffi::c_void;
-        type SetForegroundWindowFn = unsafe extern "system" fn(hwnd: *mut c_void) -> i32;
-        // Resolve SetForegroundWindow once; user32.dll stays loaded for the
-        // process lifetime so the raw fn pointer remains valid.
-        static SET_FG: std::sync::OnceLock<Option<SetForegroundWindowFn>> =
-            std::sync::OnceLock::new();
-        let set_fg = SET_FG.get_or_init(|| unsafe {
-            let user32_name = std::ffi::CString::new("user32.dll").ok()?;
-            let user32 = winapi::um::libloaderapi::LoadLibraryA(user32_name.as_ptr());
-            if user32.is_null() {
-                return None;
-            }
-            let func_name = std::ffi::CString::new("SetForegroundWindow").ok()?;
-            let proc_addr = winapi::um::libloaderapi::GetProcAddress(user32, func_name.as_ptr());
-            if proc_addr.is_null() {
-                None
-            } else {
-                Some(std::mem::transmute::<
-                    *mut winapi::shared::minwindef::__some_function,
-                    SetForegroundWindowFn,
-                >(proc_addr))
-            }
-        });
-        if let (Ok(hwnd), Some(set_fg)) = (window.hwnd(), set_fg) {
-            unsafe {
-                set_fg(hwnd.0);
-            }
-        }
+    if let Ok(hwnd) = window.hwnd() {
+        // SAFETY: plain call on the launcher's own window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd) };
     }
 
     // Pre-warm the background capture in parallel with the window fade-in and

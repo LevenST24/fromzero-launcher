@@ -7,6 +7,10 @@ use std::sync::Arc;
 use std::thread;
 use tauri::Manager;
 use tauri::{AppHandle, Emitter};
+#[cfg(target_os = "windows")]
+use windows::Win32::System::WindowsProgramming::{
+    DRIVE_FIXED, DRIVE_NO_ROOT_DIR, DRIVE_RAMDISK, DRIVE_REMOTE, DRIVE_REMOVABLE, DRIVE_UNKNOWN,
+};
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct AppItem {
@@ -388,18 +392,22 @@ fn program_name<'a>(path: &'a str, target: &'a str) -> &'a str {
     }
 }
 
+/// One of Windows' DRIVE_ constants.
+#[cfg(target_os = "windows")]
+fn drive_type(letter: u8) -> u32 {
+    use windows::{core::PCWSTR, Win32::Storage::FileSystem::GetDriveTypeW};
+    let root = [letter, b':', b'\\', 0].map(u16::from);
+    // SAFETY: `root` ends with a zero.
+    unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) }
+}
+
 /// Whether the file is on another computer. Just asking about it takes many
 /// seconds while that one is off.
 fn on_network(path: &str) -> bool {
     match path.as_bytes() {
         [b'\\', b'\\', ..] => true,
         #[cfg(target_os = "windows")]
-        [letter, b':', ..] => {
-            const DRIVE_REMOTE: u32 = 4;
-            let root = [*letter, b':', b'\\', 0];
-            // SAFETY: `root` ends with a zero.
-            unsafe { winapi::um::fileapi::GetDriveTypeA(root.as_ptr().cast()) == DRIVE_REMOTE }
-        }
+        [letter, b':', ..] => drive_type(*letter) == DRIVE_REMOTE,
         _ => false,
     }
 }
@@ -702,7 +710,7 @@ pub fn secondary_drives(include_removable: bool) -> Vec<String> {
     let system_drive = std::env::var("SystemDrive")
         .unwrap_or_else(|_| "C:".to_string())
         .to_uppercase();
-    let mask = unsafe { winapi::um::fileapi::GetLogicalDrives() };
+    let mask = unsafe { windows::Win32::Storage::FileSystem::GetLogicalDrives() };
     let mut roots = Vec::new();
     for i in 0..26u32 {
         if mask & (1 << i) == 0 {
@@ -713,13 +721,13 @@ pub fn secondary_drives(include_removable: bool) -> Vec<String> {
         if prefix.eq_ignore_ascii_case(&system_drive) || (include_removable && i < 2) {
             continue;
         }
-        let root = format!("{}:\\", letter);
-        if let Ok(c) = std::ffi::CString::new(root.clone()) {
-            // DRIVE_REMOVABLE == 2, DRIVE_FIXED == 3, DRIVE_RAMDISK == 6
-            let dtype = unsafe { winapi::um::fileapi::GetDriveTypeA(c.as_ptr()) };
-            if dtype == 3 || (include_removable && matches!(dtype, 2 | 6)) {
-                roots.push(root);
-            }
+        let wanted = match drive_type(b'A' + i as u8) {
+            DRIVE_FIXED => true,
+            DRIVE_REMOVABLE | DRIVE_RAMDISK => include_removable,
+            _ => false,
+        };
+        if wanted {
+            roots.push(prefix + "\\");
         }
     }
     roots
@@ -734,19 +742,13 @@ pub fn secondary_drives(_include_removable: bool) -> Vec<String> {
 #[cfg(target_os = "windows")]
 pub fn on_local_drive(path: &Path) -> bool {
     use std::path::{Component, Prefix};
-    const UNKNOWN: u32 = 0;
-    const NO_ROOT: u32 = 1;
-    const REMOTE: u32 = 4;
     let Some(Component::Prefix(prefix)) = path.components().next() else {
         return false;
     };
     let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = prefix.kind() else {
         return false;
     };
-    let root = [letter, b':', b'\\', 0];
-    // SAFETY: `root` ends with a zero.
-    let kind = unsafe { winapi::um::fileapi::GetDriveTypeA(root.as_ptr().cast()) };
-    ![UNKNOWN, NO_ROOT, REMOTE].contains(&kind)
+    ![DRIVE_UNKNOWN, DRIVE_NO_ROOT_DIR, DRIVE_REMOTE].contains(&drive_type(letter))
 }
 
 #[cfg(not(target_os = "windows"))]
