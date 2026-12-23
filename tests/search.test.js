@@ -566,6 +566,19 @@ test("hiding before the files arrive stops the scan and focus reruns the query",
   assert.deepEqual(await titles(), ["微信", "微信助手", "wx.txt", '在百度搜索“wx”']);
 });
 
+test("a screen reader hears each row once and no closed preview", async (t) => {
+  const { page, input, resolve } = await launcher(t);
+  await input.fill("C:\\");
+  await page.clock.runFor(180);
+  await resolve([file("notes.txt")]);
+  await page.clock.runFor(80);
+  await page.locator("#preview-meta").filter({ hasText: "文本" }).waitFor();
+  await input.fill("wx");
+  const row = page.getByRole("option", { name: "微信 微信 应用", exact: true });
+  assert.equal(await row.count(), 1);
+  assert.equal(await page.locator("#preview-header").isVisible(), false);
+});
+
 test("an app list refresh while hidden waits for the next summon", async (t) => {
   const { page, input, calls, resolve } = await launcher(t);
   await input.fill("wx");
