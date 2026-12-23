@@ -10,6 +10,7 @@ mod libraries;
 mod matching;
 #[cfg(target_os = "windows")]
 mod native_glass;
+mod nicknames;
 mod order;
 mod preview;
 #[cfg(target_os = "windows")]

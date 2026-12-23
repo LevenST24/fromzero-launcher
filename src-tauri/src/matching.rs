@@ -1,5 +1,6 @@
 //! How well a typed query fits an app's name.
 
+use crate::nicknames;
 use pinyin::{Pinyin, ToPinyin, ToPinyinMulti};
 
 /// The letters, digits and signs that input methods also type in full width,
@@ -17,6 +18,8 @@ fn half_width(text: &str) -> String {
 pub struct Query {
     text: String,
     words: Vec<Vec<char>>,
+    /// If it is a nickname: what the program that is meant is called.
+    meant: &'static [&'static str],
 }
 
 impl Query {
@@ -27,7 +30,8 @@ impl Query {
             .filter(|word| !word.is_empty())
             .map(|word| word.chars().collect())
             .collect();
-        Self { text, words }
+        let meant = nicknames::meant_by(&text);
+        Self { text, words, meant }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -192,7 +196,7 @@ impl AppKeys {
 
     /// 0 if the query does not fit; otherwise more for a closer fit: the exact
     /// name, its start, the exact program, initials from the first word on, a
-    /// later word, letters inside a word. How often an app is used
+    /// later word, a nickname, letters inside a word. How often an app is used
     /// (`usage::MAX_BONUS`) can move it past the next ones, but nothing passes
     /// the exact name.
     pub fn score(&self, query: &Query) -> u32 {
@@ -200,6 +204,13 @@ impl AppKeys {
         self.name_score(query)
             .max(self.program_score(&query.text))
             .max(other)
+            .max(self.nickname_score(query))
+    }
+
+    fn nickname_score(&self, query: &Query) -> u32 {
+        let other = self.other.as_ref();
+        let other = other.map_or(0, |keys| keys.nickname_score(query));
+        nicknames::score(&self.name, query.meant).max(other)
     }
 
     /// "cmd" and "calc" on a Chinese Windows, where the names are 命令提示符
@@ -471,11 +482,12 @@ mod tests {
         ] {
             assert_eq!(score(query, "Visual Studio Code"), 72, "{query}");
         }
-        assert_eq!(score("ppt", "PowerPoint"), 0);
         assert_eq!(score("gh", "GitHub Desktop"), 72);
         assert_eq!(score("7z", "7-Zip File Manager"), 72);
         assert_eq!(score("vp", "VLCPlayer"), 72);
-        assert_eq!(score("ps", "Adobe Photoshop"), 0);
+        // Nicknames, not letters of the name.
+        assert_eq!(score("ppt", "PowerPoint"), 65);
+        assert_eq!(score("ps", "Adobe Photoshop"), 62);
         // Words keep their order, and letters inside a word are no initials.
         assert_eq!(score("code vs", "Visual Studio Code"), 0);
         assert_eq!(score("sud", "Visual Studio Code"), 0);
