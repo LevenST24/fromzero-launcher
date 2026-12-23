@@ -1519,6 +1519,56 @@ mod tests {
         );
     }
 
+    /// The names keyName in settings-ui.js makes.
+    #[test]
+    fn recorded_key_names_can_be_registered() {
+        use std::str::FromStr;
+        for key in [
+            "2",
+            "A",
+            "`",
+            "-",
+            "=",
+            "[",
+            "]",
+            "\\",
+            ";",
+            "'",
+            ",",
+            ".",
+            "/",
+            "Up",
+            "Down",
+            "Left",
+            "Right",
+            "Space",
+            "Tab",
+            "Enter",
+            "Backspace",
+            "Insert",
+            "Delete",
+            "Home",
+            "End",
+            "PageUp",
+            "PageDown",
+            "Pause",
+            "PrintScreen",
+            "ScrollLock",
+            "F24",
+            "Num7",
+            "NumAdd",
+            "NumSubtract",
+            "NumMultiply",
+            "NumDivide",
+            "NumDecimal",
+            "NumEnter",
+        ] {
+            let shortcut = format!("Ctrl+Alt+Shift+Super+{key}");
+            let parsed = tauri_plugin_global_shortcut::Shortcut::from_str(&shortcut);
+            assert!(parsed.is_ok(), "{key}");
+        }
+    }
+
     #[test]
     fn a_newly_picked_shortcut_that_is_taken_leaves_the_old_one_working() {
         let old = shortcut("Alt+Space", Some("Alt+Space"));
