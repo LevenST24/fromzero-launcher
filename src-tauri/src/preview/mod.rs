@@ -6,6 +6,8 @@
 mod archive;
 mod office;
 
+use crate::order::Name;
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -125,21 +127,35 @@ fn preview_folder(
     modified: u64,
     is_hidden: &dyn Fn(&std::fs::DirEntry) -> bool,
 ) -> FilePreview {
-    let mut items = Vec::new();
+    // The first ones as in Explorer, folders before files.
+    let mut items = BTreeMap::new();
+    let mut more = 0;
     if let Ok(entries) = std::fs::read_dir(path) {
-        for entry in entries.flatten() {
-            if items.len() >= FOLDER_ITEMS {
-                break;
-            }
+        for (position, entry) in entries.flatten().enumerate() {
             if is_hidden(&entry) {
                 continue;
             }
-            let name = entry.file_name().to_string_lossy().to_string();
-            let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-            items.push(format!("{} {}", if is_dir { "📁" } else { "📄" }, name));
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+            let key = (!is_dir, Name::new(&name), position);
+            if items.len() == FOLDER_ITEMS {
+                more += 1;
+                if items.last_key_value().is_some_and(|(last, _)| key >= *last) {
+                    continue;
+                }
+                items.pop_last();
+            }
+            items.insert(key, name);
         }
     }
-    ok("folder", items.join("\n"), 0, modified)
+    let mut lines: Vec<_> = items
+        .iter()
+        .map(|((is_file, ..), name)| format!("{} {name}", if *is_file { "📄" } else { "📁" }))
+        .collect();
+    if more > 0 {
+        lines.push(format!("… 另有 {more} 项未显示"));
+    }
+    ok("folder", lines.join("\n"), 0, modified)
 }
 
 /// UTF-8, UTF-16 with a byte order mark (Notepad's "Unicode"), or else GBK,
@@ -404,6 +420,29 @@ mod tests {
         let gone = std::env::temp_dir().join("fz-never-existed.txt");
         let error = resolve_preview_path(gone.to_str().unwrap(), &|_| true).unwrap_err();
         assert_eq!(error, GONE);
+    }
+
+    #[test]
+    fn a_folder_shows_its_first_names_and_counts_the_rest() {
+        let dir = std::env::temp_dir().join(format!("fz-{}-folder", std::process::id()));
+        std::fs::create_dir_all(dir.join("练习")).unwrap();
+        for i in 1..=19 {
+            std::fs::write(dir.join(format!("第{i}章.txt")), b"x").unwrap();
+        }
+        let lines = || -> Vec<String> {
+            let preview = build_preview(&dir, &|entry| entry.file_name() == "hidden").unwrap();
+            preview.content.lines().map(str::to_string).collect()
+        };
+        let mut wanted = vec!["📁 练习".to_string()];
+        wanted.extend((1..=19).map(|i| format!("📄 第{i}章.txt")));
+        std::fs::write(dir.join("hidden"), b"x").unwrap();
+        assert_eq!(lines(), wanted);
+        for i in 20..=22 {
+            std::fs::write(dir.join(format!("第{i}章.txt")), b"x").unwrap();
+        }
+        wanted.push("… 另有 3 项未显示".to_string());
+        assert_eq!(lines(), wanted);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

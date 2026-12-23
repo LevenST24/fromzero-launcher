@@ -313,11 +313,13 @@ const PREVIEW_RENDERERS = {
       preview.content.split("\n").forEach((line) => {
         if (!line.trim()) return;
         const li = document.createElement("li");
-        // The backend marks each entry with a folder or file emoji.
-        const isDir = line.startsWith("📁");
+        // The backend marks each entry with a folder or file emoji. The last
+        // line, how many more there are, has none.
+        const [, mark, text] = line.match(/^(📁|📄)?\s*(.*)$/su);
         const name = document.createElement("span");
-        name.textContent = line.replace(/^(?:📁|📄)\s*/u, "");
-        li.append(createLineIcon(isDir ? "folder" : "file"), name);
+        name.textContent = text;
+        if (mark) li.append(createLineIcon(mark === "📁" ? "folder" : "file"));
+        li.append(name);
         ul.appendChild(li);
       });
     }
