@@ -88,6 +88,11 @@ use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
 mod desktop;
 
+/// Told by what its screen capture lacks (`desktop`).
+pub fn is_windows_10() -> bool {
+    !desktop::frame_can_be_hidden()
+}
+
 /// Captured pixels kept around the window: the rim's refraction and its light
 /// (a blur on mip 4) reach a little outside it, and the motion search looks
 /// up to 64 px past the edge for where the content came from.

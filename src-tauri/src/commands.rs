@@ -603,7 +603,8 @@ fn follow_mouse(window: &tauri::WebviewWindow) {
 pub fn show_and_focus_window(window: &tauri::WebviewWindow) {
     #[cfg(target_os = "windows")]
     {
-        if !window.is_visible().unwrap_or(false) {
+        // Not where it lasts: Windows sometimes takes half a second for this.
+        if crate::native_glass::is_windows_10() && !window.is_visible().unwrap_or(false) {
             crate::exclude_from_capture(window);
         }
         crate::idle::wake(window);

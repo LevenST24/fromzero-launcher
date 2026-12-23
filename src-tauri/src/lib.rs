@@ -450,7 +450,9 @@ fn exclude_from_capture(window: &WebviewWindow) {
         // SAFETY: hwnd is a valid window handle obtained from Tauri's WebviewWindow.
         // SetWindowDisplayAffinity is safe to call with these values on any valid HWND.
         let result = unsafe {
-            SetWindowDisplayAffinity(hwnd.0, WDA_NONE);
+            if native_glass::is_windows_10() {
+                SetWindowDisplayAffinity(hwnd.0, WDA_NONE);
+            }
             SetWindowDisplayAffinity(hwnd.0, WDA_EXCLUDEFROMCAPTURE)
         };
         if result == 0 {
