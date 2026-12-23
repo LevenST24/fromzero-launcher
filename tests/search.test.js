@@ -365,6 +365,16 @@ test("a playing preview stops when the launcher hides; an unplayable one says so
   await page.locator("#preview-content", { hasText: "无法在这里播放" }).waitFor();
 });
 
+test("the preview says why there is none", async (t) => {
+  const { page, input, resolve } = await launcher(t);
+  await page.evaluate(() => { window.failures = { get_file_preview: "文件不在了，可能已移走或删除" }; });
+  await input.fill("C:\\");
+  await page.clock.runFor(180);
+  await resolve([file("notes.txt")]);
+  await page.clock.runFor(80);
+  await page.locator("#preview-content").filter({ hasText: "文件不在了" }).waitFor();
+});
+
 test("late app results do not replace a newer query or schedule another crawl", async (t) => {
   const { input, page, titles, calls, resolve } = await launcher(t);
   await input.fill("slow");
