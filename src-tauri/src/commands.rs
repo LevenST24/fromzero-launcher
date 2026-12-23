@@ -29,12 +29,13 @@ impl AppIndex {
         }
     }
 
-    /// `bonus` ranks an app that is often used above a slightly better match.
+    /// `used` ranks an app that is often used above a slightly better match, and
+    /// of equally good ones the one used most first.
     fn search(
         &self,
         query: &str,
         limit: Option<usize>,
-        bonus: impl Fn(&str) -> u32,
+        used: impl Fn(&str) -> (u32, u32),
     ) -> Vec<AppItem> {
         let limit = limit.unwrap_or(self.items.len()).min(self.items.len());
         let query = Query::new(query);
@@ -50,7 +51,9 @@ impl AppIndex {
             if score == 0 {
                 continue;
             }
-            let key = (Reverse(score + bonus(&app.path)), keys.name.as_str(), i);
+            let (bonus, launches) = used(&app.path);
+            let order = (Reverse(score + bonus), Reverse(launches));
+            let key = (order, keys.name.as_str(), i);
             if best.len() < limit {
                 best.push(key);
             } else if let Some(mut worst) = best.peek_mut() {
@@ -345,7 +348,7 @@ pub fn search_apps(
     let usage = state.usage.lock().unwrap_or_else(|e| e.into_inner());
     let now = usage::now();
     match state.apps.lock() {
-        Ok(index) => index.search(&query, limit, |path| usage.bonus(path, now)),
+        Ok(index) => index.search(&query, limit, |path| usage.rank(path, now)),
         Err(e) => {
             eprintln!("[FromZero] Apps lock poisoned: {}", e);
             Vec::new()
@@ -1663,7 +1666,7 @@ mod tests {
                 expected.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
             }
             for limit in [Some(0), Some(1), Some(7), Some(100), None] {
-                let actual = index.search(query, limit, |_| 0);
+                let actual = index.search(query, limit, |_| (0, 0));
                 assert_eq!(
                     actual.iter().map(|app| &app.path).collect::<Vec<_>>(),
                     expected
@@ -1692,7 +1695,7 @@ mod tests {
         let index = AppIndex::new(&apps);
         let mut usage = Usage::default();
         let search = |usage: &Usage| -> Vec<String> {
-            let found = index.search("c", None, |path| usage.bonus(path, 0));
+            let found = index.search("c", None, |path| usage.rank(path, 0));
             found.into_iter().map(|app| app.name).collect()
         };
         assert_eq!(
@@ -1715,6 +1718,45 @@ mod tests {
             search(&usage),
             ["C", "Google Chrome", "Calculator", "Discord"]
         );
+    }
+
+    /// Two months of use, then one letter.
+    #[test]
+    fn of_the_usual_apps_the_one_opened_most_comes_first() {
+        let first = |query: &str, launches_per_week: &[(&str, u64)]| {
+            const HOUR: u64 = 60 * 60;
+            let apps: Vec<_> = launches_per_week
+                .iter()
+                .map(|(name, _)| AppItem {
+                    name: name.to_string(),
+                    program: String::new(),
+                    path: name.to_string(),
+                    target: String::new(),
+                    icon_path: String::new(),
+                })
+                .collect();
+            let mut usage = Usage::default();
+            for hour in 0..60 * 24 {
+                for &(name, times) in launches_per_week {
+                    if times > 0 && hour % (7 * 24 / times) == 0 {
+                        usage.record(name, hour * HOUR);
+                    }
+                }
+            }
+            let now = 60 * 24 * HOUR;
+            let found = AppIndex::new(&apps).search(query, Some(1), |path| usage.rank(path, now));
+            found[0].name.clone()
+        };
+        assert_eq!(first("c", &[("Clash Verge", 2), ("Cursor", 56)]), "Cursor");
+        assert_eq!(
+            first("c", &[("Clash Verge", 56), ("Cursor", 2)]),
+            "Clash Verge"
+        );
+        // A name in letters is no better a match for one letter than 微信.
+        assert_eq!(first("w", &[("WPS Office", 2), ("微信", 56)]), "微信");
+        assert_eq!(first("w", &[("WPS Office", 0), ("微信", 1)]), "微信");
+        assert_eq!(first("w", &[("WPS Office", 2), ("微信", 1)]), "WPS Office");
+        assert_eq!(first("w", &[("微信", 0), ("WPS Office", 0)]), "WPS Office");
     }
 
     struct TestDir(std::path::PathBuf);

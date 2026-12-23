@@ -183,12 +183,25 @@ impl AppKeys {
         }
     }
 
+    /// Whether one letter was typed, and it is the first of the name's usual
+    /// pinyin: w fits 微信 as well as Word.
+    fn starts_with_letter(&self, text: &str) -> bool {
+        let mut typed = text.chars();
+        let (Some(letter), None) = (typed.next(), typed.next()) else {
+            return false;
+        };
+        self.units.first().is_some_and(|unit| {
+            let mut usual = unit.spellings.iter().take(USUAL_SPELLINGS);
+            usual.any(|spelling| spelling[0] == letter)
+        })
+    }
+
     fn name_score(&self, query: &Query) -> u32 {
         let text = query.text.as_str();
         if self.name == text {
             return 100;
         }
-        if self.name.starts_with(text) {
+        if self.name.starts_with(text) || self.starts_with_letter(text) {
             return 80;
         }
         let mut contained = self.name.match_indices(text).peekable();
@@ -317,6 +330,16 @@ mod tests {
         assert_eq!(score("xin", "微信"), 40);
         assert_eq!(score("ixin", "微信"), 20);
         assert_eq!(score("网易 音乐", "网易云音乐"), 50);
+    }
+
+    #[test]
+    fn one_letter_fits_the_first_character_as_well_as_the_first_letter() {
+        assert_eq!(score("w", "微信"), 80);
+        assert_eq!(score("w", "WPS Office"), 80);
+        assert_eq!(score("x", "微信"), 40);
+        // 重 is mostly zhong.
+        assert!(score("z", "重庆出行") > score("c", "重庆出行"));
+        assert!(score("c++", "词典") < 80);
     }
 
     #[test]

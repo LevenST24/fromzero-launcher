@@ -54,6 +54,13 @@ impl Usage {
         ((6.0 * (1.0 + count).log2()).round() as u32).min(MAX_BONUS)
     }
 
+    /// The bonus, and the launches in hundredths: every app opened a few times
+    /// a month has the highest bonus.
+    pub fn rank(&self, path: &str, now: u64) -> (u32, u32) {
+        let launches = self.0.get(path).map_or(0.0, |l| l.count_at(now));
+        (self.bonus(path, now), (launches * 100.0) as u32)
+    }
+
     fn file(app: &AppHandle) -> Option<PathBuf> {
         Some(app.path().app_config_dir().ok()?.join("app_usage.json"))
     }
