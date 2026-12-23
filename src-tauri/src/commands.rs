@@ -236,7 +236,7 @@ fn refresh_apps(app: AppHandle, menu: Option<Arc<[AppItem]>>, quiet: bool, libra
         let state = app.state::<AppState>();
         let _guard = state.refresh_lock.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(target_os = "windows")]
-        let priority = quiet.then(crate::shell::BackgroundPriority::begin);
+        let mut priority = quiet.then(crate::shell::BackgroundPriority::begin);
         #[cfg(not(target_os = "windows"))]
         let _ = quiet;
         let mut apps = match &menu {
@@ -257,6 +257,25 @@ fn refresh_apps(app: AppHandle, menu: Option<Arc<[AppItem]>>, quiet: bool, libra
                 }
             },
         };
+        // Walking the other drives can take two minutes. Until then the list would
+        // lack the apps installed since the last start, and after an update of
+        // the launcher all those it has only now learned to find.
+        let mut early = apps.clone();
+        let shown = Arc::clone(&state.apps.lock().unwrap_or_else(|e| e.into_inner()).items);
+        indexer::keep_libraries(&mut early, &shown);
+        let menu_first = libraries && menu.is_none() && *shown != *early;
+        if menu_first {
+            // For the lock, see below.
+            #[cfg(target_os = "windows")]
+            drop(priority.take());
+            let items = publish_apps(&state, &early);
+            let _ = app.emit("apps-updated", &early);
+            indexer::trigger_icon_extraction(app.clone(), items, 0);
+            #[cfg(target_os = "windows")]
+            if quiet {
+                priority = Some(crate::shell::BackgroundPriority::begin());
+            }
+        }
         let previous = {
             let index = state.apps.lock().unwrap_or_else(|e| e.into_inner());
             Arc::clone(&index.items)
@@ -276,6 +295,8 @@ fn refresh_apps(app: AppHandle, menu: Option<Arc<[AppItem]>>, quiet: bool, libra
             .items
             .as_ref()
             != apps;
+        // The early list was not saved, nor the old icons removed.
+        let changed = changed || menu_first;
         if changed || menu.is_some() {
             if let Err(error) = indexer::save_apps_cache(&app, &apps) {
                 eprintln!("[FromZero] Failed to save app cache: {error}");

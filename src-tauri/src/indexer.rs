@@ -1131,6 +1131,20 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Shown after an update until the start menu, and then the drives, are read.
+    #[test]
+    fn the_list_saved_by_0_4_0_is_read_and_its_programs_kept() {
+        let saved = r#"[{"name":"微信","path":"C:\\Menu\\微信.lnk","target":"C:\\WeChat.exe",
+            "pinyin_initials":"wx","pinyin_full":"weixin","icon_path":"C:\\icons\\1.png"},
+            {"name":"Game","path":"D:\\Game\\game.exe","target":"D:\\Game\\game.exe",
+            "pinyin_initials":"game","pinyin_full":"game","icon_path":"C:\\icons\\2.png"}]"#;
+        let saved: Vec<AppItem> = serde_json::from_str(saved).unwrap();
+        assert_eq!(saved[0].name, "微信");
+        let mut apps = Vec::new();
+        keep_libraries(&mut apps, &saved);
+        assert_eq!(apps, saved[1..]);
+    }
+
     #[test]
     fn shortcuts_keep_distinct_arguments_and_filter_noise() {
         let shortcut = |name: &str, path: &str, target: &str, arguments: &str| Shortcut {
