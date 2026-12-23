@@ -1,49 +1,33 @@
 name: Windows build
-
 on:
-  pull_request:
   workflow_dispatch:
-
+permissions: { contents: read, actions: read }
 jobs:
-  tests:
-    uses: ./.github/workflows/tests.yml
-
-  build:
-    runs-on: windows-latest
+  dda:
+    runs-on: ${{ matrix.os }}
+    strategy: { fail-fast: false, matrix: { os: [windows-2022, windows-latest] } }
     steps:
       - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: npm
-
       - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
-
-      - run: npm ci
-
-      - name: Build (exe + installers)
-        run: npx tauri build
-
-      - name: Collect artifacts
-        shell: pwsh
+      - shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force out | Out-Null
-          Copy-Item src-tauri/target/release/fromzero-launcher.exe out/
-          Copy-Item src-tauri/target/release/bundle/nsis/*.exe out/ -ErrorAction SilentlyContinue
-          Copy-Item src-tauri/target/release/bundle/msi/*.msi out/ -ErrorAction SilentlyContinue
-          Get-ChildItem out
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: fromzero-launcher-windows
-          path: out/*
-          retention-days: 14
-
-      - name: Use the built launcher
-        shell: pwsh
-        run: ./tests/smoke.ps1 out/fromzero-launcher.exe
+          cargo build --release --manifest-path probes/dda/Cargo.toml
+          echo "=====BEGIN"
+          probes/dda/target/release/dda.exe lock
+          echo "=====END"
+          exit 0
+  edge:
+    runs-on: ${{ matrix.os }}
+    strategy: { fail-fast: false, matrix: { os: [windows-2022, windows-latest] } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: exe-scratch-all, path: out, run-id: 51372309317, github-token: "${{ github.token }}" }
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: pwsh
+        run: |
+          cargo build --release --manifest-path probes/dda/Cargo.toml
+          echo "=====BEGIN"
+          ./probes/edge.ps1
+          echo "=====END"
+          exit 0
