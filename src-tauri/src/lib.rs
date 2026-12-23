@@ -15,6 +15,8 @@ mod settings;
 mod shared_frame;
 #[cfg(target_os = "windows")]
 mod shell;
+#[cfg(target_os = "windows")]
+mod text_size;
 mod usage;
 mod walk;
 
@@ -364,6 +366,7 @@ pub fn run() {
                 turn_off_browser_keys(&window);
                 remove_dwm_border(&window);
                 exclude_from_capture(&window);
+                text_size::follow(&window);
                 // The first glass; the page keeps it in step from then on.
                 let theme = match settings.theme.as_str() {
                     "system" if matches!(window.theme(), Ok(tauri::Theme::Light)) => "light",
