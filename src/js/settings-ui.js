@@ -202,8 +202,10 @@ function fillCustomDirsInput() {
 function parseCustomDirsInput() {
   const el = customDirsInput();
   if (!el) return state.settings.custom_app_dirs || [];
+  // Explorer copies a path in quotes, which no name can hold. A Chinese input
+  // method types ； for ;, which a name can.
   return el.value
-    .split(";")
+    .split(/[;"]|；(?=\s*"?[a-z]:)/i)
     .map((s) => s.trim())
     .filter(Boolean);
 }
@@ -494,8 +496,9 @@ export function initSettingsUI() {
           'button:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])',
         ),
       ).filter(
-        (element) =>
-          element instanceof HTMLElement && element.getClientRects().length > 0,
+        // Not the tabs that only the arrow keys reach: Shift+Tab would pass by
+        // the first element and go on to the launcher behind the settings.
+        (element) => element.tabIndex >= 0 && element.getClientRects().length > 0,
       );
       if (focusable.length > 0) {
         const first = focusable[0];
