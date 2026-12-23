@@ -24,7 +24,7 @@ import { getFileIcon, triggerPreview, hidePreview } from "./preview.js";
 // the command without the ">".
 const SYSTEM_COMMANDS = [
   { key: "lock", name: "锁定屏幕", words: ["锁屏", "锁定", "lock screen", "suoping"], desc: "锁定当前的 Windows 会话" },
-  { key: "sleep", name: "休眠系统", words: ["睡眠", "休眠", "待机", "sleep", "shuimian", "xiumian"], desc: "使计算机进入低功耗睡眠状态" },
+  { key: "sleep", name: "睡眠", words: ["睡眠", "休眠", "待机", "sleep", "shuimian", "xiumian"], desc: "使计算机进入低功耗睡眠状态" },
   { key: "shutdown", name: "关闭计算机", words: ["关机", "关闭电脑", "shutdown", "guanji"], desc: "关闭电源并退出所有应用" },
   { key: "restart", name: "重启计算机", words: ["重启", "重新启动", "重启电脑", "restart", "reboot", "chongqi"], desc: "重新启动操作系统" },
 ];

@@ -230,7 +230,7 @@ test("system commands are found by what people call them", async (t) => {
   for (const [query, title] of [
     ["> 关机", "关闭计算机"],
     [">锁屏", "锁定屏幕"],
-    ["> 睡眠", "休眠系统"],
+    ["> 睡眠", "睡眠"],
     ["> reb", "重启计算机"],
   ]) {
     await input.fill(query);
@@ -238,7 +238,7 @@ test("system commands are found by what people call them", async (t) => {
   }
   // Without the ">" the whole word is needed.
   await input.fill("sleep");
-  assert.equal(await page.locator(".result-item", { hasText: "休眠系统" }).count(), 0);
+  assert.equal(await page.locator(".result-item", { hasText: "睡眠" }).count(), 0);
   await input.fill("关机");
   assert.deepEqual(await titles(), ["关闭计算机"]);
   await input.press("Enter");
