@@ -187,14 +187,33 @@ pub fn decode_text(bytes: &[u8], cut: bool) -> Option<String> {
         }
         Err(_) => {}
     }
+    // Line by line: into the log of a program that writes UTF-8, others write
+    // their messages in GBK. The end of a cut file may lack three bytes.
+    let mut text = String::with_capacity(bytes.len());
+    for line in bytes.split_inclusive(|&b| b == b'\n') {
+        text.push_str(&decode_line(line));
+    }
+    if cut {
+        text.truncate(text.trim_end_matches('\u{FFFD}').len());
+    }
+    Some(text)
+}
+
+/// A line of a text that is not all UTF-8. One damaged character, such as one
+/// that a program cut in half, must not make the others unreadable.
+fn decode_line(line: &[u8]) -> String {
+    let utf8 = String::from_utf8_lossy(line);
     #[cfg(target_os = "windows")]
-    // The longest GBK (GB18030) character is four bytes.
-    for end in (0..=if cut { 3 } else { 0 }).filter_map(|n| bytes.len().checked_sub(n)) {
-        if let Some(text) = decode_gbk(&bytes[..end]) {
-            return Some(text);
+    {
+        // GBK read as UTF-8 hardly ever gives a Chinese character, but almost
+        // always something that is none.
+        let bad = utf8.matches('\u{FFFD}').count();
+        let chinese = utf8.chars().filter(|&c| c >= '\u{800}').count() - bad;
+        if chinese <= bad && !line.is_ascii() {
+            return decode_damaged_gbk(line);
         }
     }
-    Some(String::from_utf8_lossy(bytes).into_owned())
+    utf8.into_owned()
 }
 
 /// Text in GB18030, which contains GBK and GB2312; None if it is not.
@@ -209,6 +228,31 @@ fn decode_gbk(bytes: &[u8]) -> Option<String> {
         MultiByteToWideChar(GB18030, MB_ERR_INVALID_CHARS, bytes, Some(&mut wide));
         Some(String::from_utf16_lossy(&wide))
     }
+}
+
+/// GBK where bytes that belong to no character are allowed, each shown as one
+/// that cannot be read.
+#[cfg(target_os = "windows")]
+fn decode_damaged_gbk(mut bytes: &[u8]) -> String {
+    let mut text = String::new();
+    while !bytes.is_empty() {
+        let mut good = 0;
+        while let Some(len) = match bytes[good..] {
+            [..=0x7F, ..] => Some(1),
+            [0x81..=0xFE, 0x40..=0x7E | 0x80..=0xFE, ..] => Some(2),
+            [0x81..=0xFE, b'0'..=b'9', 0x81..=0xFE, b'0'..=b'9', ..] => Some(4),
+            _ => None,
+        } {
+            good += len;
+        }
+        let (whole, rest) = bytes.split_at(good);
+        text += &decode_gbk(whole).unwrap_or_else(|| String::from_utf8_lossy(whole).into_owned());
+        if !rest.is_empty() {
+            text.push('\u{FFFD}');
+        }
+        bytes = rest.get(1..).unwrap_or_default();
+    }
+    text
 }
 
 fn preview_text_file(path: &Path, size: u64, modified: u64) -> FilePreview {
@@ -504,6 +548,18 @@ mod tests {
         let gbk = b"\xB0\xB2\xD7\xB0\xCB\xB5\xC3\xF7";
         assert_eq!(decode_text(gbk, false).unwrap(), "安装说明");
         assert_eq!(decode_text(&gbk[..7], true).unwrap(), "安装说");
+        // A log with one name cut in the middle, 户 without its second byte.
+        let damaged = b"\xD3\xC3\xBB\n\xB0\xB2\xD7\xB0";
+        assert_eq!(decode_text(damaged, false).unwrap(), "用\u{FFFD}\n安装");
+        // UTF-8 with a line in GBK between, and with a character cut in half.
+        let mixed = [
+            "登录成功\n".as_bytes(),
+            gbk,
+            b"\n",
+            &"登录成功".as_bytes()[..11],
+        ];
+        let text = decode_text(&mixed.concat(), false).unwrap();
+        assert_eq!(text, "登录成功\n安装说明\n登录成\u{FFFD}");
         // Neither UTF-8 nor GBK: shown as before.
         assert_eq!(decode_text(b"caf\xE9", false).unwrap(), "caf\u{FFFD}");
     }
