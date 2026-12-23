@@ -557,8 +557,8 @@ fn is_collection(name: &str, exes: &[ExeCandidate], subdirs: &[PathBuf]) -> bool
 }
 
 /// Pick the main executable among several in one application folder using only
-/// generic signals: launcher-style names, a name matching the folder, a window
-/// of its own, then the largest binary (the primary program is almost always
+/// generic signals: launcher-style names, a window of its own, a name matching
+/// the folder, then the largest binary (the primary program is almost always
 /// the biggest file).
 fn pick_main_exe(group: &[&ExeCandidate], app_name: &str) -> usize {
     // Most folders: no need to read the program's header.
@@ -571,14 +571,22 @@ fn pick_main_exe(group: &[&ExeCandidate], app_name: &str) -> usize {
         letters.flat_map(char::to_lowercase).collect()
     };
     let app = plain(app_name);
+    // pythonw.exe runs scripts without ever showing a window; python.exe is
+    // the one to start by hand.
+    let has_visible_twin = |stem: &str| {
+        stem.strip_suffix('w')
+            .is_some_and(|twin| group.iter().any(|c| plain(&c.stem) == twin))
+    };
     let score = |c: &ExeCandidate| {
         let stem = plain(&c.stem);
         let named =
             !app.is_empty() && !stem.is_empty() && (stem.contains(&app) || app.contains(&stem));
+        let unseen = has_visible_twin(&stem);
         (
             has_launch_hint(&c.stem.to_lowercase()),
+            !unseen && !is_console_program(&c.path),
             named,
-            !is_console_program(&c.path),
+            !unseen,
             c.size,
         )
     };
@@ -1155,6 +1163,16 @@ mod tests {
         // A recorder with the tools it calls.
         let files = [("Recorder.exe", 2, 300), ("ffmpeg.exe", 3, 3000)];
         assert_eq!(main("录屏", &files), "Recorder.exe");
+        // pythonw.exe has no console, but no window either.
+        let files = [("python.exe", 3, 103), ("pythonw.exe", 2, 104)];
+        assert_eq!(main("Python", &files), "python.exe");
+        // The name fits the one for the command line better.
+        let files = [
+            ("7z.exe", 3, 557),
+            ("7zFM.exe", 2, 952),
+            ("7zG.exe", 2, 701),
+        ];
+        assert_eq!(main("7-Zip", &files), "7zFM.exe");
         // Both are smaller than a megabyte.
         let files = [("a.exe", 2, 60), ("Toolbox.exe", 2, 700)];
         assert_eq!(main("工具", &files), "Toolbox.exe");
