@@ -267,7 +267,9 @@ pub fn run() {
 
             // 2. Refresh registry autostart registration if enabled to cure path drifts
             if settings.autostart {
-                let _ = settings::apply_autostart_setting(app.handle(), true);
+                if let Err(e) = settings::apply_autostart_setting(app.handle(), true) {
+                    eprintln!("[FromZero] ✗ {e}");
+                }
             }
 
             // 3. Register global shortcut from settings
