@@ -109,6 +109,14 @@ function bindCoreUiEvents() {
       event.target.closest('input[type="text"], .preview-content');
     if (!field) event.preventDefault();
   });
+  // Names and paths that are cut off show whole in a tooltip.
+  const mayBeCut =
+    ".recent-name, .result-title, .result-subtitle, .preview-header, .folder-list span";
+  window.addEventListener("pointermove", ({ target }) => {
+    if (!(target instanceof Element) || !target.matches(mayBeCut)) return;
+    if (target.scrollWidth > target.clientWidth) target.title = target.textContent;
+    else target.removeAttribute("title");
+  });
   window.addEventListener("focus", resumeSearch);
 
   // The mouse takes over from the keyboard highlight on the home page.
