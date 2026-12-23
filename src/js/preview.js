@@ -165,6 +165,21 @@ export function pausePreview() {
     .forEach((player) => player.pause());
 }
 
+/** A sheet comes as lines of cells between tabs. */
+function sheetTable(text) {
+  const table = document.createElement("table");
+  table.className = "preview-sheet";
+  for (const line of text.split("\n")) {
+    const row = table.insertRow();
+    for (const value of line.split("\t")) {
+      const cell = row.insertCell();
+      cell.textContent = value;
+      cell.classList.toggle("number", /^-?[\d.,]+%?$/.test(value));
+    }
+  }
+  return table;
+}
+
 /**
  * Frontend preview renderers keyed by backend `file_type`.
  * Asset media: content === "asset" → convertFileSrc(path).
@@ -294,6 +309,8 @@ const PREVIEW_RENDERERS = {
   },
   office(el, _item, preview) {
     if (!preview.content) return appendPreviewEmpty(el, "无法提取文档内容");
+    const [, sheet] = preview.content.match(/^📊[^\n]*\n\n(.*)$/su) || [];
+    if (sheet && sheet !== "（没有内容）") return void el.appendChild(sheetTable(sheet));
     const pre = document.createElement("pre");
     pre.className = "preview-office";
     pre.textContent = preview.content;

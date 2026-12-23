@@ -484,6 +484,30 @@ body {
     max-height: 260px;
 }
 
+.preview-content:has(.preview-sheet) {
+    overflow-x: auto;
+}
+
+.preview-content .preview-sheet {
+    border-collapse: collapse;
+    font-size: 11px;
+    line-height: 1.5;
+    white-space: nowrap;
+}
+
+.preview-content .preview-sheet td {
+    max-width: 180px;
+    padding: 2px 8px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    border: 1px solid var(--border-light);
+}
+
+.preview-content .preview-sheet .number {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+}
+
 /* Archive listing (7z / zip / tar) */
 .preview-content pre.preview-archive {
     font-family: var(--font-sans);
