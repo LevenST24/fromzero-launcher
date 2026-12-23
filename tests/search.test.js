@@ -234,12 +234,19 @@ test("Chinese punctuation works in commands, paths and addresses", async (t) => 
   assert.equal(await typed("C："), "C:");
   await page.keyboard.insertText("、");
   assert.equal(await input.inputValue(), "C:\\");
-  await page.keyboard.insertText("第一、二章");
+  await page.keyboard.insertText("文档");
+  await page.keyboard.insertText("、");
+  assert.equal(await input.inputValue(), "C:\\文档\\");
+  // But not in the name of a file.
+  for (const part of ["一", "、", "总结"]) await page.keyboard.insertText(part);
   await page.clock.runFor(180);
   assert.deepEqual(
     (await calls("list_directory")).at(-1),
-    { cmd: "list_directory", path: "C:\\", searchTerm: "第一、二章" },
+    { cmd: "list_directory", path: "C:\\文档\\", searchTerm: "一、总结" },
   );
+  await typed("C:\\第一章、二");
+  await input.press("Backspace");
+  assert.equal(await input.inputValue(), "C:\\第一章、");
   assert.equal(await typed("baidu。com"), "baidu.com");
   assert.equal(await typed("你好。world"), "你好。world");
 

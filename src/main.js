@@ -72,12 +72,15 @@ function resultIndexFromEvent(event) {
 
 // A Chinese input method types 》 for >, C：、 for C:\ and baidu。com for
 // baidu.com. Put right where only a command, a path or an address makes sense.
-function useLatinPunctuation() {
+function useLatinPunctuation(event) {
+  // Deleting back to a 、 is no typing.
+  if (event?.inputType?.startsWith("delete")) return;
   const typed = searchInput.value;
   const text = typed
     .replace(/^》/, ">")
     .replace(/^(\s*(?:[a-z]|https?))：/i, "$1:")
-    .replace(/^(\s*[a-z]:(?:.*\\[^\\]*)?)、$/i, "$1\\")
+    // Not in "一、总结.docx".
+    .replace(/^(\s*[a-z]:(?:.*\\(?!(?:\d{1,2}|[一二三四五六七八九十]+)、$)[^\\]*)?)、$/i, "$1\\")
     .replace(/^\s*[a-z\d-]+(?:[.。][a-z\d-]+)+(?=$|[/:?#])/i, (host) =>
       host.replaceAll("。", "."));
   if (text === typed) return;
@@ -97,9 +100,9 @@ function bindCoreUiEvents() {
       useLatinPunctuation();
       void handleSearch({ deferFiles: true });
     });
-    searchInput.addEventListener("input", () => {
+    searchInput.addEventListener("input", (event) => {
       if (state.isComposing) return;
-      useLatinPunctuation();
+      useLatinPunctuation(event);
       void handleSearch({ deferFiles: true });
     });
   }
