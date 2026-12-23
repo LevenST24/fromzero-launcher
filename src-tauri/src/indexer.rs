@@ -72,7 +72,13 @@ fn shortcut_apps(shortcuts: Vec<Shortcut>, icons_dir: &Path) -> Vec<AppItem> {
             continue;
         }
         // Different PWA arguments may point to the very same browser executable.
-        let key = (item.target.to_lowercase(), item.arguments.to_lowercase());
+        // The target of a .url file is that file; what it opens is its link.
+        let target = if is_url_file(Path::new(&item.path)) {
+            String::new()
+        } else {
+            item.target.to_lowercase()
+        };
+        let key = (target, item.arguments.to_lowercase());
         if seen.insert(key) {
             let mut app = make_app_item(item.name, item.path, item.target, icons_dir);
             if !item.arguments.is_empty() {
@@ -122,6 +128,17 @@ fn find_shortcuts(dir: &Path, depth_left: usize, found: &mut Vec<PathBuf>) -> st
         }
     }
     Ok(())
+}
+
+/// A shortcut on the desktop can lead to anything. Those to apps from the
+/// Microsoft Store have no target file; these apps are listed anyway.
+fn starts_program(shortcut: &Shortcut) -> bool {
+    is_url_file(Path::new(&shortcut.path))
+        || Path::new(&shortcut.target).extension().is_some_and(|e| {
+            ["exe", "bat", "cmd"]
+                .iter()
+                .any(|kind| e.eq_ignore_ascii_case(kind))
+        })
 }
 
 fn is_url_file(path: &Path) -> bool {
@@ -226,7 +243,25 @@ pub fn scan_start_menu(app_handle: &AppHandle) -> Result<Vec<AppItem>, String> {
     if !readable {
         return Err("Start Menu scan failed: no readable folder".to_string());
     }
-    let shortcuts = read_shortcuts(&files).map_err(|e| format!("Start Menu scan failed: {e}"))?;
+    let mut shortcuts =
+        read_shortcuts(&files).map_err(|e| format!("Start Menu scan failed: {e}"))?;
+
+    // Portable programs and games often have a shortcut on the desktop only.
+    // After the Start Menu's: of two to the same program the first one stays.
+    let mut files = Vec::new();
+    let public = std::env::var_os("PUBLIC").map(|dir| PathBuf::from(dir).join("Desktop"));
+    for desktop in app_handle
+        .path()
+        .desktop_dir()
+        .ok()
+        .into_iter()
+        .chain(public)
+    {
+        let _ = find_shortcuts(&desktop, 1, &mut files);
+    }
+    let on_desktop = read_shortcuts(&files).unwrap_or_default();
+    shortcuts.extend(on_desktop.into_iter().filter(starts_program));
+
     let icons_dir = app_handle
         .path()
         .app_cache_dir()
@@ -954,6 +989,37 @@ mod tests {
         assert!(url_shortcut(&web).is_none());
         assert!(url_shortcut(&empty).is_none());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_program_with_shortcuts_in_two_places_is_listed_once() {
+        let shortcut = |path: &str, target: &str, arguments: &str| Shortcut {
+            name: path.to_string(),
+            path: path.to_string(),
+            target: target.to_string(),
+            arguments: arguments.to_string(),
+        };
+        let steam = "steam://rungameid/620";
+        let menu = [
+            shortcut("menu app.lnk", "D:\\App\\app.exe", ""),
+            shortcut("menu game.url", "menu game.url", steam),
+        ];
+        let desktop = [
+            shortcut("app.lnk", "d:\\app\\APP.exe", ""),
+            shortcut("game.url", "game.url", steam),
+            shortcut("only here.lnk", "D:\\Tool\\tool.EXE", ""),
+            shortcut("store app.lnk", "store app.lnk", ""),
+            shortcut("photos.lnk", "D:\\Photos", ""),
+            shortcut("essay.lnk", "D:\\essay.docx", ""),
+        ];
+        let all = menu
+            .into_iter()
+            .chain(desktop.into_iter().filter(starts_program));
+        let names: Vec<_> = shortcut_apps(all.collect(), Path::new(""))
+            .into_iter()
+            .map(|app| app.name)
+            .collect();
+        assert_eq!(names, ["menu app.lnk", "menu game.url", "only here.lnk"]);
     }
 
     #[test]
