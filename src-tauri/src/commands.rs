@@ -1,5 +1,6 @@
 use crate::indexer::{self, AppItem};
 use crate::matching::{AppKeys, Query};
+use crate::order::Name;
 use crate::settings::{self, Settings};
 use crate::usage::{self, Usage};
 use crate::walk::Walk;
@@ -1082,7 +1083,7 @@ fn list_directory_sync(
         } else {
             2 - u8::from(lower.starts_with(&search_lower))
         };
-        let key = (rank, !metadata.is_dir(), lower, position);
+        let key = (rank, !metadata.is_dir(), Name::new(&name), position);
         if page.len() == MAX_LISTED {
             more += 1;
             if page.last_key_value().is_some_and(|(last, _)| key >= *last) {
@@ -1785,6 +1786,30 @@ mod tests {
             .unwrap()
             .files
             .is_empty());
+    }
+
+    #[test]
+    fn a_folder_is_listed_in_the_order_of_explorer() {
+        let dir = TestDir::new("order");
+        for i in 1..=210 {
+            std::fs::write(dir.0.join(format!("第{i}章.txt")), b"x").unwrap();
+        }
+        for name in ["Part 10", "part 9"] {
+            std::fs::create_dir(dir.0.join(name)).unwrap();
+        }
+        std::fs::write(dir.0.join("my 第2章.txt"), b"x").unwrap();
+        let token = SearchToken::new(&Arc::default());
+        let names = |term: &str| -> Vec<String> {
+            let listing = list_directory_sync(dir.0.to_str().unwrap(), term, &token).unwrap();
+            listing.files.into_iter().map(|item| item.name).collect()
+        };
+        let chapters = |from, to| (from..=to).map(|i| format!("第{i}章.txt"));
+        let all = names("");
+        assert_eq!(all[..4], ["..", "part 9", "Part 10", "my 第2章.txt"]);
+        // The page holds the first ones of all, not just of those read first.
+        assert!(all[4..].iter().cloned().eq(chapters(1, 197)));
+        assert!(names("第").into_iter().eq(chapters(1, 200)));
+        assert_eq!(names("第2章"), ["第2章.txt", "my 第2章.txt"]);
     }
 
     #[test]
