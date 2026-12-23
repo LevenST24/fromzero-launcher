@@ -384,6 +384,31 @@ pub fn save_settings(app_handle: &AppHandle, settings: &Settings) -> Result<(), 
     }
 }
 
+/// Whether the user switched the launcher off under Windows' own startup apps
+/// (Task Manager, or Settings > Apps > Startup).
+#[cfg(target_os = "windows")]
+pub fn startup_disabled_in_windows(app_name: &str) -> bool {
+    use windows::core::{w, HSTRING};
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_BINARY};
+    let mut state = [0u8; 12];
+    let mut len = state.len() as u32;
+    // SAFETY: the buffer and its length outlive the call.
+    let found = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"),
+            &HSTRING::from(app_name),
+            RRF_RT_REG_BINARY,
+            None,
+            Some(state.as_mut_ptr().cast()),
+            Some(&mut len),
+        )
+    };
+    // The first byte is even while the entry is on; the last eight say when
+    // it was switched off.
+    found.is_ok() && state[0] % 2 == 1
+}
+
 pub fn apply_autostart_setting(app_handle: &tauri::AppHandle, enabled: bool) -> Result<(), String> {
     use tauri_plugin_autostart::ManagerExt;
     let autostart_manager = app_handle.autolaunch();
@@ -418,6 +443,42 @@ mod tests {
         assert!(settings.recent_apps.is_empty());
         assert!(settings.web_engines.contains_key("g"));
         assert_eq!(settings.web_engines["g"], "https://google.com/search?q={}");
+    }
+
+    /// Reads what Windows itself writes, so it needs the real registry.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn startup_switched_off_in_task_manager() {
+        use windows::core::{w, HSTRING};
+        use windows::Win32::System::Registry::{
+            RegDeleteKeyValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_BINARY,
+        };
+        let name = format!("fromzero-test-{}", std::process::id());
+        let key = w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run");
+        let set = |first: u8| {
+            let state = [
+                first, 0, 0, 0, 0x4F, 0x5E, 0xA1, 0x2B, 0x11, 0x5C, 0xDC, 0x01,
+            ];
+            // SAFETY: the value is as long as said.
+            let done = unsafe {
+                RegSetKeyValueW(
+                    HKEY_CURRENT_USER,
+                    key,
+                    &HSTRING::from(&name),
+                    REG_BINARY.0,
+                    Some(state.as_ptr().cast()),
+                    state.len() as u32,
+                )
+            };
+            assert!(done.is_ok(), "{done:?}");
+        };
+        assert!(!startup_disabled_in_windows(&name));
+        set(3);
+        assert!(startup_disabled_in_windows(&name));
+        set(2);
+        assert!(!startup_disabled_in_windows(&name));
+        // SAFETY: plain call; removes only this test's value.
+        let _ = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key, &HSTRING::from(&name)) };
     }
 
     #[test]
