@@ -343,10 +343,15 @@ pub fn save_settings(app_handle: &AppHandle, settings: &Settings) -> Result<(), 
         tmp_path.push("settings.json.tmp");
 
         // Write temporary file and sync to disk
-        {
-            let mut file = File::create(&tmp_path).map_err(not_written)?;
-            file.write_all(content.as_bytes()).map_err(not_written)?;
-            file.sync_all().map_err(not_written)?;
+        let written = File::create(&tmp_path)
+            .and_then(|mut file| {
+                file.write_all(content.as_bytes())?;
+                file.sync_all()
+            })
+            .map_err(not_written);
+        if written.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+            return written;
         }
 
         // Replaces the old file in one step, on Windows too.
@@ -417,9 +422,7 @@ pub fn apply_autostart_setting(app_handle: &tauri::AppHandle, enabled: bool) -> 
     let autostart_manager = app_handle.autolaunch();
 
     if enabled {
-        autostart_manager
-            .enable()
-            .map_err(|e| format!("Failed to enable autostart: {}", e))?;
+        autostart_manager.enable().map_err(|e| e.to_string())?;
         #[cfg(target_os = "windows")]
         if let Ok(exe) = std::env::current_exe() {
             quote_autostart_path(&app_handle.package_info().name, &exe)?;
