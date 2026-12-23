@@ -462,12 +462,60 @@ pub fn execute_sys_command(app: AppHandle, command: String) -> Result<(), String
     Ok(())
 }
 
+/// Where the window goes to be centred on a screen, in physical pixels. `size`
+/// is what the window will have there: its own scaled from one screen to the
+/// other.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn centered(screen: (i32, i32, u32, u32), size: (u32, u32)) -> (i32, i32) {
+    let (x, y, w, h) = screen;
+    (
+        x + (w as i32 - size.0 as i32) / 2,
+        y + (h as i32 - size.1 as i32) / 2,
+    )
+}
+
+/// Move the hidden window to the screen the mouse is on. On the same screen it
+/// stays where it is.
+#[cfg(target_os = "windows")]
+fn follow_mouse(window: &tauri::WebviewWindow) {
+    // The WebGL glass captures the primary screen only, where the window
+    // opens.
+    if window.is_visible().unwrap_or(true) || !crate::native_glass::is_ready() {
+        return;
+    }
+    let screens = || -> tauri::Result<_> {
+        let mouse = window.cursor_position()?;
+        let to = window.monitor_from_point(mouse.x, mouse.y)?;
+        Ok((window.current_monitor()?, to, window.outer_size()?))
+    };
+    let Ok((from, Some(to), size)) = screens() else {
+        return;
+    };
+    let scale = match &from {
+        Some(from) if from.position() == to.position() => return,
+        Some(from) => to.scale_factor() / from.scale_factor(),
+        None => 1.0,
+    };
+    let size = size.to_logical::<f64>(1.0).to_physical::<u32>(scale);
+    let screen = (
+        to.position().x,
+        to.position().y,
+        to.size().width,
+        to.size().height,
+    );
+    let (x, y) = centered(screen, (size.width, size.height));
+    let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
+}
+
 /// Show the main window and force it to the foreground. `set_focus` alone is
 /// often ignored by Windows' foreground-lock policy when the request comes
 /// from a background process (tray click, single-instance signal, hotkey).
 pub fn show_and_focus_window(window: &tauri::WebviewWindow) {
     #[cfg(target_os = "windows")]
-    crate::idle::wake(window);
+    {
+        crate::idle::wake(window);
+        follow_mouse(window);
+    }
     let _ = window.show();
     let _ = window.set_focus();
     #[cfg(target_os = "windows")]
@@ -1174,6 +1222,17 @@ mod tests {
             r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy1"
         )));
         assert!(!is_safe_path(Path::new(r"\\?\Volume{abc}\file.txt")));
+    }
+
+    #[test]
+    fn window_is_centred_on_any_screen() {
+        assert_eq!(centered((0, 0, 1920, 1080), (640, 450)), (640, 315));
+        // Left of the primary screen, at 150 %.
+        assert_eq!(
+            centered((-2560, -200, 2560, 1440), (960, 675)),
+            (-1760, 182)
+        );
+        assert_eq!(centered((0, 0, 600, 400), (640, 450)), (-20, -25));
     }
 
     #[test]
