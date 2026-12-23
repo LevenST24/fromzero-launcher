@@ -317,16 +317,18 @@ pub fn scan_start_menu(app_handle: &AppHandle) -> Result<Vec<AppItem>, String> {
     Ok(apps)
 }
 
-/// The programs that the shortcuts among `apps` stand for. One on the desktop that
-/// has its program do something, such as start a game in an emulator, does not.
+/// A shortcut on the desktop that has its program do something, such as start a
+/// game in an emulator.
+fn only_uses_program(app: &AppItem) -> bool {
+    app.program.is_empty()
+        && app.target.to_lowercase().ends_with(".exe")
+        && !app.path.contains(PROGRAMS)
+}
+
+/// The programs that the shortcuts among `apps` stand for.
 fn listed_programs(apps: &[AppItem]) -> HashSet<String> {
-    let only_uses = |app: &AppItem| {
-        app.program.is_empty()
-            && app.target.to_lowercase().ends_with(".exe")
-            && !app.path.contains(PROGRAMS)
-    };
     apps.iter()
-        .filter(|app| !only_uses(app))
+        .filter(|app| !only_uses_program(app))
         .map(|app| app.target.to_lowercase())
         .collect()
 }
@@ -404,7 +406,9 @@ pub fn moved_to<'a>(old: &str, apps: &'a [AppItem]) -> Option<&'a str> {
     if apps.iter().any(|app| app.path == old) {
         return None;
     }
-    let same_program = |app: &&AppItem| app.target.eq_ignore_ascii_case(old);
+    // The link of a store's game stands for the game.
+    let stands_for = |app: &AppItem| !(app.path.ends_with(".lnk") && only_uses_program(app));
+    let same_program = |app: &&AppItem| app.target.eq_ignore_ascii_case(old) && stands_for(app);
     if let Some(app) = apps.iter().find(same_program) {
         return Some(&app.path);
     }
@@ -1563,6 +1567,32 @@ mod tests {
         assert_eq!(names(desktop, ""), ["Zelda"]);
         // An installed program, started as its maker wants.
         assert_eq!(names(&menu, "/start"), ["Zelda"]);
+    }
+
+    #[test]
+    fn a_game_does_not_inherit_the_place_of_its_emulator() {
+        let shortcut = |name: &str, arguments: &str| Shortcut {
+            name: name.into(),
+            path: format!("C:\\Users\\me\\Desktop\\{name}.lnk"),
+            target: "D:\\Yuzu 1.1\\yuzu.exe".into(),
+            arguments: arguments.into(),
+        };
+        let game = shortcut("Zelda", "-f -g D:\\zelda.nsp");
+        let mut apps = shortcut_apps(vec![game], Path::new(""));
+        let old = "D:\\Yuzu 1.1\\yuzu.exe";
+        // The drive is not there.
+        assert_eq!(moved_to(old, &apps), None);
+        // A new version, or a shortcut of its own, does.
+        let new = "D:\\Yuzu 1.2\\yuzu.exe";
+        apps.push(make_app_item(
+            "Yuzu".into(),
+            new.into(),
+            new.into(),
+            "".as_ref(),
+        ));
+        assert_eq!(moved_to(old, &apps), Some(new));
+        apps.extend(shortcut_apps(vec![shortcut("Yuzu", "")], Path::new("")));
+        assert_eq!(moved_to(old, &apps), Some(apps[2].path.as_str()));
     }
 
     #[test]
