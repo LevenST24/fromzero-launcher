@@ -1473,9 +1473,13 @@ fn is_known_app(state: &AppState, path_clean: &str) -> bool {
         let index = state.apps.lock().unwrap_or_else(|e| e.into_inner());
         Arc::clone(&index.items)
     };
-    let resolve = |path: &str| match std::path::Path::new(path).canonicalize() {
-        Ok(full) => clean_path_str(full.to_string_lossy().to_string()),
-        Err(_) => clean_path_str(path.to_string()),
+    let resolve = |path: &str| {
+        // One on a computer that is off would hold up every other for a long time.
+        let full = (!indexer::on_network(path)).then(|| std::path::Path::new(path).canonicalize());
+        match full {
+            Some(Ok(full)) => clean_path_str(full.to_string_lossy().to_string()),
+            _ => clean_path_str(path.to_string()),
+        }
     };
     apps.iter().any(|app| {
         resolve(&app.path).eq_ignore_ascii_case(path_clean)

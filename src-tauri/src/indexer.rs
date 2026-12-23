@@ -390,7 +390,7 @@ fn program_name<'a>(path: &'a str, target: &'a str) -> &'a str {
 
 /// Whether the file is on another computer. Just asking about it takes many
 /// seconds while that one is off.
-fn on_network(path: &str) -> bool {
+pub fn on_network(path: &str) -> bool {
     match path.as_bytes() {
         [b'\\', b'\\', ..] => true,
         #[cfg(target_os = "windows")]
