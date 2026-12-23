@@ -531,10 +531,22 @@ async function appsNamed(query) {
   }
 }
 
+// file:///C:/a%20b.pdf, as browsers show a file of this computer.
+function filePath(link) {
+  const path = link.replace(/^file:\/{2,3}([^?#]*).*$/i, "$1");
+  try {
+    return path === link ? link : decodeURIComponent(path);
+  } catch {
+    return path; // A % that stands for itself.
+  }
+}
+
 // The path in the query, if it is one: also in quotes, as Explorer copies it,
-// or starting with a variable, as in %appdata%.
+// or starting with a variable, as in %appdata%. Copied from a file's security
+// properties it begins with an invisible U+202A; no name ends with a blank.
 async function typedPath(query) {
-  let path = query.trimStart().replace(/^"([^"]*)"?\s*$/, "$1");
+  const text = query.replace(/^[\s\u200e\u202a]+|[\s\u202c]+$/g, "");
+  let path = filePath(text.replace(/^"([^"]*)"?$/, "$1").trimEnd());
   if (/^%[^%]+%/.test(path)) {
     try {
       const folder = await invoke("expand_variables", { text: path });

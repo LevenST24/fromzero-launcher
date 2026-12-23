@@ -160,6 +160,18 @@ test("pasted paths and addresses are understood", async (t) => {
   assert.deepEqual(await listed('"C:\\My Files\\a b.txt"'), ["C:\\My Files\\", "a b.txt"]);
   assert.deepEqual(await listed("%appdata%"), ["C:\\Users\\me\\AppData\\Roaming\\", ""]);
   assert.deepEqual(await listed("%APPDATA%\\Code"), ["C:\\Users\\me\\AppData\\Roaming\\", "Code"]);
+  // With what comes along when a path is copied: blanks, an invisible mark from
+  // the security properties, and the link that a browser makes of it.
+  for (const copied of [
+    "D:\\资料\\a b.pdf  ",
+    "\u202aD:\\资料\\a b.pdf",
+    '"D:\\资料\\a b.pdf" ',
+    "file:///D:/%E8%B5%84%E6%96%99/a%20b.pdf#page=2",
+  ]) {
+    assert.deepEqual(await listed(copied), ["D:\\资料\\", "a b.pdf"], copied);
+  }
+  assert.deepEqual(await listed("file:///D:/100%.txt"), ["D:\\", "100%.txt"]);
+  assert.deepEqual(await listed("%appdata% "), ["C:\\Users\\me\\AppData\\Roaming\\", ""]);
 
   await input.fill("https://example.org/a?b=1");
   assert.deepEqual(await titles(), ["打开 https://example.org/a?b=1"]);
