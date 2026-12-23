@@ -237,9 +237,12 @@ fn extract_or_err(
 ) -> FilePreview {
     match result {
         Ok(content) => ok(label, content, size, modified),
-        Err(e) => ok(label, format!("预览失败: {}", e), size, modified),
+        Err(e) => ok(label, format!("无法预览：{}", e), size, modified),
     }
 }
+
+/// For a path on the network, or one that leads there.
+pub const NOT_LOCAL: &str = "不支持网络位置";
 
 /// A result can be older than the file.
 pub const GONE: &str = "文件不在了，可能已移走或删除";
@@ -259,7 +262,7 @@ pub fn build_preview(
     path: &Path,
     is_hidden: &dyn Fn(&std::fs::DirEntry) -> bool,
 ) -> Result<FilePreview, String> {
-    let metadata = std::fs::metadata(path).map_err(|e| format!("无法读取元数据: {}", e))?;
+    let metadata = std::fs::metadata(path).map_err(|e| read_error(&e, GONE))?;
     let size = metadata.len();
     let modified = metadata
         .modified()
@@ -349,11 +352,11 @@ pub fn build_preview(
 pub fn resolve_preview_path(raw: &str, is_safe: &dyn Fn(&Path) -> bool) -> Result<PathBuf, String> {
     let path = PathBuf::from(raw);
     if !is_safe(&path) {
-        return Err("安全限制: 不允许访问网络或共享(UNC)路径。".to_string());
+        return Err(NOT_LOCAL.to_string());
     }
     let path = path.canonicalize().map_err(|e| read_error(&e, GONE))?;
     if !is_safe(&path) {
-        return Err("安全限制: 路径解析后指向网络、共享或设备路径。".to_string());
+        return Err(NOT_LOCAL.to_string());
     }
     if !path.exists() {
         return Err(format!("文件不存在: {}", raw));

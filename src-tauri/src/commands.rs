@@ -438,14 +438,14 @@ pub async fn open_folder(path: String) -> Result<(), String> {
     // Security restriction: reject network/share (UNC) paths, matching the
     // boundary enforced by list_directory/get_file_preview/open_file.
     if !is_safe_path(&path_buf) {
-        return Err("安全限制: 不允许访问网络或共享(UNC)路径。".to_string());
+        return Err(crate::preview::NOT_LOCAL.to_string());
     }
     tokio::task::spawn_blocking(move || {
         let path_buf = path_buf
             .canonicalize()
             .map_err(|e| crate::preview::read_error(&e, "没有这个文件夹"))?;
         if !is_safe_path(&path_buf) {
-            return Err("安全限制: 路径解析后指向网络、共享或设备路径。".to_string());
+            return Err(crate::preview::NOT_LOCAL.to_string());
         }
 
         // Security restriction: Force path to be a directory, preventing EXE execution
@@ -705,9 +705,9 @@ impl ShortcutStatus {
         let hint = match &self.active {
             Some(active) if *active == self.wanted => "单击呼出，右键菜单".to_string(),
             Some(active) => format!("{} 被占用，用 {active} 呼出", self.wanted),
-            None => format!("{} 被占用，双击呼出", self.wanted),
+            None => format!("{} 被占用，单击呼出", self.wanted),
         };
-        format!("FromZero Launcher — {hint}")
+        format!("FromZero Launcher — {}", hint.replace("Super+", "Win+"))
     }
 
     /// Switch to `new`. If `register` (which releases the previous binding)
@@ -1051,14 +1051,14 @@ fn list_directory_sync(
     }
     let dir_path = std::path::PathBuf::from(path);
     if !is_safe_path(&dir_path) {
-        return Err("安全限制: 不允许访问网络或共享(UNC)路径。".to_string());
+        return Err(crate::preview::NOT_LOCAL.to_string());
     }
     // Canonicalize to resolve .. and symlinks for security
     let dir_path = dir_path
         .canonicalize()
         .map_err(|e| crate::preview::read_error(&e, "没有这个文件夹"))?;
     if !is_safe_path(&dir_path) {
-        return Err("安全限制: 路径解析后指向网络、共享或设备路径。".to_string());
+        return Err(crate::preview::NOT_LOCAL.to_string());
     }
     if !dir_path.is_dir() {
         return Err("这不是文件夹".to_string());
@@ -1297,13 +1297,13 @@ pub async fn open_file(app: AppHandle, path: String, confirmed: bool) -> Result<
         let state = app.state::<AppState>();
         let file_path = std::path::PathBuf::from(&path);
         if !is_safe_path(&file_path) {
-            return Err("安全限制: 不允许访问网络或共享(UNC)路径。".to_string());
+            return Err(crate::preview::NOT_LOCAL.to_string());
         }
         let file_path = file_path
             .canonicalize()
             .map_err(|e| crate::preview::read_error(&e, crate::preview::GONE))?;
         if !is_safe_path(&file_path) {
-            return Err("安全限制: 路径解析后指向网络、共享或设备路径。".to_string());
+            return Err(crate::preview::NOT_LOCAL.to_string());
         }
         let path_clean = clean_path_str(file_path.to_string_lossy().to_string());
         let metadata = file_path.metadata().map_err(|e| e.to_string())?;
@@ -1516,6 +1516,11 @@ mod tests {
         assert_eq!(
             status.tray_tooltip(),
             "FromZero Launcher — Alt+Space 被占用，用 Ctrl+Shift+Space 呼出"
+        );
+        // The Windows key goes by the name on the keyboard.
+        assert_eq!(
+            shortcut("Super+Alt+Z", None).tray_tooltip(),
+            "FromZero Launcher — Win+Alt+Z 被占用，单击呼出"
         );
         // Saving other settings neither fails nor drops the fallback, and
         // takes the shortcut back once it is free.
