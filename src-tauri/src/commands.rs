@@ -374,7 +374,7 @@ pub async fn scan_apps(app_handle: AppHandle) -> Result<Vec<AppItem>, String> {
         let (apps, cold) = match indexer::load_apps_cache(&app_handle) {
             Some(cache) => (cache, false),
             None => {
-                // Portable apps remain discoverable if PowerShell is unavailable.
+                // Portable apps are still found without the Start Menu.
                 let menu = indexer::scan_start_menu(&app_handle).unwrap_or_else(|error| {
                     eprintln!("[FromZero] {error}");
                     Vec::new()
@@ -1457,15 +1457,7 @@ fn confirm_program(pending: &mut Option<Program>, program: Program, confirmed: b
 pub async fn open_file(app: AppHandle, path: String, confirmed: bool) -> Result<bool, String> {
     tokio::task::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let file_path = std::path::PathBuf::from(&path);
-        if !is_safe_path(&file_path) {
-            return Err(crate::preview::NOT_LOCAL.to_string());
-        }
-        let file_path = real_path(&file_path)
-            .map_err(|e| crate::preview::read_error(&e, crate::preview::GONE))?;
-        if !is_safe_path(&file_path) {
-            return Err(crate::preview::NOT_LOCAL.to_string());
-        }
+        let file_path = crate::preview::resolve_preview_path(&path, &is_safe_path)?;
         let path_clean = clean_path_str(file_path.to_string_lossy().to_string());
         let metadata = file_path.metadata().map_err(|e| e.to_string())?;
 
