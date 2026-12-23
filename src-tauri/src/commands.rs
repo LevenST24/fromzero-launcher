@@ -2,6 +2,7 @@ use crate::indexer::{self, AppItem};
 use crate::matching::{AppKeys, Query};
 use crate::settings::{self, Settings};
 use crate::usage::{self, Usage};
+use crate::walk::Walk;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -68,6 +69,9 @@ pub struct AppState {
     pub refresh_lock: Mutex<()>,
     pub scanned: Mutex<Option<LastScan>>,
     pub search_epoch: Arc<AtomicU64>,
+    /// What file searches have read since the launcher was opened: with the
+    /// other drives, and without them.
+    pub walks: Mutex<[Option<Arc<Walk>>; 2]>,
     pub settings_lock: Mutex<()>,
     pub shortcut: Mutex<ShortcutStatus>,
     pub tray: Mutex<Option<tauri::tray::TrayIcon>>,
@@ -839,7 +843,7 @@ fn clean_path_str(path: String) -> String {
 
 /// Read each entry once, before building paths or formatting result metadata.
 /// None for what Explorer does not show either.
-fn visible_entry(entry: &std::fs::DirEntry) -> Option<(String, std::fs::Metadata)> {
+pub fn visible_entry(entry: &std::fs::DirEntry) -> Option<(String, std::fs::Metadata)> {
     visible_or_typed(entry, "")
 }
 
@@ -872,7 +876,7 @@ fn visible_or_typed(entry: &std::fs::DirEntry, typed: &str) -> Option<(String, s
 /// Links, junctions included. Directory listings and previews show them;
 /// recursion never follows them, so it cannot loop. Not every reparse point is
 /// a link: the files and folders of OneDrive are reparse points too.
-fn is_link(metadata: &std::fs::Metadata) -> bool {
+pub fn is_link(metadata: &std::fs::Metadata) -> bool {
     metadata.file_type().is_symlink()
 }
 
@@ -907,7 +911,7 @@ fn file_item_from_meta(
 }
 
 /// Directories to skip during recursive file search. Browsing shows them.
-const IGNORED_DIRS: &[&str] = &[
+pub const IGNORED_DIRS: &[&str] = &[
     "node_modules",
     ".git",
     ".svn",
@@ -1032,38 +1036,60 @@ fn list_directory_sync(
     Ok(items)
 }
 
+/// Files whose name fits the query, best first. `complete` is false while the
+/// folders are still being read; asking again with `wait` then gives the
+/// final answer.
+#[derive(serde::Serialize)]
+pub struct FoundFiles {
+    files: Vec<FileItem>,
+    complete: bool,
+}
+
 #[tauri::command]
 pub async fn search_files(
     app: AppHandle,
     query: String,
     is_inline: Option<bool>,
+    wait: Option<bool>,
     state: State<'_, AppState>,
-) -> Result<Vec<FileItem>, String> {
+) -> Result<FoundFiles, String> {
     let is_inline = is_inline.unwrap_or(false);
     let token = SearchToken::new(&state.search_epoch);
     tokio::task::spawn_blocking(move || {
-        let query_lower = query.trim().to_lowercase();
-        if query_lower.is_empty() || token.cancelled() {
-            return Ok(Vec::new());
-        }
-
-        let mut search_roots = user_folders(&app);
-        if !is_inline {
-            let drives = indexer::secondary_drives(true);
-            search_roots.extend(drives.into_iter().map(Into::into));
-        }
-
-        let mut found = FoundFiles::default();
-        for root in &search_roots {
-            if token.cancelled() {
-                return Ok(Vec::new());
-            }
-            search_recursive(root, &query_lower, &mut found, 3, &token);
-        }
-        Ok(found.best(&query_lower))
+        let walk = {
+            let state = app.state::<AppState>();
+            let mut walks = state.walks.lock().unwrap_or_else(|e| e.into_inner());
+            let walk = walks[usize::from(is_inline)].get_or_insert_with(|| {
+                let mut roots = user_folders(&app);
+                if !is_inline {
+                    let drives = indexer::secondary_drives(true);
+                    roots.extend(drives.into_iter().map(Into::into));
+                }
+                let time = Duration::from_secs(if is_inline { 5 } else { 30 });
+                Walk::start(roots, time)
+            });
+            Arc::clone(walk)
+        };
+        let (found, complete) =
+            walk.search(&query, MAX_FILE_RESULTS, wait.unwrap_or(false), || {
+                token.cancelled()
+            });
+        let files = found
+            .into_iter()
+            .map(|file| file_item_from_meta(file.name, file.path, &file.metadata))
+            .collect();
+        Ok(FoundFiles { files, complete })
     })
     .await
     .map_err(|e| format!("Search thread failed: {}", e))?
+}
+
+/// The next search reads the folders again: files may have changed while the
+/// launcher was away. Also gives the memory back.
+pub fn forget_files(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let mut walks = state.walks.lock().unwrap_or_else(|e| e.into_inner());
+    *walks = Default::default();
 }
 
 /// Desktop, Documents, Downloads and Pictures, where Windows has them now:
@@ -1083,91 +1109,6 @@ fn user_folders(app: &AppHandle) -> Vec<std::path::PathBuf> {
 }
 
 const MAX_FILE_RESULTS: usize = 30;
-
-/// What a search has come across. It goes on past a full page, because the
-/// folder read last may hold the best match, but not for long.
-#[derive(Default)]
-struct FoundFiles {
-    items: Vec<FileItem>,
-    page_full: Option<Instant>,
-}
-
-impl FoundFiles {
-    fn push(&mut self, item: FileItem) {
-        self.items.push(item);
-        if self.items.len() == MAX_FILE_RESULTS {
-            self.page_full = Some(Instant::now());
-        }
-    }
-
-    fn enough(&self) -> bool {
-        const MOST: usize = 500;
-        const EXTRA_TIME: Duration = Duration::from_millis(300);
-        self.items.len() >= MOST || self.page_full.is_some_and(|at| at.elapsed() > EXTRA_TIME)
-    }
-
-    /// The page to show: the exact name, then names that start with the
-    /// query, then those with a word that does, then the rest.
-    fn best(self, query: &str) -> Vec<FileItem> {
-        let rank = |item: &FileItem| {
-            let name = item.name.to_lowercase();
-            let stem = name.strip_suffix(&format!(".{}", item.extension));
-            let rank = if name == query || stem == Some(query) {
-                0
-            } else if name.starts_with(query) {
-                1
-            } else if name.match_indices(query).any(|(at, _)| {
-                let before = name[..at].chars().next_back();
-                before.is_some_and(|c| !c.is_ascii_alphanumeric())
-            }) {
-                2
-            } else {
-                3
-            };
-            (rank, !item.is_dir, name)
-        };
-        let mut items = self.items;
-        items.sort_by_cached_key(rank);
-        items.truncate(MAX_FILE_RESULTS);
-        items
-    }
-}
-
-fn search_recursive(
-    dir: &std::path::Path,
-    query: &str,
-    found: &mut FoundFiles,
-    depth_left: usize,
-    token: &SearchToken,
-) {
-    if token.cancelled() || found.enough() {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if token.cancelled() || found.enough() {
-            return;
-        }
-        let Some((name, metadata)) = visible_entry(&entry) else {
-            continue;
-        };
-        if is_link(&metadata) || IGNORED_DIRS.iter().any(|d| d.eq_ignore_ascii_case(&name)) {
-            continue;
-        }
-        let matched = name.to_lowercase().contains(query);
-        if metadata.is_dir() && depth_left > 0 {
-            let path = entry.path();
-            if matched {
-                found.push(file_item_from_meta(name, path.clone(), &metadata));
-            }
-            search_recursive(&path, query, found, depth_left - 1, token);
-        } else if matched {
-            found.push(file_item_from_meta(name, entry.path(), &metadata));
-        }
-    }
-}
 
 #[tauri::command]
 pub async fn get_file_preview(app: AppHandle, path: String) -> Result<FilePreview, String> {
@@ -1723,67 +1664,11 @@ mod tests {
         epoch.fetch_add(1, Ordering::Relaxed);
         let current = SearchToken::new(&epoch);
         std::fs::write(dir.0.join("当前.TXT"), b"a").unwrap();
-        let mut results = FoundFiles::default();
-        search_recursive(&dir.0, "当前", &mut results, 3, &old);
-        assert!(results.items.is_empty());
         assert!(list_directory_sync(dir.0.to_str().unwrap(), "", &old)
             .unwrap()
             .is_empty());
-        search_recursive(&dir.0, "当前", &mut results, 3, &current);
-        assert_eq!(results.items.len(), 1);
-        assert_eq!(results.items[0].name, "当前.TXT");
-    }
-
-    #[test]
-    fn recursive_search_respects_depth_and_exclusions() {
-        let dir = TestDir::new("recursive");
-        for folder in [
-            "a/b/c",
-            "a/b/c/d",
-            "node_modules",
-            "Build",
-            ".git",
-            "$private",
-        ] {
-            let nested = dir.0.join(folder);
-            std::fs::create_dir_all(&nested).unwrap();
-            std::fs::write(nested.join("Match.txt"), b"x").unwrap();
-        }
-        let token = SearchToken::new(&Arc::default());
-        let mut results = FoundFiles::default();
-        search_recursive(&dir.0, "match", &mut results, 3, &token);
-        assert_eq!(results.items.len(), 1);
-        assert!(Path::new(&results.items[0].path).ends_with("a/b/c/Match.txt"));
-    }
-
-    #[test]
-    fn the_best_file_names_come_first_wherever_they_are() {
-        let dir = TestDir::new("rank");
-        let nested = dir.0.join("a/b");
-        std::fs::create_dir_all(&nested).unwrap();
-        for i in 0..45 {
-            std::fs::write(dir.0.join(format!("old_xreport{i}.txt")), b"").unwrap();
-        }
-        for name in ["Report.docx", "report 2025.pdf", "my report.txt"] {
-            std::fs::write(nested.join(name), b"").unwrap();
-        }
-        std::fs::create_dir(nested.join("reports")).unwrap();
-        let mut found = FoundFiles::default();
-        let token = SearchToken::new(&Arc::default());
-        search_recursive(&dir.0, "report", &mut found, 3, &token);
-        let best = found.best("report");
-        assert_eq!(best.len(), MAX_FILE_RESULTS);
-        let names: Vec<_> = best.iter().take(5).map(|item| item.name.as_str()).collect();
-        assert_eq!(
-            names,
-            [
-                "Report.docx",
-                "reports",
-                "report 2025.pdf",
-                "my report.txt",
-                "old_xreport0.txt"
-            ]
-        );
+        let listed = list_directory_sync(dir.0.to_str().unwrap(), "当前", &current).unwrap();
+        assert_eq!(listed[0].name, "当前.TXT");
     }
 
     #[cfg(target_os = "windows")]
@@ -1808,9 +1693,9 @@ mod tests {
         let preview =
             crate::preview::build_preview(&dir.0, &|entry| visible_entry(entry).is_none()).unwrap();
         assert!(preview.content.lines().any(|line| line.ends_with(" link")));
-        let mut results = FoundFiles::default();
-        search_recursive(&dir.0, "match", &mut results, 3, &token);
-        assert_eq!(results.items.len(), 1);
-        assert!(Path::new(&results.items[0].path).ends_with("real/Match.txt"));
+        let walk = Walk::start(vec![dir.0.clone()], Duration::from_secs(10));
+        let (found, _) = walk.search("match", 9, true, || false);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].path.ends_with("real/Match.txt"));
     }
 }

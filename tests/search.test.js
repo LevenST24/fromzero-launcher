@@ -65,7 +65,9 @@ async function launcher(t, { delayScan = false, shortcut = {}, status = "已成�
       }
       if (cmd === "open_file") return window.answers?.shift() ?? true;
       if (["search_files", "list_directory", "read_preview_bytes"].includes(cmd)) {
-        return new Promise((resolve) => pending.push(resolve));
+        const answer = await new Promise((resolve) => pending.push(resolve));
+        const whole = cmd === "search_files" && Array.isArray(answer);
+        return whole ? { files: answer, complete: true } : answer;
       }
       if (cmd === "get_file_preview") {
         return args.path.endsWith(".pdf")
@@ -338,6 +340,38 @@ test("clear the search while files are loading without restoring results", async
   assert.deepEqual(await titles(), []);
   assert.deepEqual(await calls("get_file_preview"), []);
   assert.equal(await page.locator("#welcome-screen").isVisible(), true);
+});
+
+test("files from deeper folders join the list until the user chooses", async (t) => {
+  const { page, input, titles, calls, resolve } = await launcher(t);
+  const search = async (query, files) => {
+    await input.fill(query);
+    await page.clock.runFor(180);
+    await resolve({ files, complete: false });
+  };
+  await search("report", [file("old report.txt")]);
+  await page.waitForFunction(() => pending.length === 1);
+  assert.deepEqual((await calls("search_files")).at(-1), {
+    cmd: "search_files", query: "report", isInline: true, wait: true,
+  });
+  await resolve({ files: [file("report.txt"), file("old report.txt")], complete: true });
+  await page.locator(".result-title", { hasText: /^report.txt$/ }).waitFor();
+  assert.deepEqual(await titles(), ["report.txt", "old report.txt", "在百度搜索“report”"]);
+  assert.equal(await input.getAttribute("aria-activedescendant"), "result-option-0");
+
+  // The web search that Enter was going to open stays selected.
+  await search("budget", []);
+  await page.waitForFunction(() => pending.length === 1);
+  await resolve({ files: [file("budget.txt")], complete: true });
+  await page.locator(".result-title", { hasText: "budget.txt" }).waitFor();
+  assert.equal(await input.getAttribute("aria-activedescendant"), "result-option-1");
+
+  await search("notes", [file("a notes.txt"), file("b notes.txt")]);
+  await input.press("ArrowDown");
+  await page.waitForFunction(() => pending.length === 1);
+  await resolve({ files: [file("notes.txt")], complete: true });
+  await page.clock.runFor(100);
+  assert.deepEqual((await titles()).slice(0, 2), ["a notes.txt", "b notes.txt"]);
 });
 
 test("web fallback runs only after a completed inline search with no hits", async (t) => {

@@ -13,6 +13,7 @@ mod shared_frame;
 #[cfg(target_os = "windows")]
 mod shell;
 mod usage;
+mod walk;
 
 use crate::commands::AppState;
 use std::sync::Mutex;
@@ -170,6 +171,7 @@ pub fn run() {
             refresh_lock: Mutex::new(()),
             scanned: Mutex::new(None),
             search_epoch: Default::default(),
+            walks: Mutex::default(),
             settings_lock: Mutex::new(()),
             shortcut: Mutex::default(),
             tray: Mutex::new(None),
@@ -209,10 +211,12 @@ pub fn run() {
 
             #[cfg(target_os = "windows")]
             let main_window = window.clone();
+            let files_app = window.clone();
             window.on_window_event(move |event| match event {
                 tauri::WindowEvent::Focused(focused) => {
                     if !*focused {
                         crate::capture::stop();
+                        commands::forget_files(files_app.app_handle());
                     }
                     #[cfg(target_os = "windows")]
                     if !*focused {
