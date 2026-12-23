@@ -1120,8 +1120,17 @@ pub async fn start_bg_capture(app: AppHandle) -> Result<(), String> {
     restart_capture_for_window(&app).await
 }
 
+/// The page lost the focus, or wants to `restart` a capture that hangs. A
+/// request that arrives after the window was summoned again is out of date: it
+/// would stop the new capture, and the glass would stay flat.
 #[tauri::command]
-pub async fn stop_bg_capture() -> Result<(), String> {
+pub async fn stop_bg_capture(app: AppHandle, restart: Option<bool>) -> Result<(), String> {
+    let in_use = app.get_webview_window("main").is_some_and(|window| {
+        window.is_visible().unwrap_or(false) && window.is_focused().unwrap_or(false)
+    });
+    if in_use && restart != Some(true) {
+        return Ok(());
+    }
     tokio::task::spawn_blocking(|| {
         crate::capture::stop();
     })

@@ -410,6 +410,39 @@ test("an app list refresh while hidden waits for the next summon", async (t) => 
   assert.equal((await calls("search_apps")).length, 2);
 });
 
+test("typing right after summoning keeps every letter", async (t) => {
+  const { page, input } = await launcher(t);
+  await input.fill("old");
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await page.keyboard.type("w");
+  await page.clock.runFor(500);
+  await page.keyboard.type("x");
+  assert.equal(await input.inputValue(), "wx");
+  // Settings that were left open keep the keyboard.
+  await page.locator("#settings-toggle").click();
+  await page.clock.runFor(500);
+  await page.locator("#custom-dirs-input").focus();
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await page.clock.runFor(500);
+  assert.equal(await page.evaluate(() => document.activeElement.id), "custom-dirs-input");
+});
+
+test("a click into the PDF is no blur; leaving the launcher from there hides it", async (t) => {
+  const { page, calls } = await launcher(t);
+  await page.clock.runFor(1000);
+  await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+  await page.clock.runFor(500);
+  assert.deepEqual(await calls("stop_bg_capture"), []);
+  assert.deepEqual(await calls("hide"), []);
+  await page.evaluate(() => {
+    document.hasFocus = () => false;
+    listeners["tauri://blur"]({});
+  });
+  await page.clock.runFor(500);
+  assert.equal((await calls("stop_bg_capture")).length, 1);
+  assert.equal((await calls("hide")).length, 1);
+});
+
 test("a late icon replaces the placeholder in a kept row and on the home page", async (t) => {
   const { page, input } = await launcher(t);
   const placeholder = (selector) => page.locator(selector).and(page.locator('[data-kind="app"]'));
