@@ -166,6 +166,7 @@ const HINTS = {
   up: [["↑↓", "选择"], ["Enter", "返回"], ["Shift+Enter", "打开此文件夹"]],
   folder: [["Enter", "打开"], ["Esc", "隐藏"]],
   web: [["↑↓", "选择"], ["Enter", "搜索"], ["Esc", "隐藏"]],
+  address: [["↑↓", "选择"], ["Enter", "打开"], ["Esc", "隐藏"]],
   sys: [["↑↓", "选择"], ["Enter", "执行"], ["Esc", "隐藏"]],
   empty: [["Esc", "隐藏"]],
 };
@@ -178,6 +179,7 @@ export function updateHints() {
     ? "home"
     : selected?.data?.name === ".." ? "up"
     : selected?.type === "app" && !fileOf(selected) ? "store"
+    : selected?.address ? "address"
     : selected?.type ?? "empty";
   if (kind === shownHints || !footerHints) return;
   shownHints = kind;
@@ -296,6 +298,7 @@ function webPage(url) {
     subtitle: "在浏览器中打开",
     icon: iconRef("web"),
     badge: "网址",
+    address: true, // Opened, not searched for.
     data: /^https?:/i.test(url) ? url : `https://${url}`,
   };
 }
@@ -338,13 +341,15 @@ async function loadFiles(search) {
     if (activeSearch !== search) return;
     console.warn("[FromZero] File search failed:", error);
     if (command === "list_directory") {
+      // Not the query: that can be in quotes or start with a variable.
+      const path = args.path + args.searchTerm;
       state.filteredItems = [{
         type: "folder",
-        title: `打开文件夹“${query}”`,
+        title: `打开文件夹“${path}”`,
         subtitle: String(error),
         icon: iconRef("folder"),
         badge: "错误",
-        data: query,
+        data: path,
       }];
       search.done = true;
       renderResults({ reveal: true });
@@ -670,6 +675,13 @@ function setText(element, text) {
 
 const ACTIONS = { dir: "进入", web: "搜索", sys: "执行" };
 
+function actionOf(item) {
+  if (item.confirmed) return "确认";
+  if (item.address) return "打开";
+  if (item.data?.name === "..") return "返回";
+  return ACTIONS[item.type] ?? "打开";
+}
+
 function fillRow(row, item, index) {
   const selected = index === state.selectedIndex;
   row.classList.toggle("selected", selected);
@@ -686,10 +698,7 @@ function fillRow(row, item, index) {
   setText(info.children[0], item.title);
   setText(info.children[1], item.subtitle);
   setText(trail.children[0], item.badge);
-  setText(
-    trail.children[1],
-    `↵ ${item.confirmed ? "确认" : ACTIONS[item.type] ?? "打开"}`,
-  );
+  setText(trail.children[1], `↵ ${actionOf(item)}`);
 }
 
 // Rows are reused by position. A kept row only has its changed text or icon
@@ -896,8 +905,7 @@ export async function showInExplorer(item) {
       await invoke("show_in_folder", { path: fileOf(item) });
     }
   } catch (error) {
-    if (footerStatus)
-      footerStatus.textContent = `${APP_VERSION} · 打开失败: ${error}`;
+    showProblem(`${APP_VERSION} · 没能打开：${error}`);
   }
 }
 

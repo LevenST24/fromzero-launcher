@@ -175,6 +175,36 @@ test("pasted paths and addresses are understood", async (t) => {
   assert.deepEqual(await titles(), ["在百度搜索“notes.md”"]);
 });
 
+test("an address is opened, not searched for, and its row says so", async (t) => {
+  const { page, input, resolve } = await launcher(t);
+  const shown = async () => [
+    await page.locator(".result-item.selected .result-action").textContent(),
+    (await page.locator("#footer-hints").textContent()).match(/Enter(..)/)[1],
+  ];
+  await input.fill("g cats");
+  assert.deepEqual(await shown(), ["↵ 搜索", "搜索"]);
+  await input.fill("https://example.org/");
+  assert.deepEqual(await shown(), ["↵ 打开", "打开"]);
+  await input.fill("D:\\Foo\\");
+  await page.clock.runFor(180);
+  await resolve([{ name: "..", path: "D:\\", is_dir: true }]);
+  await page.locator(".result-title", { hasText: "返回上级目录" }).waitFor();
+  assert.deepEqual(await shown(), ["↵ 返回", "返回"]);
+});
+
+test("a folder that cannot be listed is opened by its real path", async (t) => {
+  const { page, input, titles, calls } = await launcher(t);
+  await page.evaluate(() => { window.failures = { list_directory: "没有权限" }; });
+  for (const query of ['"C:\\Users\\me\\AppData\\Roaming\\"', "%appdata%"]) {
+    await input.fill(query);
+    await page.clock.runFor(180);
+    await page.locator(".result-title", { hasText: "打开文件夹" }).waitFor();
+    assert.deepEqual(await titles(), ["打开文件夹“C:\\Users\\me\\AppData\\Roaming\\”"], query);
+    await input.press("Enter");
+  }
+  assert.deepEqual((await calls("open_folder")).map((c) => c.path), Array(2).fill("C:\\Users\\me\\AppData\\Roaming\\"));
+});
+
 test("a new query cancels a pending Enter even during debounce", async (t) => {
   const { input, calls, resolve, titles, page } = await launcher(t);
   await input.fill("f old");
@@ -288,6 +318,8 @@ test("directory filtering keeps the drive root and ignores unrelated app refresh
 
 test("Shift+Enter on the parent row opens the folder shown; a failure is told", async (t) => {
   const { page, input, calls, resolve } = await launcher(t);
+  const footer = page.locator("#footer-status");
+  const before = await footer.textContent();
   await input.fill("D:\\Foo\\");
   await page.clock.runFor(180);
   await resolve([{ name: "..", path: "D:\\", is_dir: true }, file("a.txt")]);
@@ -297,7 +329,10 @@ test("Shift+Enter on the parent row opens the folder shown; a failure is told", 
   await page.evaluate(() => { window.failures = { show_in_folder: "文件不存在" }; });
   await input.press("ArrowDown");
   await input.press("Shift+Enter");
-  await page.locator("#footer-status", { hasText: "打开失败: 文件不存在" }).waitFor();
+  await footer.filter({ hasText: "没能打开：文件不存在" }).waitFor();
+  // Until the user goes on, like any other failure.
+  await input.fill("w");
+  assert.equal(await footer.textContent(), before);
 });
 
 test("a screen reader is not made to read every file it passes", async (t) => {
