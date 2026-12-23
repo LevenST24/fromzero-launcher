@@ -538,6 +538,46 @@ test("a found installer runs only after a second Enter, asked again after hiding
   assert.equal((await calls("hide")).length, 2);
 });
 
+test("summoned again while Windows still asks about a program, Enter works", async (t) => {
+  const { input, page, calls, resolve } = await launcher(t);
+  await page.evaluate(() => { window.answers = [new Promise(() => {})]; });
+  await input.fill("f setup");
+  await page.clock.runFor(180);
+  await resolve([file("setup.exe")]);
+  await input.press("Enter");
+  // A second Enter does not open it twice.
+  await input.press("Enter");
+  assert.equal((await calls("open_file")).length, 1);
+  await page.evaluate(() => {
+    document.hasFocus = () => false;
+    window.dispatchEvent(new Event("blur"));
+    delete document.hasFocus;
+    window.dispatchEvent(new Event("focus"));
+  });
+  await input.fill("wx");
+  await input.press("Enter");
+  assert.deepEqual((await calls("launch_app")).map((c) => c.path), ["微信.lnk"]);
+});
+
+test("hiding stops the reading of deeper folders; the next summon goes on", async (t) => {
+  const { input, page, calls, resolve, titles } = await launcher(t);
+  await input.fill("f report");
+  await page.clock.runFor(180);
+  await resolve({ files: [file("report.txt")], complete: false });
+  await page.waitForFunction(() => pending.length === 1);
+  await input.press("Escape");
+  assert.equal((await calls("cancel_file_search")).length, 1);
+  // The list stays, and what a cancelled search still answers is not shown.
+  assert.deepEqual(await titles(), ["report.txt"]);
+  await resolve({ files: [], complete: true });
+  assert.deepEqual(await titles(), ["report.txt"]);
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await page.waitForFunction(() => pending.length === 1);
+  assert.equal((await calls("search_files")).length, 3);
+  await resolve([file("report.txt"), file("report 2.txt")]);
+  assert.deepEqual(await titles(), ["report.txt", "report 2.txt"]);
+});
+
 test("a second query can finish before a cancelled disk request", async (t) => {
   const { input, page, titles, resolve } = await launcher(t);
   await input.fill("f old");
