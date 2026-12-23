@@ -252,12 +252,13 @@ fn refresh_apps(app: AppHandle, menu: Option<Arc<[AppItem]>>, quiet: bool, libra
                 }
             },
         };
-        if libraries {
-            indexer::scan_libraries(&app, &mut apps);
-        } else {
+        let previous = {
             let index = state.apps.lock().unwrap_or_else(|e| e.into_inner());
-            let previous = Arc::clone(&index.items);
-            drop(index);
+            Arc::clone(&index.items)
+        };
+        if libraries {
+            indexer::scan_libraries(&app, &mut apps, &previous);
+        } else {
             indexer::keep_libraries(&mut apps, &previous);
         }
         // Publishing takes the lock that searches wait for.

@@ -762,6 +762,20 @@ impl<'a> ScanState<'a> {
         }
     }
 
+    /// Adds what was found to the Start Menu's `apps`. A disk that was too busy
+    /// or too full to be read in time has not lost its programs: then those
+    /// found before stay too, as far as they still exist.
+    fn add_to(self, apps: &mut Vec<AppItem>, previous: &[AppItem]) {
+        let cut_short = self.out_of_budget();
+        apps.extend(self.apps);
+        if cut_short {
+            eprintln!("[FromZero] Drive scan cut short, keeping the programs found before");
+            let there = |app: &&AppItem| Path::new(&app.path).exists();
+            let previous: Vec<_> = previous.iter().filter(there).cloned().collect();
+            keep_libraries(apps, &previous);
+        }
+    }
+
     /// Walk each user-configured library path — a supplement to the auto scan
     /// (e.g. a folder on the system drive, or a non-standard location).
     fn scan_dirs(&mut self, dirs: &[String]) {
@@ -783,8 +797,9 @@ impl<'a> ScanState<'a> {
     }
 }
 
-/// Append portable applications to an already resolved Start Menu.
-pub fn scan_libraries(app_handle: &AppHandle, apps: &mut Vec<AppItem>) {
+/// Append portable applications to an already resolved Start Menu. `previous` is
+/// the whole list so far.
+pub fn scan_libraries(app_handle: &AppHandle, apps: &mut Vec<AppItem>, previous: &[AppItem]) {
     let Ok(cache_dir) = app_handle.path().app_cache_dir() else {
         return;
     };
@@ -803,7 +818,7 @@ pub fn scan_libraries(app_handle: &AppHandle, apps: &mut Vec<AppItem>) {
         state.scan_dirs(&settings.custom_app_dirs);
     }
 
-    apps.extend(state.apps);
+    state.add_to(apps, previous);
 }
 
 struct IconExtractionItem {
@@ -1037,6 +1052,33 @@ mod tests {
         keep_libraries(&mut apps, &previous);
         let paths: Vec<_> = apps.iter().map(|a| a.path.as_str()).collect();
         assert_eq!(paths, ["q.lnk", "D:\\P\\p.exe"]);
+    }
+
+    #[test]
+    fn a_drive_scan_that_ran_out_of_time_loses_no_programs() {
+        let dir = std::env::temp_dir().join(format!("fz-cut-{}", std::process::id()));
+        let program = |name: &str| {
+            let exe = dir.join(name).join("app.exe");
+            fs::create_dir_all(exe.parent().unwrap()).unwrap();
+            fs::write(&exe, b"x").unwrap();
+            let path = exe.to_string_lossy().into_owned();
+            make_app_item(name.into(), path.clone(), path, Path::new(""))
+        };
+        let previous = [program("Riddle"), program("Gone"), program("Tool")];
+        fs::remove_dir_all(dir.join("Gone")).unwrap();
+        let names = |in_time: bool| {
+            let mut state = ScanState::new(Path::new(""), HashSet::new());
+            state.detect(&dir.join("Riddle"), 0, &dir);
+            if !in_time {
+                state.deadline = std::time::Instant::now();
+            }
+            let mut apps = Vec::new();
+            state.add_to(&mut apps, &previous);
+            apps.into_iter().map(|a| a.name).collect::<Vec<_>>()
+        };
+        assert_eq!(names(true), ["Riddle"]);
+        assert_eq!(names(false), ["Riddle", "Tool"]);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The names found below a folder `name` that holds `files`.
