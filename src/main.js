@@ -265,6 +265,7 @@ async function loadApps() {
     console.error("[FromZero] Scan error:", error);
     state.appsLoaded = true;
     renderRecentApps();
+    refreshAppSearch();
     if (footerStatus)
       footerStatus.textContent = `${APP_VERSION} · 应用列表加载失败，请退出后重新打开`;
   }

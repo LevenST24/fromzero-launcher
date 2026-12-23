@@ -261,6 +261,7 @@ export function cancelSearch() {
 // stops (no disk scan while hidden) and focus reruns it. System commands are
 // never marked done: a half-confirmed shutdown must not survive hiding.
 export function suspendSearch() {
+  if (activeSearch) activeSearch.keys = {}; // An Enter still waiting is off.
   const asked = state.filteredItems.some((item) => item.confirmed);
   if (!activeSearch?.done || asked) return cancelSearch();
   // The rows stay, only the reading of folders stops until then.
@@ -282,12 +283,16 @@ export function resumeSearch() {
   }
 }
 
+let appsArrived;
+const appsKnown = new Promise((resolve) => { appsArrived = resolve; });
+
 export function refreshAppSearch() {
+  appsArrived();
   if (!activeSearch?.includeApps || activeSearch.userSelected || state.isComposing) {
     return;
   }
   // While hidden, drop the outdated list instead; focus reruns the query.
-  if (document.hasFocus()) handleSearch();
+  if (document.hasFocus()) handleSearch({ keys: activeSearch.keys });
   else cancelSearch();
 }
 
@@ -494,24 +499,37 @@ function scheduleFiles(search, command, args, defer) {
 }
 
 // Enter on an app never waits for disk. With no visible target, flush the
-// debounce or join the existing request. Never act on a replacement query.
+// debounce or join the existing request. Never act on a replacement query:
+// `keys` is the same object only while the user has neither typed nor left.
 export async function prepareSelection(key) {
   const search = activeSearch;
   if (!search) return false;
+  const { keys } = search;
+  const blind = key === "Enter" && !state.filteredItems.length;
   await search.ready;
-  if (search !== activeSearch) return false;
-  const beyondApps = key === "ArrowDown" &&
-    state.selectedIndex === state.filteredItems.length - 1;
-  if (search.runFiles && (!state.filteredItems.length || beyondApps)) {
-    // A following Enter must respect the preceding arrow key, even if the
-    // destination row is still loading.
-    search.navigation = search.runFiles();
+  if (search === activeSearch) {
+    const beyondApps = key === "ArrowDown" &&
+      state.selectedIndex === state.filteredItems.length - 1;
+    if (search.runFiles && (!state.filteredItems.length || beyondApps)) {
+      // A following Enter must respect the preceding arrow key, even if the
+      // destination row is still loading.
+      search.navigation = search.runFiles();
+    }
+    if (search.navigation) await search.navigation;
+    // Right after the first start the apps are not known yet. An Enter pressed
+    // before there was a row to see means the app, not a search on the web.
+    if (blind && search.includeApps && !state.appsLoaded && state.filteredItems[0]?.type !== "app") {
+      await appsKnown;
+      if (search.userSelected) return false;
+    }
   }
-  if (search.navigation) await search.navigation;
-  return search === activeSearch && search.query === searchInput.value;
+  if (activeSearch?.keys !== keys) return false;
+  // A new app list came meanwhile, and the same query was asked again.
+  if (search !== activeSearch) return prepareSelection(key);
+  return search.query === searchInput.value;
 }
 
-export function handleSearch({ deferFiles = false } = {}) {
+export function handleSearch({ deferFiles = false, keys = {} } = {}) {
   if (!searchInput) return;
   const query = searchInput.value;
   // Some IMEs emit both compositionend and a final input for the same text.
@@ -538,7 +556,7 @@ export function handleSearch({ deferFiles = false } = {}) {
   // The old rows stay until the new results patch them in place, so typing
   // neither blanks the list nor replays its entrance animation. They are
   // inert meanwhile: filteredItems is empty.
-  const search = { query };
+  const search = { query, keys }; // `keys`: see prepareSelection
   activeSearch = search;
   search.ready = startSearch(search, deferFiles);
   return search.ready;

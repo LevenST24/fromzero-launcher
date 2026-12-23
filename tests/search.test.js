@@ -776,6 +776,57 @@ test("the home page says that apps are still loading, not that there are none", 
   await page.locator(".recent-empty").filter({ hasText: "无可用应用" }).waitFor();
 });
 
+test("Enter before the first app list waits for the app instead of searching the web", async (t) => {
+  const { page, input, calls, resolve } = await launcher(t, { delayScan: true });
+  const enter = async () => {
+    await input.fill("slow");
+    await input.press("Enter");
+    await resolve([]); // No app is known yet,
+    await page.waitForFunction(() => pending.length === 1);
+    await resolve([]); // and no file has the name.
+    await page.locator(".result-title", { hasText: "在百度搜索" }).waitFor();
+  };
+  // Left and opened again, the launcher no longer acts on it.
+  await enter();
+  await input.press("Escape");
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await input.fill("");
+  await page.evaluate(() => { pending.length = 0; });
+  await enter();
+  assert.deepEqual(await calls("open_search"), []);
+  await page.evaluate(() => finishScan([]));
+  await page.waitForFunction(() => pending.length === 1);
+  await resolve([{ name: "Slow", path: "Slow.lnk", target: "Slow.exe" }]);
+  await page.waitForFunction(() => calls.some((c) => c.cmd === "launch_app"));
+  assert.deepEqual((await calls("launch_app")).map((c) => c.path), ["Slow.lnk"]);
+  assert.deepEqual(await calls("open_search"), []);
+});
+
+test("Enter is not lost when a new app list arrives while it waits", async (t) => {
+  const { page, input, calls, resolve } = await launcher(t);
+  const enter = async () => {
+    await input.fill("slow");
+    await input.press("Enter");
+    await resolve([]);
+    await page.waitForFunction(() => pending.length === 1);
+    await page.evaluate(() => listeners["apps-updated"]({ payload: [] }));
+    await page.waitForFunction(() => pending.length === 2);
+  };
+  // Typing on still takes it back.
+  await enter();
+  await input.fill("wx");
+  await resolve([]);
+  await resolve([{ name: "Slow", path: "Slow.lnk", target: "Slow.exe" }]);
+  await page.clock.runFor(100);
+  assert.deepEqual(await calls("launch_app"), []);
+
+  await enter();
+  await resolve([]); // The file search of the first try.
+  await resolve([{ name: "Slow", path: "Slow.lnk", target: "Slow.exe" }]);
+  await page.waitForFunction(() => calls.some((c) => c.cmd === "launch_app"));
+  assert.deepEqual((await calls("launch_app")).map((c) => c.path), ["Slow.lnk"]);
+});
+
 test("clear the search while files are loading without restoring results", async (t) => {
   const { input, page, calls, resolve, titles } = await launcher(t);
   await input.fill("wx");
