@@ -148,10 +148,23 @@ function syncSlidersToConfig(config) {
   }
 }
 
+// The app colour chosen in Windows' settings.
+const systemLight = window.matchMedia("(prefers-color-scheme: light)");
+let currentTheme = "dark";
+
 export function applyTheme(theme) {
-  document.documentElement.setAttribute("data-theme", theme);
+  currentTheme = theme;
+  const system = systemLight.matches ? "light" : "dark";
+  document.documentElement.setAttribute(
+    "data-theme",
+    theme === "system" ? system : theme,
+  );
   requestGlassRedraw();
 }
+
+systemLight.addEventListener("change", () => {
+  if (currentTheme === "system") applyTheme(currentTheme);
+});
 
 function switchTab(tab) {
   const tabs = [

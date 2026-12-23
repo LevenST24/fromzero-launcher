@@ -287,10 +287,13 @@ pub fn run() {
             {
                 remove_dwm_border(&window);
                 exclude_from_capture(&window);
-                let params = native_glass::GlassParams::from_settings(
-                    &settings.glass_settings,
-                    &settings.theme,
-                );
+                // The first glass; the page keeps it in step from then on.
+                let theme = match settings.theme.as_str() {
+                    "system" if matches!(window.theme(), Ok(tauri::Theme::Light)) => "light",
+                    theme => theme,
+                };
+                let params =
+                    native_glass::GlassParams::from_settings(&settings.glass_settings, theme);
                 match native_glass::init(&window, params) {
                     Ok(()) => eprintln!("[FromZero] ✓ Native glass layer attached"),
                     Err(e) => {
