@@ -432,7 +432,7 @@ pub async fn open_folder(path: String) -> Result<(), String> {
     tokio::task::spawn_blocking(move || {
         let path_buf = path_buf
             .canonicalize()
-            .map_err(|e| format!("路径解析失败: {}", e))?;
+            .map_err(|e| crate::preview::read_error(&e, "没有这个文件夹"))?;
         if !is_safe_path(&path_buf) {
             return Err("安全限制: 路径解析后指向网络、共享或设备路径。".to_string());
         }
@@ -1022,12 +1022,12 @@ fn list_directory_sync(
     // Canonicalize to resolve .. and symlinks for security
     let dir_path = dir_path
         .canonicalize()
-        .map_err(|e| format!("路径解析失败: {}", e))?;
+        .map_err(|e| crate::preview::read_error(&e, "没有这个文件夹"))?;
     if !is_safe_path(&dir_path) {
         return Err("安全限制: 路径解析后指向网络、共享或设备路径。".to_string());
     }
     if !dir_path.is_dir() {
-        return Err(format!("不是目录: {}", path));
+        return Err("这不是文件夹".to_string());
     }
 
     let mut items: Vec<FileItem> = Vec::new();
@@ -1045,8 +1045,8 @@ fn list_directory_sync(
             });
         }
     }
-    let entries =
-        std::fs::read_dir(&dir_path).map_err(|e| format!("无法读取目录 {}: {}", path, e))?;
+    let entries = std::fs::read_dir(&dir_path)
+        .map_err(|e| crate::preview::read_error(&e, "没有这个文件夹"))?;
     let search_lower = search_term.to_lowercase();
     // Keep only the first page, even in directories with thousands of entries.
     // Position is the stable tie-breaker for names differing only in case.
@@ -1329,7 +1329,7 @@ pub async fn open_file(app: AppHandle, path: String, confirmed: bool) -> Result<
         }
         let file_path = file_path
             .canonicalize()
-            .map_err(|e| format!("路径解析失败: {}", e))?;
+            .map_err(|e| crate::preview::read_error(&e, crate::preview::GONE))?;
         if !is_safe_path(&file_path) {
             return Err("安全限制: 路径解析后指向网络、共享或设备路径。".to_string());
         }

@@ -419,9 +419,9 @@ async function showPreview(item) {
     applyPreview(preview);
   } catch (e) {
     if (requestId !== previewRequestId) return;
-    previewMeta.textContent = "预览失败";
+    previewMeta.textContent = "";
     clearChildren(previewContent);
-    appendPreviewEmpty(previewContent, "无法加载预览");
+    appendPreviewEmpty(previewContent, typeof e === "string" ? e : "无法加载预览");
     activePreviewPath = null;
   }
 }

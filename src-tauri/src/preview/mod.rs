@@ -236,6 +236,19 @@ fn extract_or_err(
     }
 }
 
+/// A result can be older than the file.
+pub const GONE: &str = "文件不在了，可能已移走或删除";
+
+/// Why a file or folder cannot be read, for the user; `missing` if it does
+/// not exist.
+pub fn read_error(e: &std::io::Error, missing: &str) -> String {
+    match e.kind() {
+        std::io::ErrorKind::NotFound => missing.to_string(),
+        std::io::ErrorKind::PermissionDenied => "没有权限查看".to_string(),
+        _ => format!("读取失败：{e}"),
+    }
+}
+
 /// Classify and render a single path. Caller must already enforce path safety.
 pub fn build_preview(
     path: &Path,
@@ -330,9 +343,7 @@ pub fn resolve_preview_path(raw: &str, is_safe: &dyn Fn(&Path) -> bool) -> Resul
     if !is_safe(&path) {
         return Err("安全限制: 不允许访问网络或共享(UNC)路径。".to_string());
     }
-    let path = path
-        .canonicalize()
-        .map_err(|e| format!("路径解析失败: {}", e))?;
+    let path = path.canonicalize().map_err(|e| read_error(&e, GONE))?;
     if !is_safe(&path) {
         return Err("安全限制: 路径解析后指向网络、共享或设备路径。".to_string());
     }
@@ -377,6 +388,13 @@ pub fn allow_media(scope: &tauri::scope::fs::Scope, path: &Path, preview: &FileP
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_that_is_gone_is_called_gone() {
+        let gone = std::env::temp_dir().join("fz-never-existed.txt");
+        let error = resolve_preview_path(gone.to_str().unwrap(), &|_| true).unwrap_err();
+        assert_eq!(error, GONE);
+    }
 
     #[test]
     fn text_encodings() {
