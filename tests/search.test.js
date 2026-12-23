@@ -192,6 +192,43 @@ test("an app named like a search prefix comes before the web and file results", 
   assert.equal(await input.getAttribute("aria-activedescendant"), "result-option-0");
 });
 
+test("system commands are found by what people call them", async (t) => {
+  const { page, input, titles, calls } = await launcher(t);
+  for (const [query, title] of [
+    ["> 关机", "关闭计算机"],
+    [">锁屏", "锁定屏幕"],
+    ["> 睡眠", "休眠系统"],
+    ["> reb", "重启计算机"],
+  ]) {
+    await input.fill(query);
+    assert.deepEqual(await titles(), [title], query);
+  }
+  // Without the ">" the whole word is needed.
+  await input.fill("sleep");
+  assert.equal(await page.locator(".result-item", { hasText: "休眠系统" }).count(), 0);
+  await input.fill("关机");
+  assert.deepEqual(await titles(), ["关闭计算机"]);
+  await input.press("Enter");
+  assert.deepEqual(await titles(), ["确认关闭计算机？"]);
+  // Files that arrive later leave the question alone, and it does not survive
+  // hiding.
+  await page.clock.runFor(180);
+  await page.evaluate(() => pending.at(-1)([]));
+  await page.locator(".result-item").nth(1).waitFor();
+  assert.equal((await titles())[0], "确认关闭计算机？");
+  await page.evaluate(() => {
+    document.hasFocus = () => false;
+    window.dispatchEvent(new Event("blur"));
+    document.hasFocus = () => true;
+    window.dispatchEvent(new Event("focus"));
+  });
+  await page.locator(".result-title", { hasText: /^关闭计算机$/ }).waitFor();
+  assert.equal((await calls("execute_sys_command")).length, 0);
+  await input.press("Enter");
+  await input.press("Enter");
+  assert.deepEqual(await calls("execute_sys_command"), [{ cmd: "execute_sys_command", command: "shutdown" }]);
+});
+
 test("directory filtering keeps the drive root and ignores unrelated app refreshes", async (t) => {
   const { page, input, calls, resolve } = await launcher(t);
   await input.fill("C:/doc");
