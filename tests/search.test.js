@@ -868,6 +868,7 @@ test("recorded hotkeys have the names Windows registers", async (t) => {
   assert.equal(await record({ key: "@", code: "Digit2", ctrlKey: true, shiftKey: true }), "Ctrl+Shift+2");
   assert.equal(await record({ key: "?", code: "Slash", shiftKey: true, ...alt }), "Alt+Shift+/");
   assert.equal(await record({ key: "+", code: "NumpadAdd", ...alt }), "Alt+NumAdd");
+  assert.equal(await record({ key: "z", code: "KeyZ", metaKey: true, ...alt }), "Alt+Win+Z");
   assert.equal(await record({ key: "Process", code: "KeyQ", ...alt }), "Alt+Q");
   assert.equal(await record({ key: "a", code: "KeyQ", ...alt }), "Alt+A");
   assert.equal(await record({ key: " ", code: "Space", ...alt }), "Alt+Space");

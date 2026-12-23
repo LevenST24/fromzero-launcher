@@ -324,12 +324,14 @@ fn save_settings_win_atomic(
 
     let ok = unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_REPLACE_EXISTING) };
     if ok == 0 {
-        return Err(format!(
-            "Failed to atomically replace settings file: Windows OS Error {}",
-            std::io::Error::last_os_error()
-        ));
+        return Err(not_written(std::io::Error::last_os_error()));
     }
     Ok(())
+}
+
+/// For the user: the settings window shows it.
+fn not_written(e: std::io::Error) -> String {
+    format!("设置文件无法写入（{e}）")
 }
 
 pub fn save_settings(app_handle: &AppHandle, settings: &Settings) -> Result<(), String> {
@@ -351,12 +353,9 @@ pub fn save_settings(app_handle: &AppHandle, settings: &Settings) -> Result<(), 
 
         // Write temporary file and sync to disk
         {
-            let mut file = File::create(&tmp_path)
-                .map_err(|e| format!("Failed to create temporary settings file: {}", e))?;
-            file.write_all(content.as_bytes())
-                .map_err(|e| format!("Failed to write temporary settings file: {}", e))?;
-            file.sync_all()
-                .map_err(|e| format!("Failed to sync temporary settings file: {}", e))?;
+            let mut file = File::create(&tmp_path).map_err(not_written)?;
+            file.write_all(content.as_bytes()).map_err(not_written)?;
+            file.sync_all().map_err(not_written)?;
         }
 
         // Perform atomic replacement: MoveFileExW on Windows (NTFS single-step transaction),
@@ -368,8 +367,7 @@ pub fn save_settings(app_handle: &AppHandle, settings: &Settings) -> Result<(), 
             }
             #[cfg(not(target_os = "windows"))]
             {
-                fs::rename(&tmp_path, &path)
-                    .map_err(|e| format!("Failed to replace settings file: {}", e))
+                fs::rename(&tmp_path, &path).map_err(not_written)
             }
         };
 
@@ -423,7 +421,7 @@ pub fn apply_autostart_setting(app_handle: &tauri::AppHandle, enabled: bool) -> 
         if let Err(e) = autostart_manager.disable() {
             let err_msg = e.to_string();
             if !err_msg.contains("os error 2") && !err_msg.contains("找不到指定的文件") {
-                return Err(format!("Failed to disable autostart: {}", e));
+                return Err(err_msg);
             }
         }
     }

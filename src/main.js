@@ -164,7 +164,7 @@ async function registerTauriListeners() {
         `[FromZero] Received background apps update: ${newApps.length} apps`,
       );
       setApps(newApps);
-      showAppStatus(`已更新 ${state.appItems.length} 个应用`);
+      showAppStatus(`应用列表已更新，共 ${state.appItems.length} 个`);
     }),
     listen("icon-ready", (event) => {
       const appPath = event.payload;
@@ -203,7 +203,7 @@ async function registerTauriListeners() {
 
 async function loadApps() {
   if (footerStatus)
-    footerStatus.textContent = `${APP_VERSION} · 正在扫描开始菜单...`;
+    footerStatus.textContent = `${APP_VERSION} · 正在加载应用…`;
   try {
     const previous = state.appItems;
     const apps = await invoke("scan_apps");
@@ -368,6 +368,6 @@ window.addEventListener("DOMContentLoaded", async () => {
   } catch (error) {
     console.error("[FromZero] Initialization error:", error);
     if (footerStatus)
-      footerStatus.textContent = `${APP_VERSION} · 初始化失败，请重试`;
+      footerStatus.textContent = `${APP_VERSION} · 启动出错，请退出后重新打开`;
   }
 });

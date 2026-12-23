@@ -36,6 +36,10 @@ import {
 let backupGlassSettings = null;
 let currentShortcut = "Ctrl+Alt+Space";
 let peekTimer = null;
+
+// Tauri's name for the Windows key is not the one on the keyboard.
+const shownKeys = (shortcut) => shortcut?.replace("Super+", "Win+");
+
 let isRecording = false;
 
 // Single source of truth for all glass/layout sliders
@@ -236,7 +240,7 @@ export function openSettings() {
   }
   if (themeSelect) themeSelect.value = state.settings.theme || "dark";
   currentShortcut = state.settings.shortcut || "Ctrl+Alt+Space";
-  if (shortcutDisplay) shortcutDisplay.textContent = currentShortcut;
+  if (shortcutDisplay) shortcutDisplay.textContent = shownKeys(currentShortcut);
   if (autostartToggle)
     autostartToggle.checked = state.settings.autostart || false;
   fillCustomDirsInput();
@@ -283,7 +287,7 @@ export async function refreshShortcutNotice() {
   } catch (e) {
     console.warn("[FromZero] Could not read the shortcut status:", e);
   }
-  const { wanted, active } = status;
+  const [wanted, active] = [status.wanted, status.active].map(shownKeys);
   if (!wanted || wanted === active) state.shortcutNotice = "";
   else if (active) state.shortcutNotice = `${wanted} 被占用，请用 ${active}`;
   else state.shortcutNotice = `${wanted} 被占用，请换一个`;
@@ -295,7 +299,7 @@ export async function refreshShortcutNotice() {
 
 function resetToDefaults() {
   currentShortcut = "Ctrl+Alt+Space";
-  if (shortcutDisplay) shortcutDisplay.textContent = currentShortcut;
+  if (shortcutDisplay) shortcutDisplay.textContent = shownKeys(currentShortcut);
   if (themeSelect) themeSelect.value = "dark";
   applyTheme("dark");
   if (autostartToggle) autostartToggle.checked = false;
@@ -341,9 +345,7 @@ async function saveSettingsConfig() {
     }
   } catch (error) {
     console.error("[FromZero] Save settings error:", error);
-    if (footerStatus)
-      footerStatus.textContent = `${APP_VERSION} · 保存设置失败: ${error}`;
-    showSettingsError(`保存失败：${error}`);
+    showSettingsError(`保存失败：${shownKeys(String(error))}`);
   }
 }
 
@@ -364,7 +366,7 @@ function toggleRecordingShortcut() {
       recordBtn.classList.remove("recording");
     }
     // Takes away the message about a key that cannot be used.
-    if (shortcutDisplay) shortcutDisplay.textContent = currentShortcut;
+    if (shortcutDisplay) shortcutDisplay.textContent = shownKeys(currentShortcut);
   }
 }
 
@@ -426,7 +428,7 @@ function recordShortcut(e) {
 // Sync the General-tab widgets to freshly-loaded settings (called once at init)
 export function syncGeneralSettingsUI() {
   if (shortcutDisplay)
-    shortcutDisplay.textContent = state.settings.shortcut || "Ctrl+Alt+Space";
+    shortcutDisplay.textContent = shownKeys(state.settings.shortcut || "Ctrl+Alt+Space");
   if (themeSelect) themeSelect.value = state.settings.theme || "dark";
   if (autostartToggle)
     autostartToggle.checked = state.settings.autostart || false;
@@ -507,7 +509,7 @@ export function initSettingsUI() {
     e.stopPropagation();
     if (e.key === "Escape") {
       currentShortcut = state.settings.shortcut || "Ctrl+Alt+Space";
-      if (shortcutDisplay) shortcutDisplay.textContent = currentShortcut;
+      if (shortcutDisplay) shortcutDisplay.textContent = shownKeys(currentShortcut);
       toggleRecordingShortcut();
       return;
     }
