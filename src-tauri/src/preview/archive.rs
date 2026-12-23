@@ -440,7 +440,7 @@ fn scan_tar<R: Read>(mut tar: R, skip: impl Fn(&mut R, u64, Instant) -> bool) ->
 }
 
 /// The header's own checksum: the sum of its bytes, its place taken as blanks.
-fn is_tar_header(header: &[u8; 512]) -> bool {
+pub fn is_tar_header(header: &[u8; 512]) -> bool {
     let sum = |bytes: &[u8]| bytes.iter().map(|&b| u64::from(b)).sum::<u64>();
     let total = sum(&header[..148]) + 8 * u64::from(b' ') + sum(&header[156..]);
     header[0] != 0 && tar_number(&header[148..156]) == total

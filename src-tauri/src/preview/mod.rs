@@ -39,6 +39,9 @@ enum PreviewKind {
     ArchiveTar,
     ArchiveGzip,
     ArchiveRar,
+    /// A web page or the like that is called .xls or .doc.
+    ExportedSheet,
+    ExportedDocument,
     Binary,
 }
 
@@ -52,6 +55,8 @@ const MAX_PDF: u64 = 40 * 1024 * 1024;
 const TEXT_BYTES: u64 = 48 * 1024;
 const TEXT_LINES: usize = 40;
 const FOLDER_ITEMS: usize = 20;
+/// How rich text begins. Its source tells nobody anything.
+const RTF: &str = "{\\rtf";
 
 fn ok(file_type: &str, content: String, size: u64, modified: u64) -> FilePreview {
     FilePreview {
@@ -112,13 +117,61 @@ fn kind_label(kind: PreviewKind) -> &'static str {
         PreviewKind::Audio => "audio",
         PreviewKind::Video => "video",
         PreviewKind::Text => "text",
-        PreviewKind::OfficePptx | PreviewKind::OfficeDocx | PreviewKind::OfficeXlsx => "office",
+        PreviewKind::OfficePptx
+        | PreviewKind::OfficeDocx
+        | PreviewKind::OfficeXlsx
+        | PreviewKind::ExportedSheet
+        | PreviewKind::ExportedDocument => "office",
         PreviewKind::Archive7z
         | PreviewKind::ArchiveZip
         | PreviewKind::ArchiveTar
         | PreviewKind::ArchiveGzip
         | PreviewKind::ArchiveRar => "archive",
         PreviewKind::Binary => "binary",
+    }
+}
+
+/// What the file really is, by its first bytes. People rename documents and
+/// archives, and web systems call what they export .xls whatever it is.
+fn real_kind(path: &Path, ext: &str) -> PreviewKind {
+    let named = classify(ext);
+    let kind = match ext {
+        "doc" => PreviewKind::OfficeDocx,
+        "xls" => PreviewKind::OfficeXlsx,
+        "ppt" => PreviewKind::OfficePptx,
+        _ => named,
+    };
+    let label = kind_label(kind);
+    if !["office", "archive"].contains(&label) {
+        return named;
+    }
+    let mut start = Vec::new();
+    let file = std::fs::File::open(path);
+    if file
+        .and_then(|f| f.take(1024).read_to_end(&mut start))
+        .is_err()
+    {
+        // The preview will say why.
+        return named;
+    }
+    let is_tar = |start: &[u8]| start.first_chunk().is_some_and(archive::is_tar_header);
+    match start.as_slice() {
+        [b'P', b'K', 3, 4, ..] if label == "office" => office::kind_of_package(path, kind),
+        [b'P', b'K', 3 | 5, 4 | 6, ..] => PreviewKind::ArchiveZip,
+        [b'R', b'a', b'r', b'!', 0x1A, 7, ..] => PreviewKind::ArchiveRar,
+        [b'7', b'z', 0xBC, 0xAF, 0x27, 0x1C, ..] => PreviewKind::Archive7z,
+        [0x1F, 0x8B, ..] => PreviewKind::ArchiveGzip,
+        start if is_tar(start) => PreviewKind::ArchiveTar,
+        start if start.starts_with(office::OLD_OFFICE) => named,
+        start if label == "office" => {
+            let text = decode_text(start, start.len() == 1024).unwrap_or_default();
+            match kind {
+                _ if !looks_like_text(&text) || text.starts_with(RTF) => named,
+                PreviewKind::OfficeXlsx => PreviewKind::ExportedSheet,
+                _ => PreviewKind::ExportedDocument,
+            }
+        }
+        _ => named,
     }
 }
 
@@ -353,8 +406,14 @@ pub fn build_preview(
         .extension()
         .map(|e| e.to_string_lossy().to_lowercase())
         .unwrap_or_default();
-    let kind = classify(&ext);
+    let kind = real_kind(path, &ext);
     let label = kind_label(kind);
+    // Such as a download that was only begun. A player or the picture would
+    // only say that it cannot be loaded. The size of a file that another program
+    // keeps to itself is not known, only that it cannot be opened.
+    if size == 0 && !["text", "binary"].contains(&label) && std::fs::File::open(path).is_ok() {
+        return Ok(ok("binary", "文件是空的".to_string(), size, modified));
+    }
 
     let preview = match kind {
         PreviewKind::Image => ok(label, asset_or_too_large(size, MAX_IMAGE), size, modified),
@@ -398,11 +457,18 @@ pub fn build_preview(
             size,
             modified,
         ),
+        PreviewKind::ExportedSheet | PreviewKind::ExportedDocument => {
+            let sheet = kind == PreviewKind::ExportedSheet;
+            match office::preview_export(path, sheet) {
+                Some(content) => ok(label, content, size, modified),
+                None => preview_text_file(path, size, modified),
+            }
+        }
         PreviewKind::Binary => {
             // Subtitles, lyrics, source code, a LICENSE…: far more kinds of
             // text files exist than `classify` can list.
             let preview = preview_text_file(path, size, modified);
-            if ext != "rtf" && looks_like_text(&preview.content) {
+            if looks_like_text(&preview.content) && !preview.content.starts_with(RTF) {
                 preview
             } else {
                 ok(label, String::new(), size, modified)
@@ -581,6 +647,65 @@ mod tests {
         assert_eq!(preview("c.dat", b"ab\xFF\xFF\x80c"), nothing);
         assert_eq!(preview("empty", b""), nothing);
         assert_eq!(preview("a.rtf", b"{\\rtf1 x}"), nothing);
+    }
+
+    #[test]
+    fn files_with_the_wrong_name_are_shown_as_what_they_are() {
+        use std::io::Write;
+        let package = |entry: &str, content: &str| {
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            let options = zip::write::SimpleFileOptions::default();
+            zip.start_file(entry, options).unwrap();
+            zip.write_all(content.as_bytes()).unwrap();
+            zip.finish().unwrap().into_inner()
+        };
+        let word = package("word/document.xml", "<w:p><w:t>合同</w:t></w:p>");
+        let sheet = "<sheetData><row><c><v>7</v></c></row></sheetData>";
+        let sheet = package("xl/worksheets/sheet1.xml", sheet);
+        let zip = package("a.txt", "a");
+        let page = "<html><table><tr><td>姓名</td><td>工资</td></tr></table></html>".as_bytes();
+        let preview = |name: &str, bytes: &[u8]| {
+            let path = std::env::temp_dir().join(format!("fz-{}-wrong-{name}", std::process::id()));
+            std::fs::write(&path, bytes).unwrap();
+            let preview = build_preview(&path, &|_| false).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            (preview.file_type, preview.content)
+        };
+        for (name, bytes, kind, content) in [
+            ("a.doc", &word[..], "office", "📝 Word 文档\n\n合同"),
+            ("a.docx", &sheet, "office", "📊 Excel 工作表预览\n\n7"),
+            ("a.xls", &sheet, "office", "📊 Excel 工作表预览\n\n7"),
+            ("b.xls", page, "office", "📊 Excel 工作表预览\n\n姓名\t工资"),
+            (
+                "b.xlsx",
+                page,
+                "office",
+                "📊 Excel 工作表预览\n\n姓名\t工资",
+            ),
+            ("b.doc", page, "office", "📝 Word 文档\n\n姓名\t工资"),
+            (
+                "c.xls",
+                b"a\tb\n1\t2",
+                "office",
+                "📊 Excel 工作表预览\n\na\tb\n1\t2",
+            ),
+            ("d.xls", b"a,b\n1,2", "text", "a,b\n1,2"),
+            ("d.xlsx", b"a,b\n1,2", "text", "a,b\n1,2"),
+            ("e.doc", b"{\\rtf1 x}", "binary", ""),
+            ("f.xls", b"\xD0\xCF\x11\xE0 old", "binary", ""),
+            ("g.zip", b"", "binary", "文件是空的"),
+            ("g.jpg", b"", "binary", "文件是空的"),
+        ] {
+            let found = preview(name, bytes);
+            assert_eq!(found, (kind.to_string(), content.to_string()), "{name}");
+        }
+        for name in ["a.rar", "a.7z", "a.tar", "a.gz"] {
+            let (kind, content) = preview(name, &zip);
+            assert_eq!(kind, "archive");
+            assert!(content.contains("📄 a.txt"), "{name}: {content}");
+        }
+        let (_, content) = preview("a.zip", b"Rar!\x1a\x07\x00");
+        assert!(content.contains("RAR"), "{content}");
     }
 
     #[test]
