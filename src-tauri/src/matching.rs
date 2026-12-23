@@ -214,6 +214,55 @@ impl AppKeys {
     }
 }
 
+/// Whether `word` could be typed somewhere in a file's name, which is in
+/// lowercase. A yes still has to be checked, a no is final: `units` and `typed`
+/// take over ten times as long, and a full drive has very many Chinese names.
+fn may_be_typed(word: &[char], name: &str) -> bool {
+    // Bit n stands for "the first n letters are used up".
+    let word = &word[..word.len().min(63)];
+    let whole = 1u64 << word.len();
+    let next = |used: u64, letters: &[char]| {
+        let fits = word.iter().enumerate();
+        let fits = fits.filter(|&(n, c)| used >> n & 1 != 0 && letters.contains(c));
+        fits.fold(0, |next, (n, _)| next | 2 << n)
+    };
+    // After the unit before; within this one, after all its letters so far; and
+    // after any number of them.
+    let (mut before, mut within, mut any) = (0, 0, 0);
+    let mut last = ' ';
+    for c in name.chars() {
+        let same_word = c.is_ascii_alphanumeric()
+            && last.is_ascii_alphanumeric()
+            && c.is_ascii_digit() == last.is_ascii_digit();
+        if !same_word {
+            if last.is_ascii_alphanumeric() || last.to_pinyin().is_some() {
+                before = any;
+            }
+            // Every unit can be the first one.
+            (within, any) = (before | 1, 0);
+        }
+        last = c;
+        if c.is_ascii() {
+            within = next(within, &[c]);
+            any |= within;
+        }
+        for reading in c.to_pinyin_multi().into_iter().flatten() {
+            let mut used = within;
+            for letter in reading.plain().chars() {
+                used = match letter {
+                    'ü' => next(used, &['v', 'u']),
+                    _ => next(used, &[letter]),
+                };
+                any |= used;
+            }
+        }
+        if any & whole != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 /// The unit at which the first query word starts, if every word can be
 /// typed in order. Only a space in the query may skip units ("visual code").
 fn typed(units: &[Unit], words: &[Vec<char>], readings: usize) -> Option<usize> {
@@ -284,6 +333,9 @@ impl FileQuery {
         if !stem.chars().any(|c| c.to_pinyin().is_some()) {
             return None;
         }
+        if !letters.words.iter().all(|word| may_be_typed(word, stem)) {
+            return None;
+        }
         let units = units(stem);
         let first = typed(&units, &letters.words, usize::MAX)?;
         Some(if first == 0 { 5 } else { 6 })
@@ -307,6 +359,50 @@ mod tests {
         assert_eq!(score("助手", "微信助手"), 70);
         assert_eq!(score("notepad++", "Notepad++"), 100);
         assert_eq!(score("xyz", "微信"), 0);
+    }
+
+    #[test]
+    fn a_name_is_only_ruled_out_if_it_cannot_be_typed() {
+        // Numbers that look random, the same each time.
+        let mut seed = 1u64;
+        let mut below = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 33) as usize % n
+        };
+        let parts: Vec<char> = "微旅略女乐重行银〇虐é한жー２０09abuvwx-_. ("
+            .chars()
+            .collect();
+        let mut fitting = 0;
+        for _ in 0..40_000 {
+            let name: String = (0..1 + below(7))
+                .map(|_| match below(5) {
+                    0 => char::from_u32(0x4e00 + below(0x5000) as u32).unwrap(),
+                    _ => parts[below(parts.len())],
+                })
+                .collect();
+            // Typed from the spellings of some neighbours.
+            let units = units(&name);
+            let from = below(units.len().max(1));
+            let mut word = Vec::new();
+            for unit in units.iter().skip(from).take(1 + below(3)) {
+                let spelling = &unit.spellings[below(unit.spellings.len())];
+                word.extend(&spelling[..1 + below(spelling.len())]);
+            }
+            word.retain(char::is_ascii_alphanumeric);
+            if below(8) == 0 {
+                word.push('u');
+            }
+            if !word.is_empty() && typed(&units, &[word.clone()], usize::MAX).is_some() {
+                fitting += 1;
+                assert!(may_be_typed(&word, &name), "{word:?} {name}");
+            }
+        }
+        assert!(fitting > 10_000, "{fitting}");
+        let word: Vec<char> = "bg".chars().collect();
+        assert!(!may_be_typed(&word, "实验报表.docx"));
+        // Longer than any name.
+        assert!(!may_be_typed(&['a'; 200], "啊"));
+        assert!(may_be_typed(&['a'; 200], &"啊".repeat(200)));
     }
 
     #[test]
