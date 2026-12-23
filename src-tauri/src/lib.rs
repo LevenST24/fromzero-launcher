@@ -19,25 +19,37 @@ mod walk;
 
 use crate::commands::AppState;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Manager, WebviewWindow};
 
-fn should_toggle_from_tray_event(event: &TrayIconEvent) -> bool {
-    match event {
-        // DoubleClick is Windows-only; prefer it to avoid duplicate Click events on that platform.
-        TrayIconEvent::DoubleClick {
-            button: MouseButton::Left,
-            ..
-        } => true,
-        TrayIconEvent::Click {
-            button: MouseButton::Left,
-            button_state: MouseButtonState::Up,
-            ..
-        } => !cfg!(target_os = "windows"),
-        _ => false,
+/// What a left click on the tray icon does. A click takes the focus from the
+/// launcher, which then puts itself away: that click was meant to close it.
+#[derive(Default)]
+struct TrayClicks {
+    focus_lost: Option<Instant>,
+    double: bool,
+}
+
+impl TrayClicks {
+    /// Whether to show the launcher (true) or put it away.
+    fn released(&mut self, focused: bool) -> bool {
+        // Windows reports a double click as click, double click, click.
+        if std::mem::take(&mut self.double) {
+            return true;
+        }
+        let just_open = self
+            .focus_lost
+            .is_some_and(|at| at.elapsed() < Duration::from_millis(500));
+        !(focused || just_open)
     }
 }
+
+static TRAY_CLICKS: Mutex<TrayClicks> = Mutex::new(TrayClicks {
+    focus_lost: None,
+    double: false,
+});
 
 fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let handle = app.handle();
@@ -70,22 +82,44 @@ fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
-            if !should_toggle_from_tray_event(&event) {
+            let Some(window) = tray.app_handle().get_webview_window("main") else {
                 return;
-            }
-
-            let app = tray.app_handle();
-            if let Some(window) = app.get_webview_window("main") {
-                if let Ok(visible) = window.is_visible() {
-                    if visible {
-                        let _ = window.hide();
-                    } else {
+            };
+            let Ok(mut clicks) = TRAY_CLICKS.lock() else {
+                return;
+            };
+            match event {
+                TrayIconEvent::DoubleClick {
+                    button: MouseButton::Left,
+                    ..
+                } => clicks.double = true,
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                } => {
+                    let show = clicks.released(window.is_focused().unwrap_or(false));
+                    drop(clicks);
+                    if show {
                         crate::commands::show_and_focus_window(&window);
+                    } else {
+                        let _ = window.hide();
                     }
                 }
+                _ => {}
             }
         })
         .build(app)?;
+
+    if let Some(window) = app.get_webview_window("main") {
+        window.on_window_event(|event| {
+            if let tauri::WindowEvent::Focused(false) = event {
+                if let Ok(mut clicks) = TRAY_CLICKS.lock() {
+                    clicks.focus_lost = Some(Instant::now());
+                }
+            }
+        });
+    }
 
     // Store tray icon in managed state to extend its lifetime and prevent garbage collection drop
     if let Ok(mut tray_guard) = state.tray.lock() {
@@ -402,5 +436,27 @@ fn exclude_from_capture(window: &WebviewWindow) {
         if result == 0 {
             eprintln!("[FromZero] Warning: SetWindowDisplayAffinity failed");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_click_on_the_tray_icon_opens_or_closes() {
+        let mut clicks = TrayClicks::default();
+        assert!(clicks.released(false));
+        assert!(!clicks.released(true));
+        // The click itself took the focus away.
+        clicks.focus_lost = Some(Instant::now());
+        assert!(!clicks.released(false));
+        clicks.focus_lost = Instant::now().checked_sub(Duration::from_secs(1));
+        assert!(clicks.released(false));
+        // Two clicks at once open it too, though the first already did.
+        clicks.double = true;
+        clicks.focus_lost = Some(Instant::now());
+        assert!(clicks.released(false));
+        assert!(!clicks.double);
     }
 }
