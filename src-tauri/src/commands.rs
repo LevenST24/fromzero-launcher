@@ -4,6 +4,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 /// Publish names and their search keys together on every index refresh.
@@ -875,18 +876,14 @@ pub async fn search_files(
             search_roots.extend(drives.into_iter().map(Into::into));
         }
 
-        let mut results = Vec::new();
+        let mut found = FoundFiles::default();
         for root in &search_roots {
             if token.cancelled() {
                 return Ok(Vec::new());
             }
-            search_recursive(root, &query_lower, &mut results, 3, &token);
-            if results.len() >= MAX_FILE_RESULTS {
-                break;
-            }
+            search_recursive(root, &query_lower, &mut found, 3, &token);
         }
-        results.sort_by_cached_key(|item| (!item.is_dir, item.name.to_lowercase()));
-        Ok(results)
+        Ok(found.best(&query_lower))
     })
     .await
     .map_err(|e| format!("Search thread failed: {}", e))?
@@ -910,21 +907,70 @@ fn user_folders(app: &AppHandle) -> Vec<std::path::PathBuf> {
 
 const MAX_FILE_RESULTS: usize = 30;
 
+/// What a search has come across. It goes on past a full page, because the
+/// folder read last may hold the best match, but not for long.
+#[derive(Default)]
+struct FoundFiles {
+    items: Vec<FileItem>,
+    page_full: Option<Instant>,
+}
+
+impl FoundFiles {
+    fn push(&mut self, item: FileItem) {
+        self.items.push(item);
+        if self.items.len() == MAX_FILE_RESULTS {
+            self.page_full = Some(Instant::now());
+        }
+    }
+
+    fn enough(&self) -> bool {
+        const MOST: usize = 500;
+        const EXTRA_TIME: Duration = Duration::from_millis(300);
+        self.items.len() >= MOST || self.page_full.is_some_and(|at| at.elapsed() > EXTRA_TIME)
+    }
+
+    /// The page to show: the exact name, then names that start with the
+    /// query, then those with a word that does, then the rest.
+    fn best(self, query: &str) -> Vec<FileItem> {
+        let rank = |item: &FileItem| {
+            let name = item.name.to_lowercase();
+            let stem = name.strip_suffix(&format!(".{}", item.extension));
+            let rank = if name == query || stem == Some(query) {
+                0
+            } else if name.starts_with(query) {
+                1
+            } else if name.match_indices(query).any(|(at, _)| {
+                let before = name[..at].chars().next_back();
+                before.is_some_and(|c| !c.is_ascii_alphanumeric())
+            }) {
+                2
+            } else {
+                3
+            };
+            (rank, !item.is_dir, name)
+        };
+        let mut items = self.items;
+        items.sort_by_cached_key(rank);
+        items.truncate(MAX_FILE_RESULTS);
+        items
+    }
+}
+
 fn search_recursive(
     dir: &std::path::Path,
     query: &str,
-    results: &mut Vec<FileItem>,
+    found: &mut FoundFiles,
     depth_left: usize,
     token: &SearchToken,
 ) {
-    if token.cancelled() || results.len() >= MAX_FILE_RESULTS {
+    if token.cancelled() || found.enough() {
         return;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
-        if token.cancelled() || results.len() >= MAX_FILE_RESULTS {
+        if token.cancelled() || found.enough() {
             return;
         }
         let Some((name, metadata)) = visible_entry(&entry) else {
@@ -937,11 +983,11 @@ fn search_recursive(
         if metadata.is_dir() && depth_left > 0 {
             let path = entry.path();
             if matched {
-                results.push(file_item_from_meta(name, path.clone(), &metadata));
+                found.push(file_item_from_meta(name, path.clone(), &metadata));
             }
-            search_recursive(&path, query, results, depth_left - 1, token);
+            search_recursive(&path, query, found, depth_left - 1, token);
         } else if matched {
-            results.push(file_item_from_meta(name, entry.path(), &metadata));
+            found.push(file_item_from_meta(name, entry.path(), &metadata));
         }
     }
 }
@@ -1312,19 +1358,19 @@ mod tests {
         epoch.fetch_add(1, Ordering::Relaxed);
         let current = SearchToken::new(&epoch);
         std::fs::write(dir.0.join("当前.TXT"), b"a").unwrap();
-        let mut results = Vec::new();
+        let mut results = FoundFiles::default();
         search_recursive(&dir.0, "当前", &mut results, 3, &old);
-        assert!(results.is_empty());
+        assert!(results.items.is_empty());
         assert!(list_directory_sync(dir.0.to_str().unwrap(), "", &old)
             .unwrap()
             .is_empty());
         search_recursive(&dir.0, "当前", &mut results, 3, &current);
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].name, "当前.TXT");
+        assert_eq!(results.items.len(), 1);
+        assert_eq!(results.items[0].name, "当前.TXT");
     }
 
     #[test]
-    fn recursive_search_respects_depth_exclusions_and_result_cap() {
+    fn recursive_search_respects_depth_and_exclusions() {
         let dir = TestDir::new("recursive");
         for folder in [
             "a/b/c",
@@ -1339,16 +1385,40 @@ mod tests {
             std::fs::write(nested.join("Match.txt"), b"x").unwrap();
         }
         let token = SearchToken::new(&Arc::default());
-        let mut results = Vec::new();
+        let mut results = FoundFiles::default();
         search_recursive(&dir.0, "match", &mut results, 3, &token);
-        assert_eq!(results.len(), 1);
-        assert!(Path::new(&results[0].path).ends_with("a/b/c/Match.txt"));
+        assert_eq!(results.items.len(), 1);
+        assert!(Path::new(&results.items[0].path).ends_with("a/b/c/Match.txt"));
+    }
+
+    #[test]
+    fn the_best_file_names_come_first_wherever_they_are() {
+        let dir = TestDir::new("rank");
+        let nested = dir.0.join("a/b");
+        std::fs::create_dir_all(&nested).unwrap();
         for i in 0..45 {
-            std::fs::write(dir.0.join(format!("Entry{i}.txt")), b"").unwrap();
+            std::fs::write(dir.0.join(format!("old_xreport{i}.txt")), b"").unwrap();
         }
-        results.clear();
-        search_recursive(&dir.0, "entry", &mut results, 3, &token);
-        assert_eq!(results.len(), MAX_FILE_RESULTS);
+        for name in ["Report.docx", "report 2025.pdf", "my report.txt"] {
+            std::fs::write(nested.join(name), b"").unwrap();
+        }
+        std::fs::create_dir(nested.join("reports")).unwrap();
+        let mut found = FoundFiles::default();
+        let token = SearchToken::new(&Arc::default());
+        search_recursive(&dir.0, "report", &mut found, 3, &token);
+        let best = found.best("report");
+        assert_eq!(best.len(), MAX_FILE_RESULTS);
+        let names: Vec<_> = best.iter().take(5).map(|item| item.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Report.docx",
+                "reports",
+                "report 2025.pdf",
+                "my report.txt",
+                "old_xreport0.txt"
+            ]
+        );
     }
 
     #[cfg(target_os = "windows")]
@@ -1373,10 +1443,10 @@ mod tests {
         let preview =
             crate::preview::build_preview(&dir.0, &|entry| visible_entry(entry).is_none()).unwrap();
         assert!(preview.content.lines().any(|line| line.ends_with(" link")));
-        let mut results = Vec::new();
+        let mut results = FoundFiles::default();
         search_recursive(&dir.0, "match", &mut results, 3, &token);
-        assert_eq!(results.len(), 1);
-        assert!(Path::new(&results[0].path).ends_with("real/Match.txt"));
+        assert_eq!(results.items.len(), 1);
+        assert!(Path::new(&results.items[0].path).ends_with("real/Match.txt"));
     }
 
     #[test]
