@@ -183,7 +183,14 @@ pub fn update_settings(
     if let Some(file) = settings::load_intact(&app_handle) {
         settings.keep_from_file(file);
     }
-    settings::save_settings(&app_handle, &settings)?;
+    if let Err(e) = settings::save_settings(&app_handle, &settings) {
+        // The window goes on showing the old ones, so they stay in use.
+        let _ = bind_shortcut(&app_handle, &old_settings.shortcut);
+        if old_settings.autostart != settings.autostart {
+            let _ = settings::apply_autostart_setting(&app_handle, old_settings.autostart);
+        }
+        return Err(e);
+    }
 
     if old_settings.custom_app_dirs != settings.custom_app_dirs {
         refresh_apps(app_handle, None, false, true);
