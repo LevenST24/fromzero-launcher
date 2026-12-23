@@ -15,7 +15,7 @@ after(async () => browser?.close());
 
 // Serve the actual UI without a network server. All OS actions and disk reads
 // are intercepted so these tests never launch an app or inspect user files.
-async function launcher(t, { delayScan = false } = {}) {
+async function launcher(t, { delayScan = false, shortcut = {}, status = "已成功加载" } = {}) {
   const page = await browser.newPage({ viewport: { width: 640, height: 450 } });
   page.setDefaultTimeout(5000);
   const errors = [];
@@ -33,7 +33,8 @@ async function launcher(t, { delayScan = false } = {}) {
   });
   await page.clock.install({ time: new Date("2025-01-01T00:00:00Z") });
   await page.clock.pauseAt(new Date("2025-01-01T00:01:00Z"));
-  await page.addInitScript((delayScan) => {
+  await page.addInitScript(([delayScan, shortcut]) => {
+    window.shortcut = shortcut;
     window.calls = [];
     window.pending = [];
     window.listeners = {};
@@ -42,6 +43,7 @@ async function launcher(t, { delayScan = false } = {}) {
     const invoke = async (cmd, args) => {
       calls.push({ cmd, ...args });
       if (cmd === "get_settings") return { web_engines: { g: "https://example.org/?q={}" } };
+      if (cmd === "shortcut_status") return window.shortcut;
       if (cmd === "glass_backend") return "native";
       if (cmd === "scan_apps") {
         return delayScan ? new Promise((resolve) => { window.finishScan = resolve; }) : [];
@@ -71,12 +73,12 @@ async function launcher(t, { delayScan = false } = {}) {
       window: { getCurrentWindow: () => ({ hide: () => invoke("hide") }) },
       event: { listen: async (name, cb) => { listeners[name] = cb; } },
     };
-  }, delayScan);
+  }, [delayScan, shortcut]);
   await page.goto("https://launcher.test/index.html");
   if (delayScan) {
     await page.waitForFunction(() => typeof window.finishScan === "function");
   } else {
-    await page.locator("#footer-status").filter({ hasText: "已成功加载" }).waitFor({ state: "attached" });
+    await page.locator("#footer-status").filter({ hasText: status }).waitFor({ state: "attached" });
   }
   return {
     page,
@@ -513,4 +515,24 @@ test("dragging a slider leaves only its own row over the launcher", async (t) =>
   assert.equal(await page.locator(".peek .peeking #slider-search-height").count(), 1);
   await page.clock.runFor(1000);
   assert.equal(await page.locator(".peek").count(), 0);
+});
+
+test("a taken hotkey is named in the footer and in settings until it works", async (t) => {
+  const wanted = "Ctrl+Alt+Space";
+  const { page } = await launcher(t, {
+    shortcut: { wanted, active: "Ctrl+Shift+Space" },
+    status: "Ctrl+Alt+Space 被占用，请用 Ctrl+Shift+Space",
+  });
+  assert.equal(await page.locator("#footer-status").evaluate((el) => el.scrollWidth <= el.clientWidth), true);
+  // An app refresh does not replace it with the app count.
+  await appList(page, 2);
+  assert.match(await page.locator("#footer-status").textContent(), /被占用/);
+  await page.locator("#settings-toggle").click();
+  assert.equal(await page.locator("#shortcut-notice").isVisible(), true);
+  assert.equal(await page.locator("#shortcut-display").textContent(), wanted);
+  await page.evaluate((wanted) => { window.shortcut = { wanted, active: wanted }; }, wanted);
+  await page.locator("#settings-save").click();
+  await page.locator("#footer-status").filter({ hasText: "设置已保存" }).waitFor({ state: "attached" });
+  await page.locator("#settings-toggle").click();
+  assert.equal(await page.locator("#shortcut-notice").isVisible(), false);
 });

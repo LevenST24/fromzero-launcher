@@ -11,6 +11,8 @@ export const state = {
   filteredItems: [],
   selectedIndex: 0,
   settings: {},
+  // Which hotkey works while another program holds the chosen one; else "".
+  shortcutNotice: "",
 
   // IME Composition state tracking
   isComposing: false,

@@ -58,6 +58,7 @@ pub struct AppState {
     pub refresh_lock: Mutex<()>,
     pub search_epoch: Arc<AtomicU64>,
     pub settings_lock: Mutex<()>,
+    pub shortcut: Mutex<ShortcutStatus>,
     pub tray: Mutex<Option<tauri::tray::TrayIcon>>,
 }
 
@@ -125,28 +126,8 @@ pub fn update_settings(
         let _ = settings::apply_autostart_setting(&app_handle, settings.autostart);
     }
 
-    // Only re-register the global hotkey if it actually changed
-    // Register first, so if it fails, settings are not saved to disk
-    if old_settings.shortcut != settings.shortcut {
-        if let Err(e) = register_shortcut_internal(&app_handle, &settings.shortcut) {
-            // Registration failed and the old binding was already released inside
-            // register_shortcut_internal. Roll back to the previous shortcut so the
-            // actually-bound hotkey stays consistent with the (unchanged) saved
-            // config, instead of leaving the app with no working hotkey.
-            if let Err(re) = register_shortcut_internal(&app_handle, &old_settings.shortcut) {
-                eprintln!(
-                    "[FromZero] ✗ Failed to restore previous shortcut '{}': {}",
-                    old_settings.shortcut, re
-                );
-            } else {
-                eprintln!(
-                    "[FromZero] ↻ Restored previous shortcut '{}' after failed change",
-                    old_settings.shortcut
-                );
-            }
-            return Err(e);
-        }
-    }
+    // Register first, so if it fails, settings are not saved to disk.
+    bind_shortcut(&app_handle, &settings.shortcut)?;
 
     // Compare and update capture FPS
     let mut settings = settings;
@@ -544,10 +525,93 @@ fn toggle_window_visibility(window: &tauri::WebviewWindow) {
     }
 }
 
-pub fn register_shortcut_internal(
-    app_handle: &AppHandle,
-    shortcut_str: &str,
-) -> Result<(), String> {
+/// The hotkey the user chose and the one that works right now. They differ
+/// while another program holds the chosen one.
+#[derive(Default, Clone, Debug, PartialEq, serde::Serialize)]
+pub struct ShortcutStatus {
+    pub wanted: String,
+    pub active: Option<String>,
+}
+
+const FALLBACK_SHORTCUT: &str = "Ctrl+Shift+Space";
+
+#[tauri::command]
+pub fn shortcut_status(state: State<'_, AppState>) -> ShortcutStatus {
+    let status = state.shortcut.lock().unwrap_or_else(|e| e.into_inner());
+    status.clone()
+}
+
+impl ShortcutStatus {
+    /// What to do about a hotkey that does not work, for the tray icon.
+    pub fn tray_tooltip(&self) -> String {
+        let hint = match &self.active {
+            Some(active) if *active == self.wanted => "双击呼出，右键菜单".to_string(),
+            Some(active) => format!("{} 被占用，用 {active} 呼出", self.wanted),
+            None => format!("{} 被占用，双击呼出", self.wanted),
+        };
+        format!("FromZero Launcher — {hint}")
+    }
+
+    /// Switch to `new`. If `register` (which releases the previous binding)
+    /// refuses it, keep a working hotkey: the one bound until now, or else the
+    /// fallback. That is an error only if the user just picked `new`; a saved
+    /// choice that is taken for now stays the choice.
+    fn switch_to(
+        &self,
+        new: &str,
+        mut register: impl FnMut(&str) -> Result<(), String>,
+    ) -> (Self, Result<(), String>) {
+        let status = |wanted: &str, active: Option<&str>| Self {
+            wanted: wanted.to_string(),
+            active: active.map(str::to_string),
+        };
+        if self.active.as_deref() == Some(new) {
+            return (status(new, Some(new)), Ok(()));
+        }
+        let Err(error) = register(new) else {
+            return (status(new, Some(new)), Ok(()));
+        };
+        let active = [self.active.as_deref(), Some(FALLBACK_SHORTCUT)]
+            .into_iter()
+            .flatten()
+            .find(|shortcut| register(shortcut).is_ok());
+        if self.wanted == new {
+            (status(new, active), Ok(()))
+        } else {
+            (status(&self.wanted, active), Err(error))
+        }
+    }
+}
+
+/// Bind the saved shortcut at start. While another program holds it the
+/// fallback works instead; the setting stays, so the next start tries again.
+pub fn bind_saved_shortcut(app: &AppHandle, saved: &str) {
+    let state = app.state::<AppState>();
+    let mut status = state.shortcut.lock().unwrap_or_else(|e| e.into_inner());
+    status.wanted = saved.to_string();
+    drop(status);
+    let _ = bind_shortcut(app, saved);
+}
+
+fn bind_shortcut(app: &AppHandle, shortcut: &str) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let mut status = state.shortcut.lock().unwrap_or_else(|e| e.into_inner());
+    let (new, result) = status.switch_to(shortcut, |s| register_shortcut_internal(app, s));
+    if new != *status {
+        if let Some(tray) = state
+            .tray
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            let _ = tray.set_tooltip(Some(new.tray_tooltip()));
+        }
+        *status = new;
+    }
+    result
+}
+
+fn register_shortcut_internal(app_handle: &AppHandle, shortcut_str: &str) -> Result<(), String> {
     use std::str::FromStr;
     use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
 
@@ -1172,6 +1236,63 @@ mod tests {
             r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy1"
         )));
         assert!(!is_safe_path(Path::new(r"\\?\Volume{abc}\file.txt")));
+    }
+
+    /// Registers `new` with `status` while other programs hold `taken`.
+    fn switch(status: &ShortcutStatus, new: &str, taken: &[&str]) -> (ShortcutStatus, bool) {
+        let (status, result) = status.switch_to(new, |s| {
+            (!taken.contains(&s)).then_some(()).ok_or("taken".into())
+        });
+        (status, result.is_ok())
+    }
+
+    fn shortcut(wanted: &str, active: Option<&str>) -> ShortcutStatus {
+        ShortcutStatus {
+            wanted: wanted.into(),
+            active: active.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn a_taken_shortcut_stays_the_choice_and_the_fallback_works_meanwhile() {
+        let start = shortcut("Alt+Space", None);
+        let (status, ok) = switch(&start, "Alt+Space", &["Alt+Space"]);
+        assert_eq!(status, shortcut("Alt+Space", Some(FALLBACK_SHORTCUT)));
+        assert!(ok);
+        assert_eq!(
+            status.tray_tooltip(),
+            "FromZero Launcher — Alt+Space 被占用，用 Ctrl+Shift+Space 呼出"
+        );
+        // Saving other settings neither fails nor drops the fallback, and
+        // takes the shortcut back once it is free.
+        assert_eq!(
+            switch(&status, "Alt+Space", &["Alt+Space"]),
+            (status.clone(), true)
+        );
+        let free = shortcut("Alt+Space", Some("Alt+Space"));
+        assert_eq!(switch(&status, "Alt+Space", &[]), (free, true));
+        // Nothing is free.
+        let none = shortcut("Alt+Space", None);
+        assert_eq!(
+            switch(&start, "Alt+Space", &["Alt+Space", FALLBACK_SHORTCUT]),
+            (none, true)
+        );
+    }
+
+    #[test]
+    fn a_newly_picked_shortcut_that_is_taken_leaves_the_old_one_working() {
+        let old = shortcut("Alt+Space", Some("Alt+Space"));
+        assert_eq!(switch(&old, "Ctrl+Q", &["Ctrl+Q"]), (old.clone(), false));
+        let picked = shortcut("Ctrl+Q", Some("Ctrl+Q"));
+        assert_eq!(switch(&old, "Ctrl+Q", &[]), (picked, true));
+        // Also when the old one is taken and the fallback stands in for it.
+        let taken = shortcut("Alt+Space", Some(FALLBACK_SHORTCUT));
+        assert_eq!(
+            switch(&taken, "Ctrl+Q", &["Ctrl+Q", "Alt+Space"]),
+            (taken.clone(), false)
+        );
+        let fallback = shortcut(FALLBACK_SHORTCUT, Some(FALLBACK_SHORTCUT));
+        assert_eq!(switch(&taken, FALLBACK_SHORTCUT, &[]), (fallback, true));
     }
 
     #[test]
