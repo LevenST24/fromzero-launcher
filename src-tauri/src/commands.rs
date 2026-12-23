@@ -660,36 +660,41 @@ fn clean_path_str(path: String) -> String {
 }
 
 /// Read each entry once, before building paths or formatting result metadata.
+/// None for what Explorer does not show either.
 fn visible_entry(entry: &std::fs::DirEntry) -> Option<(String, std::fs::Metadata)> {
+    visible_or_typed(entry, "")
+}
+
+/// Also a hidden entry (AppData), once the start of its name is `typed`, in
+/// lowercase.
+fn visible_or_typed(entry: &std::fs::DirEntry, typed: &str) -> Option<(String, std::fs::Metadata)> {
     let name = entry.file_name().to_string_lossy().into_owned();
-    if name.starts_with('$') || IGNORED_DIRS.iter().any(|d| d.eq_ignore_ascii_case(&name)) {
+    if name.starts_with('$') {
         return None;
     }
+    let asked_for = !typed.is_empty() && name.to_lowercase().starts_with(typed);
     let metadata = entry.metadata().ok()?;
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::fs::MetadataExt;
-        // Hidden and system.
-        if metadata.file_attributes() & (0x2 | 0x4) != 0 {
+        const HIDDEN: u32 = 0x2;
+        const SYSTEM: u32 = 0x4;
+        let attributes = metadata.file_attributes();
+        if attributes & SYSTEM != 0 || attributes & HIDDEN != 0 && !asked_for {
             return None;
         }
     }
     #[cfg(not(target_os = "windows"))]
-    if name.starts_with('.') {
+    if name.starts_with('.') && !asked_for {
         return None;
     }
     Some((name, metadata))
 }
 
-/// Links and other reparse points (junctions included). Directory listings and
-/// previews show them; recursion never follows them, so it cannot loop.
+/// Links, junctions included. Directory listings and previews show them;
+/// recursion never follows them, so it cannot loop. Not every reparse point is
+/// a link: the files and folders of OneDrive are reparse points too.
 fn is_link(metadata: &std::fs::Metadata) -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::fs::MetadataExt;
-        metadata.file_type().is_symlink() || metadata.file_attributes() & 0x400 != 0
-    }
-    #[cfg(not(target_os = "windows"))]
     metadata.file_type().is_symlink()
 }
 
@@ -723,7 +728,7 @@ fn file_item_from_meta(
     }
 }
 
-/// Directories to skip during recursive file search
+/// Directories to skip during recursive file search. Browsing shows them.
 const IGNORED_DIRS: &[&str] = &[
     "node_modules",
     ".git",
@@ -829,7 +834,7 @@ fn list_directory_sync(
         if token.cancelled() {
             return Ok(Vec::new());
         }
-        let Some((name, metadata)) = visible_entry(&entry) else {
+        let Some((name, metadata)) = visible_or_typed(&entry, &search_lower) else {
             continue;
         };
         let lower = name.to_lowercase();
@@ -851,6 +856,7 @@ fn list_directory_sync(
 
 #[tauri::command]
 pub async fn search_files(
+    app: AppHandle,
     query: String,
     is_inline: Option<bool>,
     state: State<'_, AppState>,
@@ -863,18 +869,10 @@ pub async fn search_files(
             return Ok(Vec::new());
         }
 
-        let user_profile =
-            std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\Users\\Default".to_string());
-
-        let mut search_roots = vec![
-            format!("{}\\Desktop", user_profile),
-            format!("{}\\Documents", user_profile),
-            format!("{}\\Downloads", user_profile),
-            format!("{}\\Pictures", user_profile),
-        ];
-
+        let mut search_roots = user_folders(&app);
         if !is_inline {
-            search_roots.extend(indexer::secondary_drives(true));
+            let drives = indexer::secondary_drives(true);
+            search_roots.extend(drives.into_iter().map(Into::into));
         }
 
         let mut results = Vec::new();
@@ -882,13 +880,7 @@ pub async fn search_files(
             if token.cancelled() {
                 return Ok(Vec::new());
             }
-            search_recursive(
-                std::path::Path::new(root),
-                &query_lower,
-                &mut results,
-                3,
-                &token,
-            );
+            search_recursive(root, &query_lower, &mut results, 3, &token);
             if results.len() >= MAX_FILE_RESULTS {
                 break;
             }
@@ -898,6 +890,22 @@ pub async fn search_files(
     })
     .await
     .map_err(|e| format!("Search thread failed: {}", e))?
+}
+
+/// Desktop, Documents, Downloads and Pictures, where Windows has them now:
+/// OneDrive's backup and the user can move them.
+fn user_folders(app: &AppHandle) -> Vec<std::path::PathBuf> {
+    let paths = app.path();
+    [
+        paths.desktop_dir(),
+        paths.document_dir(),
+        paths.download_dir(),
+        paths.picture_dir(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|folder| is_safe_path(folder))
+    .collect()
 }
 
 const MAX_FILE_RESULTS: usize = 30;
@@ -922,7 +930,7 @@ fn search_recursive(
         let Some((name, metadata)) = visible_entry(&entry) else {
             continue;
         };
-        if is_link(&metadata) {
+        if is_link(&metadata) || IGNORED_DIRS.iter().any(|d| d.eq_ignore_ascii_case(&name)) {
             continue;
         }
         let matched = name.to_lowercase().contains(query);
@@ -1268,13 +1276,29 @@ mod tests {
         let page = list_directory_sync(path, "", &token).unwrap();
         assert_eq!(page.len(), 50);
         assert_eq!(page[0].name, "..");
-        assert_eq!(page[1].name, "zDoc");
-        assert_eq!(page[49].name, "Doc47.TXT");
+        // Search skips it, but it is there.
+        assert_eq!(page[1].name, "node_modules");
+        assert_eq!(page[2].name, "zDoc");
+        assert_eq!(page[49].name, "Doc46.TXT");
         let filtered = list_directory_sync(path, "DOC", &token).unwrap();
         assert_eq!(filtered.len(), 50);
         assert_eq!(filtered[0].name, "zDoc");
         assert_eq!(filtered[49].name, "Doc48.TXT");
         assert_eq!(filtered[49].extension, "txt");
+        std::fs::create_dir(dir.0.join(".hidden")).unwrap();
+        #[cfg(target_os = "windows")]
+        std::process::Command::new("attrib")
+            .arg("+h")
+            .arg(dir.0.join(".hidden"))
+            .status()
+            .unwrap();
+        let names = |term: &str| -> Vec<String> {
+            let items = list_directory_sync(path, term, &token).unwrap();
+            items.into_iter().map(|item| item.name).collect()
+        };
+        assert!(!names("").contains(&".hidden".to_string()));
+        assert!(names("hidden").is_empty());
+        assert_eq!(names(".HID"), [".hidden"]);
         assert!(list_directory_sync(path, "missing", &token)
             .unwrap()
             .is_empty());
@@ -1302,7 +1326,14 @@ mod tests {
     #[test]
     fn recursive_search_respects_depth_exclusions_and_result_cap() {
         let dir = TestDir::new("recursive");
-        for folder in ["a/b/c", "a/b/c/d", "node_modules", ".git", "$private"] {
+        for folder in [
+            "a/b/c",
+            "a/b/c/d",
+            "node_modules",
+            "Build",
+            ".git",
+            "$private",
+        ] {
             let nested = dir.0.join(folder);
             std::fs::create_dir_all(&nested).unwrap();
             std::fs::write(nested.join("Match.txt"), b"x").unwrap();
@@ -1324,7 +1355,6 @@ mod tests {
     #[test]
     fn listings_show_junctions_but_recursion_skips_them() {
         let dir = TestDir::new("junction");
-        // Not "target": that name is skipped like node_modules.
         let target = dir.0.join("real");
         std::fs::create_dir(&target).unwrap();
         std::fs::write(target.join("Match.txt"), b"x").unwrap();
