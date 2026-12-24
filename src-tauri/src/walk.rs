@@ -31,6 +31,8 @@ struct Entry {
 
 struct Folder {
     path: PathBuf,
+    /// The folder itself, if the search starts there: no other one lists it.
+    itself: Option<Entry>,
     entries: Vec<Entry>,
 }
 
@@ -63,6 +65,27 @@ impl Progress {
             (false, true) => Stage::Early,
         }
     }
+}
+
+impl Folder {
+    /// Its own entry comes last.
+    fn entry(&self, i: usize) -> Option<&Entry> {
+        self.entries.get(i).or(self.itself.as_ref())
+    }
+}
+
+/// Under the name that Windows shows: 下载 for "Downloads".
+fn folder_itself(path: &Path) -> Option<Entry> {
+    let name = path.file_name()?.to_string_lossy().into_owned();
+    let metadata = path.metadata().ok()?;
+    #[cfg(target_os = "windows")]
+    let name = crate::shell::ShortcutReader::new()
+        .and_then(|reader| reader.shown_name(path))
+        .unwrap_or(name);
+    Some(Entry {
+        name: name.into(),
+        metadata,
+    })
 }
 
 #[derive(Default)]
@@ -101,6 +124,7 @@ impl Shared {
         // is searched as well: each file is to be found once. Also if a
         // junction leads there.
         let mut started_from = HashSet::new();
+        let mut listed = HashSet::new();
         let mut queue = VecDeque::new();
         for root in roots {
             let real = match root.canonicalize() {
@@ -109,6 +133,7 @@ impl Shared {
             };
             if started_from.insert(key(&real)) {
                 started_from.insert(key(&root));
+                listed.insert(key(&root));
                 queue.push_back((root, 0));
             }
         }
@@ -142,6 +167,9 @@ impl Shared {
                 }
                 if metadata.is_dir() {
                     let path = entry.path();
+                    if listed.contains(&key(&path)) {
+                        continue;
+                    }
                     if !started_from.contains(&key(&path)) {
                         queue.push_back((path, depth + 1));
                     }
@@ -152,7 +180,12 @@ impl Shared {
                 });
             }
             left = left.saturating_sub(entries.len());
-            self.read().folders.push(Arc::new(Folder { path, entries }));
+            let itself = (depth == 0).then(|| folder_itself(&path)).flatten();
+            self.read().folders.push(Arc::new(Folder {
+                path,
+                itself,
+                entries,
+            }));
             self.more.notify_all();
         }
     }
@@ -239,9 +272,19 @@ impl Walk {
                 if cancelled() {
                     return (Vec::new(), Stage::Done);
                 }
-                for (i, entry) in folder.entries.iter().enumerate() {
+                for i in 0..=folder.entries.len() {
+                    let Some(entry) = folder.entry(i) else {
+                        continue;
+                    };
                     let is_dir = entry.metadata.is_dir();
-                    if let Some(rank) = query.rank(&entry.name, is_dir) {
+                    let mut rank = query.rank(&entry.name, is_dir);
+                    if i == folder.entries.len() {
+                        // Its name on the disk is right as well.
+                        let name = folder.path.file_name().unwrap_or_default();
+                        let other = query.rank(&name.to_string_lossy(), is_dir);
+                        rank = rank.into_iter().chain(other).min();
+                    }
+                    if let Some(rank) = rank {
                         let changed = Reverse(entry.metadata.modified().ok());
                         hits.push((rank, !is_dir, changed, entry.name.to_lowercase(), at, i));
                     }
@@ -257,13 +300,17 @@ impl Walk {
             }
         };
         hits.sort_unstable();
-        let found = hits.into_iter().take(most).map(|(.., at, i)| {
-            let entry = &folders[at].entries[i];
-            Found {
+        let found = hits.into_iter().take(most).filter_map(|(.., at, i)| {
+            let folder = &folders[at];
+            let entry = folder.entry(i)?;
+            Some(Found {
                 name: entry.name.to_string(),
-                path: folders[at].path.join(&*entry.name),
+                path: match folder.entries.get(i) {
+                    Some(_) => folder.path.join(&*entry.name),
+                    None => folder.path.clone(),
+                },
                 metadata: entry.metadata.clone(),
-            }
+            })
         });
         (found.collect(), reached)
     }
@@ -353,6 +400,42 @@ mod tests {
     }
 
     #[test]
+    fn the_folders_searched_are_found_by_both_of_their_names() {
+        let tree = Tree::new("own", &["Downloads/a.txt", "Downloads/downloads.txt"]);
+        let downloads = tree.0.join("Downloads");
+        // Once, also if it is on a drive that is searched too.
+        for roots in [
+            vec![downloads.clone()],
+            vec![downloads.clone(), tree.0.clone()],
+        ] {
+            let walk = Walk::start(roots, Duration::from_secs(60));
+            let (found, _) = walk.search("downloads", 30, WHOLE, || false);
+            let paths: Vec<_> = found.iter().map(|file| file.path.as_path()).collect();
+            assert_eq!(paths, [&*downloads, &*downloads.join("downloads.txt")]);
+        }
+
+        // As on a Chinese Windows.
+        let shared = Shared::default();
+        shared.read().folders.push(Arc::new(Folder {
+            itself: Some(Entry {
+                name: "下载".into(),
+                metadata: downloads.metadata().unwrap(),
+            }),
+            path: downloads.clone(),
+            entries: Vec::new(),
+        }));
+        shared.read().progress.done = true;
+        let walk = Walk(Arc::new(shared));
+        for query in ["下载", "xiazai", "xz", "downloads", "down"] {
+            let (found, _) = walk.search(query, 30, WHOLE, || false);
+            assert_eq!(found.len(), 1, "{query}");
+            assert_eq!(found[0].name, "下载");
+            assert_eq!(found[0].path, downloads);
+        }
+        assert!(names(&walk, "图片").is_empty());
+    }
+
+    #[test]
     fn the_best_names_come_first_wherever_they_are() {
         let old: Vec<_> = (0..45).map(|i| format!("old_xreport{i}.txt")).collect();
         let mut files: Vec<_> = old.iter().map(String::as_str).collect();
@@ -438,10 +521,11 @@ mod tests {
                     metadata: entry.metadata().unwrap(),
                 })
                 .collect();
-            shared
-                .read()
-                .folders
-                .push(Arc::new(Folder { path, entries }));
+            shared.read().folders.push(Arc::new(Folder {
+                path,
+                itself: None,
+                entries,
+            }));
             shared.more.notify_all();
         };
         let search = |after| {
