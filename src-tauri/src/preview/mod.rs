@@ -234,7 +234,8 @@ fn hardly_utf8(read: &str) -> bool {
 /// Whether all of a text can be Shift-JIS and at least a quarter of its wide
 /// characters are kana. In GBK these bytes are characters that few use, such as
 /// 備 and 價: there, a character that is in use as well looks like one or two
-/// kana of half the width, which Japanese has seldom.
+/// kana of half the width, which Japanese has seldom. A name such as 張學偉 is all
+/// of these, so one or two kana prove nothing.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn is_shift_jis(mut bytes: &[u8], cut: bool) -> bool {
     let (mut wide, mut kana, mut half) = (0, 0, 0);
@@ -256,7 +257,7 @@ fn is_shift_jis(mut bytes: &[u8], cut: bool) -> bool {
             _ => return false,
         };
     }
-    kana > half && kana * 4 >= wide
+    kana >= 3 && kana > half && kana * 4 >= wide
 }
 
 /// Text in GB18030, which contains GBK and GB2312; None if it is not.
@@ -632,6 +633,9 @@ mod tests {
             &b"\x82\xE4\xB7\xDD"[..],
             b"\xD4O\x82\xE4\xC7\xE5\x86\xCE",
             b"\xD6\xDC\x82\xDC\x82\x90 - \xC7\xE0\xBB\xA8\xB4\xC9",
+            // 內側 and 張學偉.
+            b"\x83\xC8\x82\xC8",
+            b"\x8F\x88\x8CW\x82\xA5",
         ] {
             assert!(!is_shift_jis(text, false), "{text:x?}");
         }
