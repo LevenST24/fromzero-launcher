@@ -1,6 +1,6 @@
 // === Liquid Glass: WebGL pipeline, frame pump & capture lifecycle ===
 
-import { invoke, listen, appWindow } from "./tauri.js";
+import { invoke, listen } from "./tauri.js";
 import { launcherContainer, bgCanvas, searchInput, settingsOverlay } from "./dom.js";
 import { renderRecentApps } from "./search.js";
 
@@ -165,8 +165,11 @@ function focusSearch() {
   searchInput.select();
 }
 
-export async function handleWindowFocus() {
-  focusSearch();
+export async function handleWindowFocus(event) {
+  clearTimeout(hideTimer);
+  // Without an event this is the start, and the box holds only what has been
+  // typed since the window opened.
+  if (event) focusSearch();
   if (backendReady) await backendReady;
   if (backend === "native") return startNativeGlass();
   // Guard against redundant re-entry: on startup this is called once early
@@ -229,7 +232,28 @@ async function startNativeGlass() {
   }
 }
 
+let hideTimer;
+
+// Left within a blink of being summoned, it may get the focus back at once, or
+// have lost it before the page heard of it.
+function hideWhenLeft() {
+  clearTimeout(hideTimer);
+  const timeSinceShow = Date.now() - lastShowTime;
+  hideTimer = setTimeout(async () => {
+    if (document.hasFocus() || settingsOverlay?.classList.contains("active")) return;
+    // Left from inside a PDF, it would get the keyboard again at the next
+    // summon, and typing would go nowhere.
+    if (document.activeElement instanceof HTMLIFrameElement) searchInput?.focus();
+    try {
+      await invoke("hide_if_left");
+    } catch (e) {
+      console.warn("[FromZero] Failed to hide window:", e);
+    }
+  }, Math.max(120, 300 - timeSinceShow));
+}
+
 async function handleWindowBlur() {
+  hideWhenLeft();
   if (glassState === "Stopping") return;
   ++captureGeneration;
   glassState = "Stopping";
@@ -245,26 +269,6 @@ async function handleWindowBlur() {
   try {
     await invoke("stop_bg_capture");
   } catch (_) {}
-
-  const timeSinceShow = Date.now() - lastShowTime;
-  if (timeSinceShow < 300) {
-    return;
-  }
-  if (settingsOverlay && settingsOverlay.classList.contains("active")) {
-    return;
-  }
-  setTimeout(async () => {
-    if (!document.hasFocus() && glassState === "Stopping") {
-      // Left from inside a PDF, it would get the keyboard again at the next
-      // summon, and typing would go nowhere.
-      if (document.activeElement instanceof HTMLIFrameElement) searchInput?.focus();
-      try {
-        await appWindow.hide();
-      } catch (e) {
-        console.warn("[FromZero] Failed to hide window:", e);
-      }
-    }
-  }, 120);
 }
 
 export function initGlassLifecycle() {

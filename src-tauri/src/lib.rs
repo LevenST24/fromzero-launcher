@@ -274,6 +274,7 @@ pub fn run() {
             commands::scan_apps,
             commands::search_apps,
             commands::launch_app,
+            commands::hide_if_left,
             commands::open_folder,
             commands::show_in_folder,
             commands::open_search,
