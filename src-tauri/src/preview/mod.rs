@@ -304,6 +304,10 @@ fn extract_or_err(
 /// For a path on the network, or one that leads there.
 pub const NOT_LOCAL: &str = "不支持网络位置";
 
+/// Its name is here, what is in it is not (OneDrive).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const IN_THE_CLOUD: &str = "文件只在云端，打开后才会下载";
+
 /// A result can be older than the file.
 pub const GONE: &str = "文件不在了，可能已移走或删除";
 
@@ -345,7 +349,7 @@ pub fn build_preview(
         // Only in the cloud (OneDrive): a glance must not download it.
         const RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
         if metadata.file_attributes() & RECALL_ON_DATA_ACCESS != 0 {
-            return Ok(ok("binary", String::new(), size, modified));
+            return Ok(ok("binary", IN_THE_CLOUD.to_string(), size, modified));
         }
     }
 
