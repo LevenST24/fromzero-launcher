@@ -902,7 +902,9 @@ fn page_lines(page: &str, sheet: bool) -> Vec<String> {
                 match &mut row {
                     _ if closing => {}
                     None if !is_cell && name != "table" => row = Some(Vec::new()),
-                    Some(cells) if is_cell => {
+                    // Further ones are not shown. Without an end they would make
+                    // a page of many short rows take minutes.
+                    Some(cells) if is_cell && cells.len() < MAX_COLUMNS => {
                         // Office 2003 passes over empty cells and counts from 1.
                         let at = number("index").unwrap_or(0).min(MAX_COLUMNS);
                         cells.resize(cells.len().max(at.saturating_sub(1)), String::new());
@@ -1052,6 +1054,15 @@ mod tests {
 <Row><Cell><Data ss:Type="String">员工</Data></Cell><Cell ss:Index="3"><Data ss:Type="Number">5</Data></Cell></Row>
 <Row/></Table></Worksheet></Workbook>"#;
         assert_eq!(page_lines(xml, true), ["员工\t\t5"]);
+    }
+
+    #[test]
+    fn a_page_with_endless_columns_does_not_take_minutes() {
+        let wide = "<td rowspan=999999 colspan=99>".repeat(30_000);
+        let page = format!("<tr>{wide}{}<tr><td>end", "<tr><td>".repeat(100_000));
+        let start = std::time::Instant::now();
+        assert!(page_lines(&page, true).is_empty());
+        assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
     }
 
     #[test]
