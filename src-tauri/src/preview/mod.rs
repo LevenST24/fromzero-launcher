@@ -232,13 +232,19 @@ fn hardly_utf8(read: &str) -> bool {
 }
 
 /// Whether all of a text can be Shift-JIS and at least a quarter of its wide
-/// characters are kana. In GBK these bytes are characters that nobody uses.
+/// characters are kana. In GBK these bytes are characters that few use, such as
+/// 備 and 價: there, a character that is in use as well looks like one or two
+/// kana of half the width, which Japanese has seldom.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn is_shift_jis(mut bytes: &[u8], cut: bool) -> bool {
-    let (mut wide, mut kana) = (0, 0);
+    let (mut wide, mut kana, mut half) = (0, 0, 0);
     while !bytes.is_empty() {
         bytes = match bytes {
-            [0..=0x7F | 0xA1..=0xDF, rest @ ..] => rest,
+            [0..=0x7F, rest @ ..] => rest,
+            [0xA1..=0xDF, rest @ ..] => {
+                half += 1;
+                rest
+            }
             [0x81..=0x9F | 0xE0..=0xFC, 0x40..=0x7E | 0x80..=0xFC, rest @ ..] => {
                 wide += 1;
                 if matches!(bytes, [0x82, 0x9F..=0xF1, ..] | [0x83, 0x40..=0x96, ..]) {
@@ -250,7 +256,7 @@ fn is_shift_jis(mut bytes: &[u8], cut: bool) -> bool {
             _ => return false,
         };
     }
-    kana > 0 && kana * 4 >= wide
+    kana > half && kana * 4 >= wide
 }
 
 /// Text in GB18030, which contains GBK and GB2312; None if it is not.
@@ -619,6 +625,15 @@ mod tests {
         // in UTF-8 only looks like Shift-JIS.
         for text in [&system[..], b"\xB0\xB2\xD7\xB0\xCB\xB5\xC3\xF7", b"abc"] {
             assert!(!is_shift_jis(text, false));
+        }
+        // 備份, 設備清單 and 周傑倫 - 青花瓷 in GBK, as names in a zip file: one
+        // character of each looks like a kana.
+        for text in [
+            &b"\x82\xE4\xB7\xDD"[..],
+            b"\xD4O\x82\xE4\xC7\xE5\x86\xCE",
+            b"\xD6\xDC\x82\xDC\x82\x90 - \xC7\xE0\xBB\xA8\xB4\xC9",
+        ] {
+            assert!(!is_shift_jis(text, false), "{text:x?}");
         }
         assert!(!hardly_utf8("はじめ\u{FFFD}"));
         #[cfg(target_os = "windows")]
