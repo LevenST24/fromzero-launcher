@@ -1,6 +1,6 @@
 use crate::libraries::{self, Game};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -93,6 +93,10 @@ fn removes_or_explains(shortcut: &Shortcut) -> bool {
         })
 }
 
+fn in_start_menu(shortcut: &Shortcut) -> bool {
+    shortcut.path.contains("\\Start Menu\\")
+}
+
 /// Chrome and Edge write into their shortcuts where each of them is, which would
 /// tell the one on the desktop from the one in the Start Menu.
 fn without_place(arguments: &str) -> String {
@@ -104,6 +108,13 @@ fn without_place(arguments: &str) -> String {
 fn shortcut_apps(shortcuts: Vec<Shortcut>, icons_dir: &Path) -> Vec<AppItem> {
     let mut apps = Vec::with_capacity(shortcuts.len());
     let mut seen = HashSet::new();
+    // How many shortcuts of the Start Menu a program has. With only one, that is
+    // the program itself, whatever it is told ("taskmgr.exe /7"), unless it is a
+    // file to open.
+    let mut start_menu = HashMap::new();
+    for item in shortcuts.iter().filter(|s| in_start_menu(s)) {
+        *start_menu.entry(item.target.to_lowercase()).or_insert(0) += 1;
+    }
     for item in shortcuts {
         if item.name.trim().is_empty() || removes_or_explains(&item) {
             continue;
@@ -116,11 +127,14 @@ fn shortcut_apps(shortcuts: Vec<Shortcut>, icons_dir: &Path) -> Vec<AppItem> {
             item.target.to_lowercase()
         };
         let arguments = without_place(&item.arguments).to_lowercase();
-        let no_arguments = arguments.is_empty();
+        let own_name = arguments.is_empty()
+            || (start_menu.get(&target) == Some(&1)
+                && in_start_menu(&item)
+                && !arguments.contains(['.', '\\']));
         let key = (target, arguments);
         if seen.insert(key) {
             let mut app = make_app_item(item.name, item.path, item.target, icons_dir);
-            if !no_arguments {
+            if !own_name {
                 app.program.clear();
             }
             apps.push(app);
@@ -1498,6 +1512,37 @@ mod tests {
         keep_libraries(&mut again, &apps);
         assert!(again.iter().all(|a| a.name != "Hollow Knight"));
         fs::remove_dir_all(&top).unwrap();
+    }
+
+    #[test]
+    fn a_program_is_found_by_its_own_name_whatever_its_only_shortcut_tells_it() {
+        let program = |all: &[(&str, &str, &str)]| {
+            let shortcuts = all.iter().map(|(dir, target, arguments)| Shortcut {
+                name: "App".into(),
+                path: format!("C:\\{dir}\\App.lnk"),
+                target: target.to_string(),
+                arguments: arguments.to_string(),
+            });
+            let apps = shortcut_apps(shortcuts.collect(), Path::new(""));
+            apps[0].program.clone()
+        };
+        let menu = "Start Menu";
+        let task_manager = (menu, "C:\\taskmgr.exe", "/7");
+        assert_eq!(program(&[task_manager]), "taskmgr");
+        assert_eq!(
+            program(&[(
+                menu,
+                "C:\\Discord\\Update.exe",
+                "--processStart Discord.exe"
+            )]),
+            ""
+        );
+        assert_eq!(program(&[("Desktop", "C:\\yuzu.exe", "-f 1")]), "");
+        let chrome = "C:\\chrome.exe";
+        assert_eq!(
+            program(&[(menu, chrome, "--app-id=mail"), (menu, chrome, "")]),
+            ""
+        );
     }
 
     #[test]
