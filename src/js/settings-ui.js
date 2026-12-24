@@ -432,15 +432,6 @@ function recordShortcut(e) {
   toggleRecordingShortcut();
 }
 
-// Sync the General-tab widgets to freshly-loaded settings (called once at init)
-export function syncGeneralSettingsUI() {
-  if (shortcutDisplay)
-    shortcutDisplay.textContent = shownKeys(state.settings.shortcut || "Ctrl+Alt+Space");
-  if (themeSelect) themeSelect.value = state.settings.theme || "dark";
-  if (autostartToggle)
-    autostartToggle.checked = state.settings.autostart || false;
-}
-
 export function initSettingsUI() {
   if (settingsToggle) settingsToggle.addEventListener("click", openSettings);
   if (settingsClose) settingsClose.addEventListener("click", closeSettings);
