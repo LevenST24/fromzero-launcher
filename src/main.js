@@ -41,7 +41,6 @@ import {
   openSettings,
   closeSettings,
   initSettingsUI,
-  syncGeneralSettingsUI,
   refreshShortcutNotice,
 } from "./js/settings-ui.js";
 
@@ -204,8 +203,6 @@ function showAppStatus(text) {
 }
 
 async function registerTauriListeners() {
-  if (!listen) return;
-
   const subscriptions = [
     // Some have another path since an update. Their list of apps comes next.
     listen("recent-apps", (event) => {
@@ -387,8 +384,6 @@ window.addEventListener("DOMContentLoaded", async () => {
 
     try {
       state.settings = await invoke("get_settings");
-      state.settings.recent_apps = state.settings.recent_apps || [];
-      state.settings.web_engines = state.settings.web_engines || {};
     } catch (e) {
       console.error(
         "[FromZero] Failed to load settings, using empty defaults:",
@@ -410,7 +405,6 @@ window.addEventListener("DOMContentLoaded", async () => {
     applyVisualSettings(glassSettings);
 
     applyTheme(state.settings.theme);
-    syncGeneralSettingsUI();
     bindCoreUiEvents();
     initSettingsUI();
     if (searchInput) searchInput.focus();
