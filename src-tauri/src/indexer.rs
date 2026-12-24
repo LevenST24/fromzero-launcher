@@ -110,7 +110,7 @@ fn shortcut_apps(shortcuts: Vec<Shortcut>, icons_dir: &Path) -> Vec<AppItem> {
     let mut seen = HashSet::new();
     // How many shortcuts of the Start Menu a program has. With only one, that is
     // the program itself, whatever it is told ("taskmgr.exe /7"), unless it is a
-    // file to open.
+    // file to open or a web app that the program shows.
     let mut start_menu = HashMap::new();
     for item in shortcuts.iter().filter(|s| in_start_menu(s)) {
         *start_menu.entry(item.target.to_lowercase()).or_insert(0) += 1;
@@ -130,7 +130,8 @@ fn shortcut_apps(shortcuts: Vec<Shortcut>, icons_dir: &Path) -> Vec<AppItem> {
         let own_name = arguments.is_empty()
             || (start_menu.get(&target) == Some(&1)
                 && in_start_menu(&item)
-                && !arguments.contains(['.', '\\']));
+                && !arguments.contains(['.', '\\'])
+                && !arguments.contains("--app-id="));
         let key = (target, arguments);
         if seen.insert(key) {
             let mut app = make_app_item(item.name, item.path, item.target, icons_dir);
@@ -1538,6 +1539,13 @@ mod tests {
             ""
         );
         assert_eq!(program(&[("Desktop", "C:\\yuzu.exe", "-f 1")]), "");
+        // YouTube, installed as an app: not an answer to "chrome".
+        let web_app = (
+            menu,
+            "C:\\chrome_proxy.exe",
+            "--profile-directory=Default --app-id=agimnkijcaahngcdmfeangaknmldooml",
+        );
+        assert_eq!(program(&[web_app]), "");
         let chrome = "C:\\chrome.exe";
         assert_eq!(
             program(&[(menu, chrome, "--app-id=mail"), (menu, chrome, "")]),
