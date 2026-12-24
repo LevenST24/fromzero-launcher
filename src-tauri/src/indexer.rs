@@ -93,6 +93,14 @@ fn removes_or_explains(shortcut: &Shortcut) -> bool {
         })
 }
 
+/// Chrome and Edge write into their shortcuts where each of them is, which would
+/// tell the one on the desktop from the one in the Start Menu.
+fn without_place(arguments: &str) -> String {
+    const PLACE: &str = "--source-shortcut-location=";
+    let words = arguments.split(' ').filter(|word| !word.starts_with(PLACE));
+    words.collect::<Vec<_>>().join(" ").trim().to_string()
+}
+
 fn shortcut_apps(shortcuts: Vec<Shortcut>, icons_dir: &Path) -> Vec<AppItem> {
     let mut apps = Vec::with_capacity(shortcuts.len());
     let mut seen = HashSet::new();
@@ -107,10 +115,12 @@ fn shortcut_apps(shortcuts: Vec<Shortcut>, icons_dir: &Path) -> Vec<AppItem> {
         } else {
             item.target.to_lowercase()
         };
-        let key = (target, item.arguments.to_lowercase());
+        let arguments = without_place(&item.arguments).to_lowercase();
+        let no_arguments = arguments.is_empty();
+        let key = (target, arguments);
         if seen.insert(key) {
             let mut app = make_app_item(item.name, item.path, item.target, icons_dir);
-            if !item.arguments.is_empty() {
+            if !no_arguments {
                 app.program.clear();
             }
             apps.push(app);
@@ -1511,14 +1521,34 @@ mod tests {
             shortcut("photos.lnk", "D:\\Photos", ""),
             shortcut("essay.lnk", "D:\\essay.docx", ""),
         ];
+        let chrome =
+            |path: &str, arguments: &str| shortcut(path, "C:\\Chrome\\chrome.exe", arguments);
+        let browser = [
+            chrome("menu chrome.lnk", "--source-shortcut-location=start-menu"),
+            chrome("chrome.lnk", "--source-shortcut-location=desktop"),
+            chrome(
+                "mail.lnk",
+                "--source-shortcut-location=desktop --app-id=mail",
+            ),
+        ];
         let all = menu
             .into_iter()
-            .chain(desktop.into_iter().filter(starts_program));
-        let names: Vec<_> = shortcut_apps(all.collect(), Path::new(""))
-            .into_iter()
-            .map(|app| app.name)
-            .collect();
-        assert_eq!(names, ["menu app.lnk", "menu game.url", "only here.lnk"]);
+            .chain(desktop.into_iter().filter(starts_program))
+            .chain(browser);
+        let apps = shortcut_apps(all.collect(), Path::new(""));
+        let names: Vec<_> = apps.iter().map(|app| app.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "menu app.lnk",
+                "menu game.url",
+                "only here.lnk",
+                "menu chrome.lnk",
+                "mail.lnk"
+            ]
+        );
+        assert_eq!(apps[3].program, "chrome");
+        assert_eq!(apps[4].program, "");
     }
 
     #[test]
