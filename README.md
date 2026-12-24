@@ -71,7 +71,7 @@ Windows 上的启动器：按 <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Space</kbd> �
 | Excel | 第一张有内容的表，前 40 行、12 列 |
 | 音频、视频 | 直接播放，mp3、flac、mp4、webm 等 |
 | 压缩包 | zip、7z、rar、tar、tar.gz 里有哪些文件，不用解压 |
-| 代码和文本 | 前 40 行，UTF-8、UTF-16、GBK 都不乱码 |
+| 代码和文本 | 前 40 行，UTF-8、UTF-16、GBK 和日文的 Shift-JIS 都不乱码 |
 | 文件夹 | 前 20 项 |
 
 旧格式的 doc、xls、ppt 看不了。
