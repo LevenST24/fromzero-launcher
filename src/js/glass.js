@@ -30,27 +30,12 @@ export const DEFAULT_GLASS_SETTINGS = {
 };
 
 // camelCase (frontend) -> snake_case (settings.json / Rust) key mapping
-export const GLASS_SETTINGS_KEYS = {
-  glassBlur: "glass_blur",
-  glassFps: "glass_fps",
-  strength: "strength",
-  chroma: "chroma",
-  squircleN: "squircle_n",
-  searchHeight: "search_height",
-  searchOffset: "search_offset",
-  resultsHeight: "results_height",
-  edgeHl: "edge_hl",
-  specular: "specular",
-  fresnel: "fresnel",
-  cornerRadius: "corner_radius",
-  zRadius: "z_radius",
-  opacity: "opacity",
-  distortion: "distortion",
-  saturation: "saturation",
-  brightness: "brightness",
-  tintStrength: "tint_strength",
-  bevelMode: "bevel_mode",
-};
+export const GLASS_SETTINGS_KEYS = Object.fromEntries(
+  Object.keys(DEFAULT_GLASS_SETTINGS).map((key) => [
+    key,
+    key.replace(/[A-Z]/g, (letter) => `_${letter.toLowerCase()}`),
+  ]),
+);
 
 // Live glass parameters (mutated in place; never reassigned so importers stay bound)
 export const glassSettings = { ...DEFAULT_GLASS_SETTINGS };
@@ -391,10 +376,7 @@ export function applyVisualSettings(config) {
 
   activeGlassFps = config.glassFps || 60;
   needsRedraw = true;
-  glassSettings.glassBlur = config.glassBlur;
-  glassSettings.glassFps = config.glassFps;
   for (const key of Object.keys(DEFAULT_GLASS_SETTINGS)) {
-    if (key === "glassBlur" || key === "glassFps") continue;
     glassSettings[key] = config[key] ?? glassSettings[key];
   }
   pushNativeParams();

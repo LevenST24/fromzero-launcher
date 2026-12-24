@@ -5,47 +5,30 @@ use std::path::PathBuf;
 use tauri::AppHandle;
 use tauri::Manager;
 
+/// What a file leaves out is as in `default`.
 #[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
 pub struct GlassSettings {
-    #[serde(default = "default_glass_blur")]
     pub glass_blur: i32,
-    #[serde(default = "default_glass_fps")]
     pub glass_fps: i32,
-    #[serde(default = "default_strength")]
     pub strength: i32,
-    #[serde(default = "default_chroma")]
     pub chroma: f64,
-    #[serde(default = "default_squircle_n")]
     pub squircle_n: f64,
-    #[serde(default = "default_search_height")]
     pub search_height: i32,
-    #[serde(default = "default_search_offset")]
     pub search_offset: i32,
-    #[serde(default = "default_results_height")]
     pub results_height: i32,
 
     // New Liquid Glass properties
-    #[serde(default = "default_edge_hl")]
     pub edge_hl: f64,
-    #[serde(default = "default_specular")]
     pub specular: f64,
-    #[serde(default = "default_fresnel")]
     pub fresnel: f64,
-    #[serde(default = "default_corner_radius")]
     pub corner_radius: f64,
-    #[serde(default = "default_z_radius")]
     pub z_radius: f64,
-    #[serde(default = "default_opacity")]
     pub opacity: f64,
-    #[serde(default = "default_distortion")]
     pub distortion: f64,
-    #[serde(default = "default_saturation")]
     pub saturation: f64,
-    #[serde(default = "default_brightness")]
     pub brightness: f64,
-    #[serde(default = "default_tint_strength")]
     pub tint_strength: f64,
-    #[serde(default = "default_bevel_mode")]
     pub bevel_mode: bool,
     /// Version of the glass look the visual parameters were tuned for.
     /// Missing (0) = settings saved before the v0.3 shader rewrite.
@@ -65,127 +48,54 @@ impl GlassSettings {
         if self.style_version >= GLASS_STYLE_VERSION {
             return;
         }
-        let d = GlassSettings::default();
-        self.glass_blur = d.glass_blur;
-        self.strength = d.strength;
-        self.chroma = d.chroma;
-        self.squircle_n = d.squircle_n;
-        self.edge_hl = d.edge_hl;
-        self.specular = d.specular;
-        self.fresnel = d.fresnel;
-        self.z_radius = d.z_radius;
-        self.opacity = d.opacity;
-        self.distortion = d.distortion;
-        self.saturation = d.saturation;
-        self.brightness = d.brightness;
-        self.tint_strength = d.tint_strength;
-        self.bevel_mode = d.bevel_mode;
-        self.style_version = GLASS_STYLE_VERSION;
+        *self = Self {
+            glass_fps: self.glass_fps,
+            search_height: self.search_height,
+            search_offset: self.search_offset,
+            results_height: self.results_height,
+            corner_radius: self.corner_radius,
+            ..Self::default()
+        };
     }
-}
-
-fn default_glass_blur() -> i32 {
-    10
-}
-fn default_glass_fps() -> i32 {
-    60
-}
-fn default_strength() -> i32 {
-    28
-}
-fn default_chroma() -> f64 {
-    0.12
-}
-fn default_squircle_n() -> f64 {
-    4.5
-}
-fn default_search_height() -> i32 {
-    46
-}
-fn default_search_offset() -> i32 {
-    10
-}
-fn default_results_height() -> i32 {
-    280
-}
-
-fn default_edge_hl() -> f64 {
-    0.60
-}
-fn default_specular() -> f64 {
-    0.60
-}
-fn default_fresnel() -> f64 {
-    1.00
-}
-fn default_corner_radius() -> f64 {
-    30.0
-}
-fn default_z_radius() -> f64 {
-    36.0
-}
-fn default_opacity() -> f64 {
-    1.00
-}
-fn default_distortion() -> f64 {
-    0.00
-}
-fn default_saturation() -> f64 {
-    0.15
-}
-fn default_brightness() -> f64 {
-    -0.12
-}
-fn default_tint_strength() -> f64 {
-    0.15
-}
-fn default_bevel_mode() -> bool {
-    false
 }
 
 impl Default for GlassSettings {
     fn default() -> Self {
         Self {
-            glass_blur: default_glass_blur(),
-            glass_fps: default_glass_fps(),
-            strength: default_strength(),
-            chroma: default_chroma(),
-            squircle_n: default_squircle_n(),
-            search_height: default_search_height(),
-            search_offset: default_search_offset(),
-            results_height: default_results_height(),
-            edge_hl: default_edge_hl(),
-            specular: default_specular(),
-            fresnel: default_fresnel(),
-            corner_radius: default_corner_radius(),
-            z_radius: default_z_radius(),
-            opacity: default_opacity(),
-            distortion: default_distortion(),
-            saturation: default_saturation(),
-            brightness: default_brightness(),
-            tint_strength: default_tint_strength(),
-            bevel_mode: default_bevel_mode(),
+            glass_blur: 10,
+            glass_fps: 60,
+            strength: 28,
+            chroma: 0.12,
+            squircle_n: 4.5,
+            search_height: 46,
+            search_offset: 10,
+            results_height: 280,
+            edge_hl: 0.60,
+            specular: 0.60,
+            fresnel: 1.00,
+            corner_radius: 30.0,
+            z_radius: 36.0,
+            opacity: 1.00,
+            distortion: 0.00,
+            saturation: 0.15,
+            brightness: -0.12,
+            tint_strength: 0.15,
+            bevel_mode: false,
             style_version: GLASS_STYLE_VERSION,
         }
     }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
 pub struct Settings {
-    #[serde(default = "default_shortcut")]
     pub shortcut: String,
-    #[serde(default = "default_theme")]
     pub theme: String,
-    #[serde(default = "default_web_engines")]
     pub web_engines: HashMap<String, String>,
-    #[serde(default)]
     pub recent_apps: Vec<String>,
-    #[serde(default = "default_autostart")]
     pub autostart: bool,
     /// Extra directories scanned for portable apps / games (.exe), e.g. E:\galgame
-    #[serde(default)]
     pub custom_app_dirs: Vec<String>,
-    #[serde(default)]
     pub glass_settings: GlassSettings,
 }
 
@@ -193,37 +103,25 @@ fn default_shortcut() -> String {
     "Ctrl+Alt+Space".to_string()
 }
 
-fn default_theme() -> String {
-    "dark".to_string()
-}
-
-fn default_autostart() -> bool {
-    false
-}
-
 fn default_web_engines() -> HashMap<String, String> {
-    let mut web_engines = HashMap::new();
-    web_engines.insert(
-        "g".to_string(),
-        "https://google.com/search?q={}".to_string(),
-    );
-    web_engines.insert("b".to_string(), "https://baidu.com/s?wd={}".to_string());
-    web_engines.insert("bi".to_string(), "https://bing.com/search?q={}".to_string());
-    web_engines.insert(
-        "gh".to_string(),
-        "https://github.com/search?q={}".to_string(),
-    );
-    web_engines
+    [
+        ("g", "https://google.com/search?q={}"),
+        ("b", "https://baidu.com/s?wd={}"),
+        ("bi", "https://bing.com/search?q={}"),
+        ("gh", "https://github.com/search?q={}"),
+    ]
+    .map(|(prefix, url)| (prefix.to_string(), url.to_string()))
+    .into()
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             shortcut: default_shortcut(),
-            theme: default_theme(),
+            theme: "dark".to_string(),
             web_engines: default_web_engines(),
             recent_apps: Vec::new(),
-            autostart: default_autostart(),
+            autostart: false,
             custom_app_dirs: Vec::new(),
             glass_settings: GlassSettings::default(),
         }
@@ -640,8 +538,8 @@ mod tests {
         settings.glass_settings.migrate_style();
         let g = &settings.glass_settings;
         assert_eq!(g.style_version, GLASS_STYLE_VERSION);
-        assert_eq!(g.z_radius, default_z_radius());
-        assert_eq!(g.edge_hl, default_edge_hl());
+        assert_eq!(g.z_radius, GlassSettings::default().z_radius);
+        assert_eq!(g.edge_hl, GlassSettings::default().edge_hl);
         assert_eq!(g.search_height, 52);
         assert_eq!(g.corner_radius, 24.0);
     }
