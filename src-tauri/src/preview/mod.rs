@@ -213,8 +213,9 @@ fn preview_folder(
     Ok(ok("folder", lines.join("\n"), 0, modified))
 }
 
-/// UTF-8, UTF-16 with a byte order mark (Notepad's "Unicode"), or else GBK,
-/// which older Chinese programs write. None if it is not text. `cut`: the file
+/// UTF-8, UTF-16 with a byte order mark (Notepad's "Unicode"), Shift-JIS, which
+/// the readme files of Japanese games are often in, or else GBK, which older
+/// Chinese programs write. None if it is not text. `cut`: the file
 /// goes on after `bytes`, which may then end inside a character.
 pub fn decode_text(bytes: &[u8], cut: bool) -> Option<String> {
     let utf16 = |unit: fn([u8; 2]) -> u16| {
@@ -240,6 +241,16 @@ pub fn decode_text(bytes: &[u8], cut: bool) -> Option<String> {
         }
         Err(_) => {}
     }
+    #[cfg(target_os = "windows")]
+    if hardly_utf8(&String::from_utf8_lossy(bytes)) && is_shift_jis(bytes, cut) {
+        const SHIFT_JIS: u32 = 932;
+        // Without half a character at the end, if the file is cut.
+        let whole = &bytes[..bytes.len() - usize::from(cut)];
+        let text = decode_as(SHIFT_JIS, bytes).or_else(|| decode_as(SHIFT_JIS, whole));
+        if text.is_some() {
+            return text;
+        }
+    }
     // Line by line: into the log of a program that writes UTF-8, others write
     // their messages in GBK. The end of a cut file may lack three bytes.
     let mut text = String::with_capacity(bytes.len());
@@ -258,27 +269,66 @@ fn decode_line(line: &[u8]) -> String {
     let utf8 = String::from_utf8_lossy(line);
     #[cfg(target_os = "windows")]
     {
-        // GBK read as UTF-8 hardly ever gives a Chinese character, but almost
-        // always something that is none.
-        let bad = utf8.matches('\u{FFFD}').count();
-        let chinese = utf8.chars().filter(|&c| c >= '\u{800}').count() - bad;
-        if chinese <= bad && !line.is_ascii() {
+        if hardly_utf8(&utf8) && !line.is_ascii() {
             return decode_damaged_gbk(line);
         }
     }
     utf8.into_owned()
 }
 
+/// GBK or Shift-JIS read as UTF-8 hardly ever gives a Chinese character or a
+/// kana, but almost always something that is none.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn hardly_utf8(read: &str) -> bool {
+    let bad = read.matches('\u{FFFD}').count();
+    read.chars().filter(|&c| c >= '\u{800}').count() - bad <= bad
+}
+
+/// Whether all of a text can be Shift-JIS and at least a quarter of its wide
+/// characters are kana. In GBK these bytes are characters that few use, such as
+/// 備 and 價: there, a character that is in use as well looks like one or two
+/// kana of half the width, which Japanese has seldom. A name such as 張學偉 is all
+/// of these, so one or two kana prove nothing.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn is_shift_jis(mut bytes: &[u8], cut: bool) -> bool {
+    let (mut wide, mut kana, mut half) = (0, 0, 0);
+    while !bytes.is_empty() {
+        bytes = match bytes {
+            [0..=0x7F, rest @ ..] => rest,
+            [0xA1..=0xDF, rest @ ..] => {
+                half += 1;
+                rest
+            }
+            [0x81..=0x9F | 0xE0..=0xFC, 0x40..=0x7E | 0x80..=0xFC, rest @ ..] => {
+                wide += 1;
+                if matches!(bytes, [0x82, 0x9F..=0xF1, ..] | [0x83, 0x40..=0x96, ..]) {
+                    kana += 1;
+                }
+                rest
+            }
+            [0x81..=0x9F | 0xE0..=0xFC] if cut => &[],
+            _ => return false,
+        };
+    }
+    kana >= 3 && kana > half && kana * 4 >= wide
+}
+
 /// Text in GB18030, which contains GBK and GB2312; None if it is not.
 #[cfg(target_os = "windows")]
 fn decode_gbk(bytes: &[u8]) -> Option<String> {
-    use windows::Win32::Globalization::{MultiByteToWideChar, MB_ERR_INVALID_CHARS};
     const GB18030: u32 = 54936;
+    decode_as(GB18030, bytes)
+}
+
+/// None if `bytes` are not all text in this encoding of Windows.
+#[cfg(target_os = "windows")]
+fn decode_as(code_page: u32, bytes: &[u8]) -> Option<String> {
+    use windows::Win32::Globalization::{MultiByteToWideChar, MB_ERR_INVALID_CHARS};
     // SAFETY: the binding passes both slices with their real lengths.
     unsafe {
-        let len = MultiByteToWideChar(GB18030, MB_ERR_INVALID_CHARS, bytes, None);
+        let len = MultiByteToWideChar(code_page, MB_ERR_INVALID_CHARS, bytes, None);
         let mut wide = vec![0u16; usize::try_from(len).ok().filter(|&n| n > 0)?];
-        MultiByteToWideChar(GB18030, MB_ERR_INVALID_CHARS, bytes, Some(&mut wide));
+        MultiByteToWideChar(code_page, MB_ERR_INVALID_CHARS, bytes, Some(&mut wide));
         Some(String::from_utf16_lossy(&wide))
     }
 }
@@ -630,6 +680,48 @@ mod tests {
         assert_eq!(text, "登录成功\n安装说明\n登录成\u{FFFD}");
         // Neither UTF-8 nor GBK: shown as before.
         assert_eq!(decode_text(b"caf\xE9", false).unwrap(), "caf\u{FFFD}");
+    }
+
+    #[test]
+    fn shift_jis_is_told_from_gbk_by_its_kana() {
+        // はじめに, セーブデータ and 動作環境 in Shift-JIS.
+        let hajimeni = b"\x82\xCD\x82\xB6\x82\xDF\x82\xC9";
+        let save = b"\x83Z\x81[\x83u\x83f\x81[\x83^";
+        let system = b"\x93\xAE\x8D\xEC\x8A\xC2\x8B\xAB";
+        for text in [&hajimeni[..], save, &[&save[..], b"\r\n", system].concat()] {
+            assert!(is_shift_jis(text, false));
+        }
+        assert!(is_shift_jis(&hajimeni[..7], true) && !is_shift_jis(&hajimeni[..7], false));
+        // Only Chinese characters could be either; 安装说明 is GBK, and はじめに
+        // in UTF-8 only looks like Shift-JIS.
+        for text in [&system[..], b"\xB0\xB2\xD7\xB0\xCB\xB5\xC3\xF7", b"abc"] {
+            assert!(!is_shift_jis(text, false));
+        }
+        // 備份, 設備清單 and 周傑倫 - 青花瓷 in GBK, as names in a zip file: one
+        // character of each looks like a kana.
+        for text in [
+            &b"\x82\xE4\xB7\xDD"[..],
+            b"\xD4O\x82\xE4\xC7\xE5\x86\xCE",
+            b"\xD6\xDC\x82\xDC\x82\x90 - \xC7\xE0\xBB\xA8\xB4\xC9",
+            // 內側 and 張學偉.
+            b"\x83\xC8\x82\xC8",
+            b"\x8F\x88\x8CW\x82\xA5",
+        ] {
+            assert!(!is_shift_jis(text, false), "{text:x?}");
+        }
+        assert!(!hardly_utf8("はじめ\u{FFFD}"));
+        #[cfg(target_os = "windows")]
+        {
+            let text = |bytes: &[u8], cut| decode_text(bytes, cut).unwrap();
+            assert_eq!(text(hajimeni, false), "はじめに");
+            assert_eq!(text(&hajimeni[..7], true), "はじめ");
+            assert_eq!(
+                text(&[&save[..], b"\n", system].concat(), false),
+                "セーブデータ\n動作環境"
+            );
+            let damaged = &"はじめに".as_bytes()[..11];
+            assert_eq!(text(damaged, false), "はじめ\u{FFFD}");
+        }
     }
 
     #[test]
