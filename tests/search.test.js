@@ -673,6 +673,28 @@ test("the preview says why there is none", async (t) => {
   await page.locator("#preview-content").filter({ hasText: "文件不在了" }).waitFor();
 });
 
+test("a file that was only in the cloud is previewed once it is downloaded", async (t) => {
+  const { page, input, resolve } = await launcher(t);
+  const content = page.locator("#preview-content");
+  // Downloading changes neither its size nor its date.
+  const previewed = (file_type, content) => page.evaluate((preview) => {
+    window.previews = { "C:\\plan.txt": { ...preview, size: 5, modified: 9 } };
+  }, { file_type, content });
+  await previewed("binary", "文件只在云端，打开后才会下载");
+  await input.fill("C:\\");
+  await page.clock.runFor(180);
+  await resolve([{ ...file("plan.txt"), size: 5, modified: 9 }, file("other.txt")]);
+  await page.clock.runFor(80);
+  await content.filter({ hasText: "只在云端" }).waitFor();
+  await previewed("text", "周一开会");
+  await input.press("ArrowDown");
+  await page.clock.runFor(80);
+  await content.filter({ hasText: "Text of" }).waitFor();
+  await input.press("ArrowUp");
+  await page.clock.runFor(80);
+  await content.filter({ hasText: "周一开会" }).waitFor();
+});
+
 test("late app results do not replace a newer query or schedule another crawl", async (t) => {
   const { input, page, titles, calls, resolve } = await launcher(t);
   await input.fill("slow");
@@ -1015,7 +1037,7 @@ test("a launcher left from inside a PDF is ready to type in at the next summon",
     listeners["tauri://blur"]({});
   });
   await page.clock.runFor(500);
-  assert.equal((await calls("hide")).length, 1);
+  assert.equal((await calls("hide_if_left")).length, 1);
   assert.equal(await page.evaluate(() => document.activeElement.id), "search-input");
 });
 
@@ -1070,6 +1092,68 @@ test("files from deeper folders join the list until the user chooses", async (t)
   await resolve({ files: [file("notes.txt")], complete: true });
   await page.clock.runFor(100);
   assert.deepEqual((await titles()).slice(0, 2), ["a notes.txt", "b notes.txt"]);
+});
+
+test("no row moves under the mouse once it is on the first one", async (t) => {
+  const { page, input, titles, calls, resolve } = await launcher(t);
+  const first = page.locator(".result-item").first();
+  await input.fill("report");
+  await page.clock.runFor(180);
+  await resolve({ files: [file("report.txt")], complete: false });
+  await page.waitForFunction(() => pending.length === 1);
+  // It is selected already, so this changes nothing to see.
+  await first.dispatchEvent("pointermove", { movementX: 3 });
+  await resolve([file("a report.txt"), file("report.txt")]);
+  await page.clock.runFor(100);
+  assert.equal((await titles())[0], "report.txt");
+
+  // The same for a list that is brought up to date after a summon.
+  await page.evaluate(() => {
+    document.hasFocus = () => false;
+    window.dispatchEvent(new Event("blur"));
+    delete document.hasFocus;
+    window.dispatchEvent(new Event("focus"));
+  });
+  await page.waitForFunction(() => pending.length === 1);
+  await first.click();
+  await resolve([file("a report.txt"), file("report.txt")]);
+  await page.clock.runFor(100);
+  await first.dispatchEvent("dblclick");
+  assert.deepEqual((await calls("open_file")).map((c) => c.path), ["C:\\report.txt"]);
+});
+
+test("a mouse on the web search does not keep the files away", async (t) => {
+  const { page, input, titles, resolve } = await launcher(t);
+  await input.fill("report");
+  await page.clock.runFor(180);
+  await resolve({ files: [], complete: false });
+  await page.waitForFunction(() => pending.length === 1);
+  await page.locator(".result-item").first().dispatchEvent("pointermove", { movementX: 3 });
+  await resolve([file("report.txt")]);
+  await page.locator(".result-title", { hasText: "report.txt" }).waitFor();
+  assert.equal((await titles())[0], "report.txt");
+});
+
+test("the list does not scroll under the mouse", async (t) => {
+  const { page, input, resolve } = await launcher(t);
+  await input.fill("C:\\Big\\");
+  await page.clock.runFor(180);
+  await resolve(Array.from({ length: 30 }, (_, i) => file(`${i}.txt`)));
+  // A turn of the wheel leaves a row half in view at the lower edge.
+  const [top, half] = await page.evaluate(() => {
+    const view = document.getElementById("results-left-col");
+    view.scrollTop = 100;
+    const end = view.getBoundingClientRect().bottom;
+    const rows = [...document.querySelectorAll(".result-item")];
+    return [view.scrollTop, rows.findIndex((row) => row.getBoundingClientRect().bottom > end + 1)];
+  });
+  const scrolled = () => page.evaluate(() => document.getElementById("results-left-col").scrollTop);
+  await page.locator(".result-item").nth(half).dispatchEvent("pointermove", { movementY: 3 });
+  assert.equal(await page.locator(".result-item.selected .result-title").textContent(), `${half}.txt`);
+  assert.equal(await scrolled(), top);
+  // The arrow keys still bring their row into view.
+  await input.press("ArrowDown");
+  assert.notEqual(await scrolled(), top);
 });
 
 test("web fallback runs only after a completed inline search with no hits", async (t) => {
@@ -1262,6 +1346,32 @@ test("a screen reader hears each row once and no closed preview", async (t) => {
   assert.equal(await page.locator("#preview-header").isVisible(), false);
 });
 
+test("a click elsewhere right after summoning hides the launcher too", async (t) => {
+  const { page, calls } = await launcher(t);
+  await page.clock.runFor(1000);
+  // Once after the page has heard of the focus, once before.
+  for (const heard of [true, false]) {
+    const before = (await calls("hide_if_left")).length;
+    await page.evaluate((heard) => {
+      if (heard) window.dispatchEvent(new Event("focus"));
+      document.hasFocus = () => false;
+      window.dispatchEvent(new Event("blur"));
+      listeners["tauri://blur"]({});
+    }, heard);
+    await page.clock.runFor(500);
+    assert.equal((await calls("hide_if_left")).length, before + 1);
+  }
+  // Summoned again at once, it stays.
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event("focus"));
+    window.dispatchEvent(new Event("blur"));
+    delete document.hasFocus;
+    window.dispatchEvent(new Event("focus"));
+  });
+  await page.clock.runFor(500);
+  assert.equal((await calls("hide_if_left")).length, 2);
+});
+
 test("an app list refresh while hidden waits for the next summon", async (t) => {
   const { page, input, calls, resolve } = await launcher(t);
   await input.fill("wx");
@@ -1298,20 +1408,41 @@ test("typing right after summoning keeps every letter", async (t) => {
   assert.equal(await page.evaluate(() => document.activeElement.id), "custom-dirs-input");
 });
 
+test("letters typed while the launcher starts are searched, and none is replaced", async (t) => {
+  const { page, input, titles } = await launcher(t);
+  await page.addInitScript(() => {
+    const { core } = window.__TAURI__;
+    const { invoke } = core;
+    const wait = new Promise((resolve) => { window.letGo = resolve; });
+    core.invoke = async (cmd, args) => {
+      if (cmd === "get_settings") await wait;
+      return invoke(cmd, args);
+    };
+  });
+  await page.reload();
+  await page.keyboard.type("w");
+  assert.equal(await input.inputValue(), "w");
+  await page.evaluate(() => letGo());
+  await page.locator("#footer-status").filter({ hasText: "已成功加载" }).waitFor({ state: "attached" });
+  assert.deepEqual((await titles()).slice(0, 2), ["微信", "微信助手"]);
+  await page.keyboard.type("x");
+  assert.equal(await input.inputValue(), "wx");
+});
+
 test("a click into the PDF is no blur; leaving the launcher from there hides it", async (t) => {
   const { page, calls } = await launcher(t);
   await page.clock.runFor(1000);
   await page.evaluate(() => window.dispatchEvent(new Event("blur")));
   await page.clock.runFor(500);
   assert.deepEqual(await calls("stop_bg_capture"), []);
-  assert.deepEqual(await calls("hide"), []);
+  assert.deepEqual(await calls("hide_if_left"), []);
   await page.evaluate(() => {
     document.hasFocus = () => false;
     listeners["tauri://blur"]({});
   });
   await page.clock.runFor(500);
   assert.equal((await calls("stop_bg_capture")).length, 1);
-  assert.equal((await calls("hide")).length, 1);
+  assert.equal((await calls("hide_if_left")).length, 1);
 });
 
 test("a press on an app's icon that moves a little still opens the app", async (t) => {
@@ -1695,7 +1826,7 @@ test("saving changes nothing that was not changed", async (t) => {
   await page.locator("#settings-toggle").click();
   await page.locator("#settings-save").click();
   assert.deepEqual((await calls("update_settings"))[0].settings.glass_settings, defaults);
-  // 恢复默认 gives the same values.
+  // 恢复本页默认 gives the same values.
   await page.locator("#settings-toggle").click();
   await page.locator("#tab-btn-glass").click();
   await page.locator("#slider-brightness").press("ArrowRight");
@@ -1703,6 +1834,33 @@ test("saving changes nothing that was not changed", async (t) => {
   await page.locator("#settings-reset").click();
   await page.locator("#settings-save").click();
   assert.deepEqual((await calls("update_settings"))[1].settings.glass_settings, defaults);
+});
+
+test("the defaults come back for the open page only", async (t) => {
+  const { page, calls } = await launcher(t);
+  const value = (id) => page.locator(`#slider-${id}`).inputValue();
+  const reset = page.locator("#settings-reset");
+  await page.locator("#settings-toggle").click();
+  await page.locator("#theme-select").selectOption("light");
+  await page.locator("#tab-btn-glass").click();
+  const brightness = await value("brightness");
+  await page.locator("#slider-brightness").press("ArrowRight");
+  assert.notEqual(await value("brightness"), brightness);
+  await page.locator("#tab-btn-layout").click();
+  await page.locator("#slider-search-height").press("ArrowRight");
+  await page.clock.runFor(1000);
+  await page.locator("#tab-btn-glass").click();
+  await reset.click();
+  assert.deepEqual([await value("brightness"), await value("search-height")], [brightness, "47"]);
+  await page.locator("#tab-btn-layout").click();
+  await reset.click();
+  assert.equal(await value("search-height"), "46");
+  assert.equal(await page.locator("html").getAttribute("data-theme"), "light");
+  await page.locator("#tab-btn-general").click();
+  await reset.click();
+  assert.equal(await page.locator("html").getAttribute("data-theme"), "dark");
+  await page.locator("#settings-save").click();
+  assert.equal((await calls("update_settings"))[0].settings.theme, "dark");
 });
 
 test("dragging a slider leaves only its own row over the launcher", async (t) => {

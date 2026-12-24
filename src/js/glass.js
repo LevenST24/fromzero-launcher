@@ -1,6 +1,6 @@
 // === Liquid Glass: WebGL pipeline, frame pump & capture lifecycle ===
 
-import { invoke, listen, appWindow } from "./tauri.js";
+import { invoke, listen } from "./tauri.js";
 import { launcherContainer, bgCanvas, searchInput, settingsOverlay } from "./dom.js";
 import { renderRecentApps } from "./search.js";
 
@@ -20,8 +20,6 @@ export const DEFAULT_GLASS_SETTINGS = {
   cornerRadius: 30.0,
   zRadius: 36.0,
   opacity: 1.0,
-  shadowOpacity: 0.0,
-  shadowSpread: 0.0,
   distortion: 0.0,
   saturation: 0.15,
   brightness: -0.12,
@@ -47,8 +45,6 @@ export const GLASS_SETTINGS_KEYS = {
   cornerRadius: "corner_radius",
   zRadius: "z_radius",
   opacity: "opacity",
-  shadowOpacity: "shadow_opacity",
-  shadowSpread: "shadow_spread",
   distortion: "distortion",
   saturation: "saturation",
   brightness: "brightness",
@@ -165,8 +161,11 @@ function focusSearch() {
   searchInput.select();
 }
 
-export async function handleWindowFocus() {
-  focusSearch();
+export async function handleWindowFocus(event) {
+  clearTimeout(hideTimer);
+  // Without an event this is the start, and the box holds only what has been
+  // typed since the window opened.
+  if (event) focusSearch();
   if (backendReady) await backendReady;
   if (backend === "native") return startNativeGlass();
   // Guard against redundant re-entry: on startup this is called once early
@@ -229,7 +228,28 @@ async function startNativeGlass() {
   }
 }
 
+let hideTimer;
+
+// Left within a blink of being summoned, it may get the focus back at once, or
+// have lost it before the page heard of it.
+function hideWhenLeft() {
+  clearTimeout(hideTimer);
+  const timeSinceShow = Date.now() - lastShowTime;
+  hideTimer = setTimeout(async () => {
+    if (document.hasFocus() || settingsOverlay?.classList.contains("active")) return;
+    // Left from inside a PDF, it would get the keyboard again at the next
+    // summon, and typing would go nowhere.
+    if (document.activeElement instanceof HTMLIFrameElement) searchInput?.focus();
+    try {
+      await invoke("hide_if_left");
+    } catch (e) {
+      console.warn("[FromZero] Failed to hide window:", e);
+    }
+  }, Math.max(120, 300 - timeSinceShow));
+}
+
 async function handleWindowBlur() {
+  hideWhenLeft();
   if (glassState === "Stopping") return;
   ++captureGeneration;
   glassState = "Stopping";
@@ -245,26 +265,6 @@ async function handleWindowBlur() {
   try {
     await invoke("stop_bg_capture");
   } catch (_) {}
-
-  const timeSinceShow = Date.now() - lastShowTime;
-  if (timeSinceShow < 300) {
-    return;
-  }
-  if (settingsOverlay && settingsOverlay.classList.contains("active")) {
-    return;
-  }
-  setTimeout(async () => {
-    if (!document.hasFocus() && glassState === "Stopping") {
-      // Left from inside a PDF, it would get the keyboard again at the next
-      // summon, and typing would go nowhere.
-      if (document.activeElement instanceof HTMLIFrameElement) searchInput?.focus();
-      try {
-        await appWindow.hide();
-      } catch (e) {
-        console.warn("[FromZero] Failed to hide window:", e);
-      }
-    }
-  }, 120);
 }
 
 export function initGlassLifecycle() {
@@ -714,9 +714,6 @@ const GLASS_FS = `#version 300 es
   uniform float u_tintStrength;
   uniform float u_bevelMode;
   uniform float u_dark;
-  uniform float u_shadowAlpha;
-  uniform float u_shadowSpread;
-  uniform float u_shadowOffY;
 
   const float IOR = 1.5;
 
@@ -766,12 +763,8 @@ const GLASS_FS = `#version 300 es
     float sdf = shapeSDF(px);
     float aa = 0.75 * u_px;
 
-    // ------ Outside the panel: optional drop shadow ------
     if (sdf > aa) {
-      float s = shapeSDF(px - vec2(0.0, u_shadowOffY));
-      float spread = max(u_shadowSpread, 1.0);
-      float shadow = exp(-max(s, 0.0) * max(s, 0.0) / (spread * spread)) * 0.6 * u_shadowAlpha;
-      fragColor = vec4(0.0, 0.0, 0.0, shadow);
+      fragColor = vec4(0.0);
       return;
     }
 
@@ -906,7 +899,6 @@ function initWebGL(canvas) {
       "u_radius", "u_squircle", "u_bezel", "u_px", "u_refract", "u_chroma",
       "u_edgeHL", "u_spec", "u_fresnel", "u_distort", "u_alpha", "u_sat",
       "u_brightness", "u_tintStrength", "u_bevelMode", "u_dark",
-      "u_shadowAlpha", "u_shadowSpread", "u_shadowOffY",
     ]) {
       U[name] = gl.getUniformLocation(glProgram, name);
     }
@@ -1076,9 +1068,6 @@ function drawGlass() {
   gl.uniform1f(U.u_tintStrength, glassSettings.tintStrength);
   gl.uniform1f(U.u_bevelMode, glassSettings.bevelMode ? 1.0 : 0.0);
   gl.uniform1f(U.u_dark, isDark ? 1.0 : 0.0);
-  gl.uniform1f(U.u_shadowAlpha, glassSettings.shadowOpacity);
-  gl.uniform1f(U.u_shadowSpread, glassSettings.shadowSpread * scale);
-  gl.uniform1f(U.u_shadowOffY, 8.0 * scale);
 
   gl.drawArrays(gl.TRIANGLES, 0, 6);
   needsRedraw = false;

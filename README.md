@@ -40,17 +40,18 @@ Windows 上的启动器：按 <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Space</kbd> �
 
 - 名字、全拼、首字母都行，也可以混着打：`wx`、`weixin` 找到“微信”，`vsc` 找到 Visual Studio Code。`yinyue` 能找到“音乐”，多音字不用猜。
 - 用得越多排得越前，很久不用的会慢慢退回去。
-- 不输入时，首页放着最近用过的应用，最多 8 个。
+- 不输入时，首页放着最近用过的应用，最多 8 个。刚装上还没用过时，先列出几个应用。
 - 不只看开始菜单：桌面快捷方式、应用商店的应用、所有 Steam 库里的游戏、其他硬盘上的绿色软件都会收进来。还漏了什么，可以在设置里加目录。
 
 ### 找文件
 
 <img src="docs/images/files.webp" width="720" alt="输入“旅行”，左边是找到的文件，右边是选中图片的预览">
 
-- 直接打文件名，会找桌面、文档、下载和图片，子文件夹里的也算。
+- 直接打文件名，会找桌面、文档、下载、图片、音乐和视频，子文件夹里的也算。
 - `f 关键词` 或 `find 关键词` 还会找其他硬盘和 U 盘。
 - 几个词不分先后，中文名也认拼音：`2025 报告`、`baogao` 都能找到“报告_2025.docx”。
 - 不用等它建索引，搜到的总是当时的文件。
+- C 盘的其他地方不会搜，可以输入路径浏览。
 
 ### 浏览文件夹
 
@@ -70,7 +71,7 @@ Windows 上的启动器：按 <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Space</kbd> �
 | Excel | 第一张有内容的表，前 40 行、12 列 |
 | 音频、视频 | 直接播放，mp3、flac、mp4、webm 等 |
 | 压缩包 | zip、7z、rar、tar、tar.gz 里有哪些文件，不用解压 |
-| 代码和文本 | 前 40 行，UTF-8、UTF-16、GBK 都不乱码 |
+| 代码和文本 | 前 40 行，UTF-8、UTF-16、GBK 和日文的 Shift-JIS 都不乱码 |
 | 文件夹 | 前 20 项 |
 
 旧格式的 doc、xls、ppt 看不了。
@@ -97,7 +98,7 @@ Windows 上的启动器：按 <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Space</kbd> �
 | <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Space</kbd> | 呼出，再按收起。可以在设置里改 |
 | <kbd>↑</kbd> <kbd>↓</kbd> | 选择 |
 | <kbd>Enter</kbd> 或双击 | 打开 |
-| <kbd>Shift</kbd>+<kbd>Enter</kbd> | 打开所在的文件夹 |
+| <kbd>Shift</kbd>+<kbd>Enter</kbd> | 打开所在的文件夹。应用商店的应用没有，会直接打开 |
 | <kbd>Backspace</kbd> | 浏览文件夹时回到上一级 |
 | <kbd>Ctrl</kbd>+<kbd>,</kbd> | 设置 |
 | <kbd>Esc</kbd> | 收起 |
@@ -113,10 +114,10 @@ Windows 上的启动器：按 <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Space</kbd> �
 点搜索框右边的按钮，或按 <kbd>Ctrl</kbd>+<kbd>,</kbd>。
 
 - **常规**：快捷键、深色和浅色主题、开机自启动、额外的应用目录。
-- **玻璃材质**：折射、模糊、色散、高光、染色、透明度等 15 项。拖动时马上能看到效果，不满意可以取消，也可以恢复默认。
+- **玻璃材质**：折射、模糊、色散、高光、染色、透明度等。拖动时马上能看到效果，不满意可以取消，也可以恢复本页默认。
 - **布局**：圆角、搜索框和内容区的高度。
 
-要加别的搜索网站，在 `%APPDATA%\com.levenst.fromzero-launcher\settings.json` 的 `web_engines` 里加一行，前缀用英文字母，关键词的位置写 `{}`，再从托盘退出、重新打开启动器：
+要加别的搜索网站，在 `%APPDATA%\com.levenst.fromzero-launcher\settings.json` 的 `web_engines` 里加一行，前缀用小写英文字母（`f` 和 `find` 除外），关键词的位置写 `{}`，再从托盘退出、重新打开启动器。没有这个文件的话，先在设置里点一次“保存”。
 
 ```json
 "bili": "https://search.bilibili.com/all?keyword={}"
@@ -126,7 +127,7 @@ Windows 上的启动器：按 <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Space</kbd> �
 
 启动器自己不联网：没有统计，不检查更新，打字时也不会把内容发出去。只有选了网页那一行并打开，才会把关键词交给浏览器。
 
-存在电脑上的只有设置、应用列表、图标和每个应用打开过几次，都在 `%APPDATA%` 和 `%LOCALAPPDATA%` 下的 `com.levenst.fromzero-launcher` 里。搜过什么、找到过哪些文件都不记。
+存在电脑上的有设置、应用列表、图标、每个应用打开过几次和上次打开的时间，还有显示界面的 WebView2 自己的数据，都在 `%APPDATA%` 和 `%LOCALAPPDATA%` 下的 `com.levenst.fromzero-launcher` 里。搜过什么、找到过哪些文件都不记。
 
 玻璃要用到窗口后面的画面，这些画面只在内存里，收起后就丢掉。
 

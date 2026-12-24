@@ -39,6 +39,9 @@ enum PreviewKind {
     ArchiveTar,
     ArchiveGzip,
     ArchiveRar,
+    /// A web page or the like that is called .xls or .doc.
+    ExportedSheet,
+    ExportedDocument,
     Binary,
 }
 
@@ -52,6 +55,8 @@ const MAX_PDF: u64 = 40 * 1024 * 1024;
 const TEXT_BYTES: u64 = 48 * 1024;
 const TEXT_LINES: usize = 40;
 const FOLDER_ITEMS: usize = 20;
+/// How rich text begins. Its source tells nobody anything.
+const RTF: &str = "{\\rtf";
 
 fn ok(file_type: &str, content: String, size: u64, modified: u64) -> FilePreview {
     FilePreview {
@@ -112,13 +117,61 @@ fn kind_label(kind: PreviewKind) -> &'static str {
         PreviewKind::Audio => "audio",
         PreviewKind::Video => "video",
         PreviewKind::Text => "text",
-        PreviewKind::OfficePptx | PreviewKind::OfficeDocx | PreviewKind::OfficeXlsx => "office",
+        PreviewKind::OfficePptx
+        | PreviewKind::OfficeDocx
+        | PreviewKind::OfficeXlsx
+        | PreviewKind::ExportedSheet
+        | PreviewKind::ExportedDocument => "office",
         PreviewKind::Archive7z
         | PreviewKind::ArchiveZip
         | PreviewKind::ArchiveTar
         | PreviewKind::ArchiveGzip
         | PreviewKind::ArchiveRar => "archive",
         PreviewKind::Binary => "binary",
+    }
+}
+
+/// What the file really is, by its first bytes. People rename documents and
+/// archives, and web systems call what they export .xls whatever it is.
+fn real_kind(path: &Path, ext: &str) -> PreviewKind {
+    let named = classify(ext);
+    let kind = match ext {
+        "doc" => PreviewKind::OfficeDocx,
+        "xls" => PreviewKind::OfficeXlsx,
+        "ppt" => PreviewKind::OfficePptx,
+        _ => named,
+    };
+    let label = kind_label(kind);
+    if !["office", "archive"].contains(&label) {
+        return named;
+    }
+    let mut start = Vec::new();
+    let file = std::fs::File::open(path);
+    if file
+        .and_then(|f| f.take(1024).read_to_end(&mut start))
+        .is_err()
+    {
+        // The preview will say why.
+        return named;
+    }
+    let is_tar = |start: &[u8]| start.first_chunk().is_some_and(archive::is_tar_header);
+    match start.as_slice() {
+        [b'P', b'K', 3, 4, ..] if label == "office" => office::kind_of_package(path, kind),
+        [b'P', b'K', 3 | 5, 4 | 6, ..] => PreviewKind::ArchiveZip,
+        [b'R', b'a', b'r', b'!', 0x1A, 7, ..] => PreviewKind::ArchiveRar,
+        [b'7', b'z', 0xBC, 0xAF, 0x27, 0x1C, ..] => PreviewKind::Archive7z,
+        [0x1F, 0x8B, ..] => PreviewKind::ArchiveGzip,
+        start if is_tar(start) => PreviewKind::ArchiveTar,
+        start if start.starts_with(office::OLD_OFFICE) => named,
+        start if label == "office" => {
+            let text = decode_text(start, start.len() == 1024).unwrap_or_default();
+            match kind {
+                _ if !looks_like_text(&text) || text.starts_with(RTF) => named,
+                PreviewKind::OfficeXlsx => PreviewKind::ExportedSheet,
+                _ => PreviewKind::ExportedDocument,
+            }
+        }
+        _ => named,
     }
 }
 
@@ -160,8 +213,9 @@ fn preview_folder(
     Ok(ok("folder", lines.join("\n"), 0, modified))
 }
 
-/// UTF-8, UTF-16 with a byte order mark (Notepad's "Unicode"), or else GBK,
-/// which older Chinese programs write. None if it is not text. `cut`: the file
+/// UTF-8, UTF-16 with a byte order mark (Notepad's "Unicode"), Shift-JIS, which
+/// the readme files of Japanese games are often in, or else GBK, which older
+/// Chinese programs write. None if it is not text. `cut`: the file
 /// goes on after `bytes`, which may then end inside a character.
 pub fn decode_text(bytes: &[u8], cut: bool) -> Option<String> {
     let utf16 = |unit: fn([u8; 2]) -> u16| {
@@ -187,6 +241,16 @@ pub fn decode_text(bytes: &[u8], cut: bool) -> Option<String> {
         }
         Err(_) => {}
     }
+    #[cfg(target_os = "windows")]
+    if hardly_utf8(&String::from_utf8_lossy(bytes)) && is_shift_jis(bytes, cut) {
+        const SHIFT_JIS: u32 = 932;
+        // Without half a character at the end, if the file is cut.
+        let whole = &bytes[..bytes.len() - usize::from(cut)];
+        let text = decode_as(SHIFT_JIS, bytes).or_else(|| decode_as(SHIFT_JIS, whole));
+        if text.is_some() {
+            return text;
+        }
+    }
     // Line by line: into the log of a program that writes UTF-8, others write
     // their messages in GBK. The end of a cut file may lack three bytes.
     let mut text = String::with_capacity(bytes.len());
@@ -205,27 +269,66 @@ fn decode_line(line: &[u8]) -> String {
     let utf8 = String::from_utf8_lossy(line);
     #[cfg(target_os = "windows")]
     {
-        // GBK read as UTF-8 hardly ever gives a Chinese character, but almost
-        // always something that is none.
-        let bad = utf8.matches('\u{FFFD}').count();
-        let chinese = utf8.chars().filter(|&c| c >= '\u{800}').count() - bad;
-        if chinese <= bad && !line.is_ascii() {
+        if hardly_utf8(&utf8) && !line.is_ascii() {
             return decode_damaged_gbk(line);
         }
     }
     utf8.into_owned()
 }
 
+/// GBK or Shift-JIS read as UTF-8 hardly ever gives a Chinese character or a
+/// kana, but almost always something that is none.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn hardly_utf8(read: &str) -> bool {
+    let bad = read.matches('\u{FFFD}').count();
+    read.chars().filter(|&c| c >= '\u{800}').count() - bad <= bad
+}
+
+/// Whether all of a text can be Shift-JIS and at least a quarter of its wide
+/// characters are kana. In GBK these bytes are characters that few use, such as
+/// 備 and 價: there, a character that is in use as well looks like one or two
+/// kana of half the width, which Japanese has seldom. A name such as 張學偉 is all
+/// of these, so one or two kana prove nothing.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn is_shift_jis(mut bytes: &[u8], cut: bool) -> bool {
+    let (mut wide, mut kana, mut half) = (0, 0, 0);
+    while !bytes.is_empty() {
+        bytes = match bytes {
+            [0..=0x7F, rest @ ..] => rest,
+            [0xA1..=0xDF, rest @ ..] => {
+                half += 1;
+                rest
+            }
+            [0x81..=0x9F | 0xE0..=0xFC, 0x40..=0x7E | 0x80..=0xFC, rest @ ..] => {
+                wide += 1;
+                if matches!(bytes, [0x82, 0x9F..=0xF1, ..] | [0x83, 0x40..=0x96, ..]) {
+                    kana += 1;
+                }
+                rest
+            }
+            [0x81..=0x9F | 0xE0..=0xFC] if cut => &[],
+            _ => return false,
+        };
+    }
+    kana >= 3 && kana > half && kana * 4 >= wide
+}
+
 /// Text in GB18030, which contains GBK and GB2312; None if it is not.
 #[cfg(target_os = "windows")]
 fn decode_gbk(bytes: &[u8]) -> Option<String> {
-    use windows::Win32::Globalization::{MultiByteToWideChar, MB_ERR_INVALID_CHARS};
     const GB18030: u32 = 54936;
+    decode_as(GB18030, bytes)
+}
+
+/// None if `bytes` are not all text in this encoding of Windows.
+#[cfg(target_os = "windows")]
+fn decode_as(code_page: u32, bytes: &[u8]) -> Option<String> {
+    use windows::Win32::Globalization::{MultiByteToWideChar, MB_ERR_INVALID_CHARS};
     // SAFETY: the binding passes both slices with their real lengths.
     unsafe {
-        let len = MultiByteToWideChar(GB18030, MB_ERR_INVALID_CHARS, bytes, None);
+        let len = MultiByteToWideChar(code_page, MB_ERR_INVALID_CHARS, bytes, None);
         let mut wide = vec![0u16; usize::try_from(len).ok().filter(|&n| n > 0)?];
-        MultiByteToWideChar(GB18030, MB_ERR_INVALID_CHARS, bytes, Some(&mut wide));
+        MultiByteToWideChar(code_page, MB_ERR_INVALID_CHARS, bytes, Some(&mut wide));
         Some(String::from_utf16_lossy(&wide))
     }
 }
@@ -304,6 +407,10 @@ fn extract_or_err(
 /// For a path on the network, or one that leads there.
 pub const NOT_LOCAL: &str = "不支持网络位置";
 
+/// Its name is here, what is in it is not (OneDrive).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const IN_THE_CLOUD: &str = "文件只在云端，打开后才会下载";
+
 /// A result can be older than the file.
 pub const GONE: &str = "文件不在了，可能已移走或删除";
 
@@ -345,7 +452,7 @@ pub fn build_preview(
         // Only in the cloud (OneDrive): a glance must not download it.
         const RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
         if metadata.file_attributes() & RECALL_ON_DATA_ACCESS != 0 {
-            return Ok(ok("binary", String::new(), size, modified));
+            return Ok(ok("binary", IN_THE_CLOUD.to_string(), size, modified));
         }
     }
 
@@ -353,8 +460,14 @@ pub fn build_preview(
         .extension()
         .map(|e| e.to_string_lossy().to_lowercase())
         .unwrap_or_default();
-    let kind = classify(&ext);
+    let kind = real_kind(path, &ext);
     let label = kind_label(kind);
+    // Such as a download that was only begun. A player or the picture would
+    // only say that it cannot be loaded. The size of a file that another program
+    // keeps to itself is not known, only that it cannot be opened.
+    if size == 0 && !["text", "binary"].contains(&label) && std::fs::File::open(path).is_ok() {
+        return Ok(ok("binary", "文件是空的".to_string(), size, modified));
+    }
 
     let preview = match kind {
         PreviewKind::Image => ok(label, asset_or_too_large(size, MAX_IMAGE), size, modified),
@@ -398,11 +511,18 @@ pub fn build_preview(
             size,
             modified,
         ),
+        PreviewKind::ExportedSheet | PreviewKind::ExportedDocument => {
+            let sheet = kind == PreviewKind::ExportedSheet;
+            match office::preview_export(path, sheet) {
+                Some(content) => ok(label, content, size, modified),
+                None => preview_text_file(path, size, modified),
+            }
+        }
         PreviewKind::Binary => {
             // Subtitles, lyrics, source code, a LICENSE…: far more kinds of
             // text files exist than `classify` can list.
             let preview = preview_text_file(path, size, modified);
-            if ext != "rtf" && looks_like_text(&preview.content) {
+            if looks_like_text(&preview.content) && !preview.content.starts_with(RTF) {
                 preview
             } else {
                 ok(label, String::new(), size, modified)
@@ -563,6 +683,48 @@ mod tests {
     }
 
     #[test]
+    fn shift_jis_is_told_from_gbk_by_its_kana() {
+        // はじめに, セーブデータ and 動作環境 in Shift-JIS.
+        let hajimeni = b"\x82\xCD\x82\xB6\x82\xDF\x82\xC9";
+        let save = b"\x83Z\x81[\x83u\x83f\x81[\x83^";
+        let system = b"\x93\xAE\x8D\xEC\x8A\xC2\x8B\xAB";
+        for text in [&hajimeni[..], save, &[&save[..], b"\r\n", system].concat()] {
+            assert!(is_shift_jis(text, false));
+        }
+        assert!(is_shift_jis(&hajimeni[..7], true) && !is_shift_jis(&hajimeni[..7], false));
+        // Only Chinese characters could be either; 安装说明 is GBK, and はじめに
+        // in UTF-8 only looks like Shift-JIS.
+        for text in [&system[..], b"\xB0\xB2\xD7\xB0\xCB\xB5\xC3\xF7", b"abc"] {
+            assert!(!is_shift_jis(text, false));
+        }
+        // 備份, 設備清單 and 周傑倫 - 青花瓷 in GBK, as names in a zip file: one
+        // character of each looks like a kana.
+        for text in [
+            &b"\x82\xE4\xB7\xDD"[..],
+            b"\xD4O\x82\xE4\xC7\xE5\x86\xCE",
+            b"\xD6\xDC\x82\xDC\x82\x90 - \xC7\xE0\xBB\xA8\xB4\xC9",
+            // 內側 and 張學偉.
+            b"\x83\xC8\x82\xC8",
+            b"\x8F\x88\x8CW\x82\xA5",
+        ] {
+            assert!(!is_shift_jis(text, false), "{text:x?}");
+        }
+        assert!(!hardly_utf8("はじめ\u{FFFD}"));
+        #[cfg(target_os = "windows")]
+        {
+            let text = |bytes: &[u8], cut| decode_text(bytes, cut).unwrap();
+            assert_eq!(text(hajimeni, false), "はじめに");
+            assert_eq!(text(&hajimeni[..7], true), "はじめ");
+            assert_eq!(
+                text(&[&save[..], b"\n", system].concat(), false),
+                "セーブデータ\n動作環境"
+            );
+            let damaged = &"はじめに".as_bytes()[..11];
+            assert_eq!(text(damaged, false), "はじめ\u{FFFD}");
+        }
+    }
+
+    #[test]
     fn unknown_files_are_shown_if_they_are_text() {
         let preview = |name: &str, bytes: &[u8]| {
             let path = std::env::temp_dir().join(format!("fz-{}-{name}", std::process::id()));
@@ -581,6 +743,65 @@ mod tests {
         assert_eq!(preview("c.dat", b"ab\xFF\xFF\x80c"), nothing);
         assert_eq!(preview("empty", b""), nothing);
         assert_eq!(preview("a.rtf", b"{\\rtf1 x}"), nothing);
+    }
+
+    #[test]
+    fn files_with_the_wrong_name_are_shown_as_what_they_are() {
+        use std::io::Write;
+        let package = |entry: &str, content: &str| {
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            let options = zip::write::SimpleFileOptions::default();
+            zip.start_file(entry, options).unwrap();
+            zip.write_all(content.as_bytes()).unwrap();
+            zip.finish().unwrap().into_inner()
+        };
+        let word = package("word/document.xml", "<w:p><w:t>合同</w:t></w:p>");
+        let sheet = "<sheetData><row><c><v>7</v></c></row></sheetData>";
+        let sheet = package("xl/worksheets/sheet1.xml", sheet);
+        let zip = package("a.txt", "a");
+        let page = "<html><table><tr><td>姓名</td><td>工资</td></tr></table></html>".as_bytes();
+        let preview = |name: &str, bytes: &[u8]| {
+            let path = std::env::temp_dir().join(format!("fz-{}-wrong-{name}", std::process::id()));
+            std::fs::write(&path, bytes).unwrap();
+            let preview = build_preview(&path, &|_| false).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            (preview.file_type, preview.content)
+        };
+        for (name, bytes, kind, content) in [
+            ("a.doc", &word[..], "office", "📝 Word 文档\n\n合同"),
+            ("a.docx", &sheet, "office", "📊 Excel 工作表预览\n\n7"),
+            ("a.xls", &sheet, "office", "📊 Excel 工作表预览\n\n7"),
+            ("b.xls", page, "office", "📊 Excel 工作表预览\n\n姓名\t工资"),
+            (
+                "b.xlsx",
+                page,
+                "office",
+                "📊 Excel 工作表预览\n\n姓名\t工资",
+            ),
+            ("b.doc", page, "office", "📝 Word 文档\n\n姓名\t工资"),
+            (
+                "c.xls",
+                b"a\tb\n1\t2",
+                "office",
+                "📊 Excel 工作表预览\n\na\tb\n1\t2",
+            ),
+            ("d.xls", b"a,b\n1,2", "text", "a,b\n1,2"),
+            ("d.xlsx", b"a,b\n1,2", "text", "a,b\n1,2"),
+            ("e.doc", b"{\\rtf1 x}", "binary", ""),
+            ("f.xls", b"\xD0\xCF\x11\xE0 old", "binary", ""),
+            ("g.zip", b"", "binary", "文件是空的"),
+            ("g.jpg", b"", "binary", "文件是空的"),
+        ] {
+            let found = preview(name, bytes);
+            assert_eq!(found, (kind.to_string(), content.to_string()), "{name}");
+        }
+        for name in ["a.rar", "a.7z", "a.tar", "a.gz"] {
+            let (kind, content) = preview(name, &zip);
+            assert_eq!(kind, "archive");
+            assert!(content.contains("📄 a.txt"), "{name}: {content}");
+        }
+        let (_, content) = preview("a.zip", b"Rar!\x1a\x07\x00");
+        assert!(content.contains("RAR"), "{content}");
     }
 
     #[test]

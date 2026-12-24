@@ -37,10 +37,6 @@ pub struct GlassSettings {
     pub z_radius: f64,
     #[serde(default = "default_opacity")]
     pub opacity: f64,
-    #[serde(default = "default_shadow_opacity")]
-    pub shadow_opacity: f64,
-    #[serde(default = "default_shadow_spread")]
-    pub shadow_spread: f64,
     #[serde(default = "default_distortion")]
     pub distortion: f64,
     #[serde(default = "default_saturation")]
@@ -131,12 +127,6 @@ fn default_z_radius() -> f64 {
 fn default_opacity() -> f64 {
     1.00
 }
-fn default_shadow_opacity() -> f64 {
-    0.00
-}
-fn default_shadow_spread() -> f64 {
-    0.00
-}
 fn default_distortion() -> f64 {
     0.00
 }
@@ -170,8 +160,6 @@ impl Default for GlassSettings {
             corner_radius: default_corner_radius(),
             z_radius: default_z_radius(),
             opacity: default_opacity(),
-            shadow_opacity: default_shadow_opacity(),
-            shadow_spread: default_shadow_spread(),
             distortion: default_distortion(),
             saturation: default_saturation(),
             brightness: default_brightness(),
@@ -260,6 +248,40 @@ pub fn get_settings_path(app_handle: &AppHandle) -> Option<PathBuf> {
     Some(config_dir)
 }
 
+/// The usual slips of a line added by hand: no comma before it, one left at the
+/// end, or the signs of a Chinese input method.
+fn mend_commas(json: &str) -> String {
+    let mut mended = String::with_capacity(json.len() + 1);
+    let mut in_text = false;
+    let mut escaped = false;
+    // The last sign before the blanks, and where it ends.
+    let mut last = (' ', 0);
+    for c in json.chars() {
+        let c = match c {
+            '，' if !in_text => ',',
+            '：' if !in_text => ':',
+            c => c,
+        };
+        if !in_text && !c.is_whitespace() {
+            let (before, end) = last;
+            if c == '"' && (before.is_ascii_alphanumeric() || "\"}]".contains(before)) {
+                mended.insert(end, ',');
+            } else if "}]".contains(c) && before == ',' {
+                mended.remove(end - 1);
+            }
+        }
+        mended.push(c);
+        if in_text || !c.is_whitespace() {
+            last = (c, mended.len());
+        }
+        if c == '"' && !escaped {
+            in_text = !in_text;
+        }
+        escaped = in_text && c == '\\' && !escaped;
+    }
+    mended
+}
+
 /// Reads a settings file, which people also edit by hand: with a byte order
 /// mark, as some editors write, and leaving out the entries that make no
 /// sense. False if something was left out.
@@ -268,8 +290,12 @@ fn parse_settings(content: &str) -> (Settings, bool) {
     if let Ok(settings) = serde_json::from_str(content) {
         return (settings, true);
     }
+    let content = mend_commas(content);
+    if let Ok(settings) = serde_json::from_str(&content) {
+        return (settings, true);
+    }
     let mut good = serde_json::Map::new();
-    if let Ok(serde_json::Value::Object(entries)) = serde_json::from_str(content) {
+    if let Ok(serde_json::Value::Object(entries)) = serde_json::from_str(&content) {
         for (key, value) in entries {
             let entry = serde_json::Map::from_iter([(key.clone(), value.clone())]);
             if serde_json::from_value::<Settings>(entry.into()).is_ok() {
@@ -542,9 +568,31 @@ mod tests {
         assert_eq!(settings.recent_apps, ["a.lnk"]);
         assert!(settings.web_engines.contains_key("z"));
 
-        // A missing comma: nothing can be read.
-        let (settings, complete) = parse_settings(r#"{"theme": "light" "autostart": true}"#);
+        // A quote that never ends: nothing can be read.
+        let (settings, complete) = parse_settings(r#"{"theme": "light, "autostart": true}"#);
         assert_eq!((settings.theme.as_str(), complete), ("dark", false));
+    }
+
+    #[test]
+    fn a_search_engine_added_without_its_comma_does_not_reset_everything() {
+        for lines in [
+            // Before it, after it, and in Chinese.
+            "\"bi\": \"https://bing.com/?q={}\"\n    \"z\": \"https://zhihu.com/a,b?q={}\"",
+            "\"bi\": \"https://bing.com/?q={}\",\n    \"z\": \"https://zhihu.com/a,b?q={}\",\n",
+            "\"bi\"：\"https://bing.com/?q={}\"，\n    \"z\": \"https://zhihu.com/a,b?q={}\"",
+        ] {
+            let file = format!(
+                "{{\n  \"autostart\": true\n  \"web_engines\": {{\n    {lines}\n  }}\n  \"theme\": \"light\"\n}}"
+            );
+            let (settings, complete) = parse_settings(&file);
+            assert!(complete && settings.autostart, "{file}");
+            assert_eq!(settings.theme, "light");
+            assert_eq!(settings.web_engines["z"], "https://zhihu.com/a,b?q={}");
+            assert_eq!(settings.web_engines.len(), 2);
+        }
+        // Texts stay as they are, whatever is in them.
+        let odd = r#"{"a": "x\\", "b": "say \"hi\" ，：,}"}"#;
+        assert_eq!(mend_commas(odd), odd);
     }
 
     #[test]

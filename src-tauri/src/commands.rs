@@ -716,6 +716,21 @@ pub fn show_and_focus_window(window: &tauri::WebviewWindow) {
     }
 }
 
+/// Hides the launcher once another window has taken its place in front. The page
+/// alone cannot tell: summoned again a moment ago, it may not know yet.
+#[tauri::command]
+pub fn hide_if_left(window: tauri::WebviewWindow) {
+    #[cfg(target_os = "windows")]
+    {
+        // SAFETY: takes nothing.
+        let front = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+        if window.hwnd().is_ok_and(|own| own.0 == front.0) {
+            return;
+        }
+    }
+    let _ = window.hide();
+}
+
 fn toggle_window_visibility(window: &tauri::WebviewWindow) {
     let is_visible = window.is_visible().unwrap_or(false);
     let is_focused = window.is_focused().unwrap_or(false);
@@ -1355,8 +1370,8 @@ pub fn forget_files(app: &AppHandle) {
     *walks = Default::default();
 }
 
-/// Desktop, Documents, Downloads and Pictures, where Windows has them now:
-/// OneDrive's backup and the user can move them.
+/// Desktop, Documents, Downloads, Pictures, Music and Videos, where Windows has
+/// them now: OneDrive's backup and the user can move them.
 fn user_folders(app: &AppHandle) -> Vec<std::path::PathBuf> {
     let paths = app.path();
     [
@@ -1364,6 +1379,8 @@ fn user_folders(app: &AppHandle) -> Vec<std::path::PathBuf> {
         paths.document_dir(),
         paths.download_dir(),
         paths.picture_dir(),
+        paths.audio_dir(),
+        paths.video_dir(),
     ]
     .into_iter()
     .flatten()

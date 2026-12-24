@@ -29,9 +29,10 @@ use crate::commands::AppState;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Manager, WebviewWindow};
+use tauri::{include_image, Manager, WebviewWindow};
 
 /// What a left click on the tray icon does. A click takes the focus from the
 /// launcher, which then puts itself away: that click was meant to close it.
@@ -67,19 +68,16 @@ static ASKED_FOR: AtomicBool = AtomicBool::new(false);
 fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let handle = app.handle();
 
-    let Some(tray_icon) = app.default_window_icon() else {
-        eprintln!("[FromZero] Warning: No default window icon available, skipping tray icon setup");
-        return Ok(());
-    };
-
     let quit_i = MenuItem::with_id(handle, "quit", "退出 FromZero Launcher", true, None::<&str>)?;
     let show_i = MenuItem::with_id(handle, "show", "呼出启动器", true, None::<&str>)?;
     let menu = Menu::with_items(handle, &[&show_i, &quit_i])?;
 
     let state = handle.state::<AppState>();
     let tooltip = commands::shortcut_status(state.clone()).tray_tooltip();
+    let screen = app.primary_monitor().ok().flatten();
+    let scale = screen.map_or(1.0, |s| s.scale_factor());
     let tray = TrayIconBuilder::new()
-        .icon(tray_icon.clone())
+        .icon(tray_image(scale))
         .tooltip(tooltip)
         .menu(&menu)
         .show_menu_on_left_click(false)
@@ -140,6 +138,24 @@ fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+/// The tray icon at the size this screen shows it. Every size is a drawing of
+/// its own: the large one shrunk to 16 pixels is a blur.
+fn tray_image(scale: f64) -> Image<'static> {
+    let shown = (16.0 * scale).round() as u32;
+    let largest = include_image!("icons/tray/64.png");
+    [
+        include_image!("icons/tray/16.png"),
+        include_image!("icons/tray/20.png"),
+        include_image!("icons/tray/24.png"),
+        include_image!("icons/tray/32.png"),
+        include_image!("icons/tray/40.png"),
+        include_image!("icons/tray/48.png"),
+    ]
+    .into_iter()
+    .find(|image| image.width() >= shown)
+    .unwrap_or(largest)
 }
 
 /// WebView2 is a browser and has its keys: F5 reloads the page, Ctrl+P prints
@@ -258,6 +274,7 @@ pub fn run() {
             commands::scan_apps,
             commands::search_apps,
             commands::launch_app,
+            commands::hide_if_left,
             commands::open_folder,
             commands::show_in_folder,
             commands::open_search,
@@ -488,5 +505,13 @@ mod tests {
         clicks.focus_lost = Some(Instant::now());
         assert!(clicks.released(false));
         assert!(!clicks.double);
+    }
+
+    #[test]
+    fn the_tray_icon_is_the_one_drawn_for_the_screen() {
+        for (scale, width) in [(1.0, 16), (1.25, 20), (1.5, 24), (1.75, 32), (2.0, 32)] {
+            assert_eq!(tray_image(scale).width(), width);
+        }
+        assert_eq!(tray_image(5.0).width(), 64);
     }
 }

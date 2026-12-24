@@ -1,6 +1,6 @@
 use crate::libraries::{self, Game};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -93,9 +93,28 @@ fn removes_or_explains(shortcut: &Shortcut) -> bool {
         })
 }
 
+fn in_start_menu(shortcut: &Shortcut) -> bool {
+    shortcut.path.contains("\\Start Menu\\")
+}
+
+/// Chrome and Edge write into their shortcuts where each of them is, which would
+/// tell the one on the desktop from the one in the Start Menu.
+fn without_place(arguments: &str) -> String {
+    const PLACE: &str = "--source-shortcut-location=";
+    let words = arguments.split(' ').filter(|word| !word.starts_with(PLACE));
+    words.collect::<Vec<_>>().join(" ").trim().to_string()
+}
+
 fn shortcut_apps(shortcuts: Vec<Shortcut>, icons_dir: &Path) -> Vec<AppItem> {
     let mut apps = Vec::with_capacity(shortcuts.len());
     let mut seen = HashSet::new();
+    // How many shortcuts of the Start Menu a program has. With only one, that is
+    // the program itself, whatever it is told ("taskmgr.exe /7"), unless it is a
+    // file to open or a web app that the program shows.
+    let mut start_menu = HashMap::new();
+    for item in shortcuts.iter().filter(|s| in_start_menu(s)) {
+        *start_menu.entry(item.target.to_lowercase()).or_insert(0) += 1;
+    }
     for item in shortcuts {
         if item.name.trim().is_empty() || removes_or_explains(&item) {
             continue;
@@ -107,10 +126,16 @@ fn shortcut_apps(shortcuts: Vec<Shortcut>, icons_dir: &Path) -> Vec<AppItem> {
         } else {
             item.target.to_lowercase()
         };
-        let key = (target, item.arguments.to_lowercase());
+        let arguments = without_place(&item.arguments).to_lowercase();
+        let own_name = arguments.is_empty()
+            || (start_menu.get(&target) == Some(&1)
+                && in_start_menu(&item)
+                && !arguments.contains(['.', '\\'])
+                && !arguments.contains("--app-id="));
+        let key = (target, arguments);
         if seen.insert(key) {
             let mut app = make_app_item(item.name, item.path, item.target, icons_dir);
-            if !item.arguments.is_empty() {
+            if !own_name {
                 app.program.clear();
             }
             apps.push(app);
@@ -260,8 +285,9 @@ fn read_shortcuts(_files: &[PathBuf]) -> Result<Vec<Shortcut>, String> {
     Ok(Vec::new())
 }
 
+const PROGRAMS: &str = "Microsoft\\Windows\\Start Menu\\Programs";
+
 pub fn scan_start_menu(app_handle: &AppHandle) -> Result<Vec<AppItem>, String> {
-    const PROGRAMS: &str = "Microsoft\\Windows\\Start Menu\\Programs";
     let common = std::env::var_os("ProgramData").unwrap_or_else(|| "C:\\ProgramData".into());
     let mut roots = vec![PathBuf::from(common).join(PROGRAMS)];
     if let Some(user) = std::env::var_os("APPDATA") {
@@ -316,6 +342,22 @@ pub fn scan_start_menu(app_handle: &AppHandle) -> Result<Vec<AppItem>, String> {
     Ok(apps)
 }
 
+/// A shortcut on the desktop that has its program do something, such as start a
+/// game in an emulator.
+fn only_uses_program(app: &AppItem) -> bool {
+    app.program.is_empty()
+        && app.target.to_lowercase().ends_with(".exe")
+        && !app.path.contains(PROGRAMS)
+}
+
+/// The programs that the shortcuts among `apps` stand for.
+fn listed_programs(apps: &[AppItem]) -> HashSet<String> {
+    apps.iter()
+        .filter(|app| !only_uses_program(app))
+        .map(|app| app.target.to_lowercase())
+        .collect()
+}
+
 /// The games that the stores' own shortcuts among `apps` open.
 fn shortcut_games(apps: &[AppItem]) -> HashSet<String> {
     apps.iter()
@@ -360,7 +402,7 @@ fn add_games(
 /// After a new look at the Start Menu alone: the games and portable programs
 /// found before, unless the Start Menu has them now.
 pub fn keep_libraries(apps: &mut Vec<AppItem>, previous: &[AppItem]) {
-    let known: HashSet<String> = apps.iter().map(|a| a.target.to_lowercase()).collect();
+    let known = listed_programs(apps);
     let with_shortcut = shortcut_games(apps);
     apps.extend(
         previous
@@ -389,7 +431,9 @@ pub fn moved_to<'a>(old: &str, apps: &'a [AppItem]) -> Option<&'a str> {
     if apps.iter().any(|app| app.path == old) {
         return None;
     }
-    let same_program = |app: &&AppItem| app.target.eq_ignore_ascii_case(old);
+    // The link of a store's game stands for the game.
+    let stands_for = |app: &AppItem| !(app.path.ends_with(".lnk") && only_uses_program(app));
+    let same_program = |app: &&AppItem| app.target.eq_ignore_ascii_case(old) && stands_for(app);
     if let Some(app) = apps.iter().find(same_program) {
         return Some(&app.path);
     }
@@ -1002,7 +1046,7 @@ pub fn scan_libraries(app_handle: &AppHandle, apps: &mut Vec<AppItem>, previous:
 
     // Seed dedup with Start Menu targets so a game already pinned there isn't
     // duplicated by the drive walk.
-    let mut seen: HashSet<String> = apps.iter().map(|a| a.target.to_lowercase()).collect();
+    let mut seen = listed_programs(apps);
     add_games(apps, libraries::installed(), &mut seen, &icons_dir);
     let mut state = ScanState::new(&icons_dir, seen);
 
@@ -1491,6 +1535,44 @@ mod tests {
     }
 
     #[test]
+    fn a_program_is_found_by_its_own_name_whatever_its_only_shortcut_tells_it() {
+        let program = |all: &[(&str, &str, &str)]| {
+            let shortcuts = all.iter().map(|(dir, target, arguments)| Shortcut {
+                name: "App".into(),
+                path: format!("C:\\{dir}\\App.lnk"),
+                target: target.to_string(),
+                arguments: arguments.to_string(),
+            });
+            let apps = shortcut_apps(shortcuts.collect(), Path::new(""));
+            apps[0].program.clone()
+        };
+        let menu = "Start Menu";
+        let task_manager = (menu, "C:\\taskmgr.exe", "/7");
+        assert_eq!(program(&[task_manager]), "taskmgr");
+        assert_eq!(
+            program(&[(
+                menu,
+                "C:\\Discord\\Update.exe",
+                "--processStart Discord.exe"
+            )]),
+            ""
+        );
+        assert_eq!(program(&[("Desktop", "C:\\yuzu.exe", "-f 1")]), "");
+        // YouTube, installed as an app: not an answer to "chrome".
+        let web_app = (
+            menu,
+            "C:\\chrome_proxy.exe",
+            "--profile-directory=Default --app-id=agimnkijcaahngcdmfeangaknmldooml",
+        );
+        assert_eq!(program(&[web_app]), "");
+        let chrome = "C:\\chrome.exe";
+        assert_eq!(
+            program(&[(menu, chrome, "--app-id=mail"), (menu, chrome, "")]),
+            ""
+        );
+    }
+
+    #[test]
     fn a_program_with_shortcuts_in_two_places_is_listed_once() {
         let shortcut = |path: &str, target: &str, arguments: &str| Shortcut {
             name: path.to_string(),
@@ -1511,14 +1593,89 @@ mod tests {
             shortcut("photos.lnk", "D:\\Photos", ""),
             shortcut("essay.lnk", "D:\\essay.docx", ""),
         ];
+        let chrome =
+            |path: &str, arguments: &str| shortcut(path, "C:\\Chrome\\chrome.exe", arguments);
+        let browser = [
+            chrome("menu chrome.lnk", "--source-shortcut-location=start-menu"),
+            chrome("chrome.lnk", "--source-shortcut-location=desktop"),
+            chrome(
+                "mail.lnk",
+                "--source-shortcut-location=desktop --app-id=mail",
+            ),
+        ];
         let all = menu
             .into_iter()
-            .chain(desktop.into_iter().filter(starts_program));
-        let names: Vec<_> = shortcut_apps(all.collect(), Path::new(""))
-            .into_iter()
-            .map(|app| app.name)
-            .collect();
-        assert_eq!(names, ["menu app.lnk", "menu game.url", "only here.lnk"]);
+            .chain(desktop.into_iter().filter(starts_program))
+            .chain(browser);
+        let apps = shortcut_apps(all.collect(), Path::new(""));
+        let names: Vec<_> = apps.iter().map(|app| app.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "menu app.lnk",
+                "menu game.url",
+                "only here.lnk",
+                "menu chrome.lnk",
+                "mail.lnk"
+            ]
+        );
+        assert_eq!(apps[3].program, "chrome");
+        assert_eq!(apps[4].program, "");
+    }
+
+    #[test]
+    fn a_game_on_the_desktop_does_not_hide_its_emulator() {
+        let emulator = "D:\\Yuzu\\yuzu.exe";
+        let names = |path: &str, arguments: &str| {
+            let shortcut = Shortcut {
+                name: "Zelda".into(),
+                path: path.into(),
+                target: emulator.into(),
+                arguments: arguments.into(),
+            };
+            let mut apps = shortcut_apps(vec![shortcut], Path::new(""));
+            let mut state = ScanState::new(Path::new(""), listed_programs(&apps));
+            state.push_app("Yuzu".into(), Path::new(emulator));
+            let menu = apps.clone();
+            state.add_to(&mut apps, &[]);
+            // Nor when only the shortcuts are read again.
+            let mut again = menu;
+            keep_libraries(&mut again, &apps);
+            assert_eq!(again, apps);
+            apps.into_iter().map(|a| a.name).collect::<Vec<_>>()
+        };
+        let desktop = "C:\\Users\\me\\Desktop\\Zelda.lnk";
+        let menu = format!("C:\\ProgramData\\{PROGRAMS}\\Zelda.lnk");
+        assert_eq!(names(desktop, "-f -g D:\\zelda.nsp"), ["Zelda", "Yuzu"]);
+        assert_eq!(names(desktop, ""), ["Zelda"]);
+        // An installed program, started as its maker wants.
+        assert_eq!(names(&menu, "/start"), ["Zelda"]);
+    }
+
+    #[test]
+    fn a_game_does_not_inherit_the_place_of_its_emulator() {
+        let shortcut = |name: &str, arguments: &str| Shortcut {
+            name: name.into(),
+            path: format!("C:\\Users\\me\\Desktop\\{name}.lnk"),
+            target: "D:\\Yuzu 1.1\\yuzu.exe".into(),
+            arguments: arguments.into(),
+        };
+        let game = shortcut("Zelda", "-f -g D:\\zelda.nsp");
+        let mut apps = shortcut_apps(vec![game], Path::new(""));
+        let old = "D:\\Yuzu 1.1\\yuzu.exe";
+        // The drive is not there.
+        assert_eq!(moved_to(old, &apps), None);
+        // A new version, or a shortcut of its own, does.
+        let new = "D:\\Yuzu 1.2\\yuzu.exe";
+        apps.push(make_app_item(
+            "Yuzu".into(),
+            new.into(),
+            new.into(),
+            "".as_ref(),
+        ));
+        assert_eq!(moved_to(old, &apps), Some(new));
+        apps.extend(shortcut_apps(vec![shortcut("Yuzu", "")], Path::new("")));
+        assert_eq!(moved_to(old, &apps), Some(apps[2].path.as_str()));
     }
 
     #[test]
