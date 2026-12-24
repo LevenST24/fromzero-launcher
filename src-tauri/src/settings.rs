@@ -37,10 +37,6 @@ pub struct GlassSettings {
     pub z_radius: f64,
     #[serde(default = "default_opacity")]
     pub opacity: f64,
-    #[serde(default = "default_shadow_opacity")]
-    pub shadow_opacity: f64,
-    #[serde(default = "default_shadow_spread")]
-    pub shadow_spread: f64,
     #[serde(default = "default_distortion")]
     pub distortion: f64,
     #[serde(default = "default_saturation")]
@@ -131,12 +127,6 @@ fn default_z_radius() -> f64 {
 fn default_opacity() -> f64 {
     1.00
 }
-fn default_shadow_opacity() -> f64 {
-    0.00
-}
-fn default_shadow_spread() -> f64 {
-    0.00
-}
 fn default_distortion() -> f64 {
     0.00
 }
@@ -170,8 +160,6 @@ impl Default for GlassSettings {
             corner_radius: default_corner_radius(),
             z_radius: default_z_radius(),
             opacity: default_opacity(),
-            shadow_opacity: default_shadow_opacity(),
-            shadow_spread: default_shadow_spread(),
             distortion: default_distortion(),
             saturation: default_saturation(),
             brightness: default_brightness(),

@@ -54,8 +54,6 @@ const SLIDER_DEFS = [
   { id: "slider-corner-radius", valId: "val-corner-radius", key: "cornerRadius", isFloat: false },
   { id: "slider-z-radius", valId: "val-z-radius", key: "zRadius", isFloat: false },
   { id: "slider-opacity", valId: "val-opacity", key: "opacity", isFloat: true, precision: 2 },
-  { id: "slider-shadow-opacity", valId: "val-shadow-opacity", key: "shadowOpacity", isFloat: true, precision: 2 },
-  { id: "slider-shadow-spread", valId: "val-shadow-spread", key: "shadowSpread", isFloat: false },
   { id: "slider-squircle-n", valId: "val-squircle-n", key: "squircleN", isFloat: true, precision: 1 },
   { id: "slider-search-height", valId: "val-search-height", key: "searchHeight", isFloat: false },
   { id: "slider-search-offset", valId: "val-search-offset", key: "searchOffset", isFloat: false },
