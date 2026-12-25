@@ -13,7 +13,7 @@ export const DEFAULT_GLASS_SETTINGS = {
   strength: 28,
   searchHeight: 46,
   searchOffset: 10,
-  resultsHeight: 280,
+  resultsHeight: 327,
   edgeHl: 0.6,
   specular: 0.6,
   fresnel: 1.0,
@@ -26,7 +26,7 @@ export const DEFAULT_GLASS_SETTINGS = {
   tintStrength: 0.15,
   bevelMode: false,
   chroma: 0.12,
-  squircleN: 4.5,
+  squircleN: 2.5,
 };
 
 // camelCase (frontend) -> snake_case (settings.json / Rust) key mapping

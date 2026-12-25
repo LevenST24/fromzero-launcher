@@ -33,14 +33,16 @@ function formatFileSize(bytes) {
   return `${size.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
 }
 
+// 12月3日 14:20, or 2024年12月3日 for one of another year.
 function formatDate(unixSec) {
-  if (!unixSec) return "—";
-  return new Date(unixSec * 1000).toLocaleString("zh-CN", {
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
+  const date = new Date(unixSec * 1000);
+  const thisYear = date.getFullYear() === new Date().getFullYear();
+  return date.toLocaleString("zh-CN", {
+    month: "long",
+    day: "numeric",
+    ...(thisYear
+      ? { hour: "2-digit", minute: "2-digit" }
+      : { year: "numeric" }),
   });
 }
 
@@ -181,6 +183,88 @@ function sheetTable(text) {
   return table;
 }
 
+let flight = null;
+
+/** The picture flies from the icon of its row to its place in the preview. */
+function flyIn(img) {
+  if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  const list = document.getElementById("results-left-col");
+  const icon = list?.querySelector(".result-item.selected .result-icon");
+  const layer = document.getElementById("results-area");
+  if (!icon || !layer) return;
+  img.style.animation = "none"; // This is its way in, instead of the fade.
+  const from = icon.getBoundingClientRect();
+  const to = img.getBoundingClientRect();
+  const view = list.getBoundingClientRect();
+  if (!to.width || !to.height) return;
+  if (from.top < view.top || from.bottom > view.bottom) return;
+
+  // A copy, since the preview cuts off what leaves it.
+  const copy = img.cloneNode();
+  copy.className = "flying-picture";
+  copy.alt = "";
+  copy.decoding = "sync";
+  const origin = layer.getBoundingClientRect();
+  copy.style.left = `${to.left - origin.left}px`;
+  copy.style.top = `${to.top - origin.top}px`;
+  copy.style.width = `${to.width}px`;
+  copy.style.height = `${to.height}px`;
+  // It starts as the square in the middle of the picture, as large as the icon.
+  const side = Math.min(to.width, to.height);
+  const scale = from.width / side;
+  const x = from.left + from.width / 2 - (to.left + to.width / 2);
+  const y = from.top + from.height / 2 - (to.top + to.height / 2);
+  const cut = `${(to.height - side) / 2}px ${(to.width - side) / 2}px`;
+  layer.appendChild(copy);
+  img.style.visibility = "hidden";
+  const animation = copy.animate(
+    [
+      {
+        transform: `translate(${x}px, ${y}px) scale(${scale})`,
+        clipPath: `inset(${cut} round ${6 / scale}px)`,
+        opacity: 0.4,
+      },
+      { opacity: 1, offset: 0.3 },
+      { transform: "none", clipPath: "inset(0px 0px round 10px)" },
+    ],
+    { duration: 260, easing: "cubic-bezier(0.2, 0.8, 0.2, 1)" },
+  );
+  const land = () => {
+    animation.onfinish = null;
+    copy.remove();
+    img.style.visibility = "";
+    if (flight === land) flight = null;
+  };
+  flight = land;
+  animation.onfinish = land;
+}
+
+/** The backend marks each entry with a folder or file emoji, and ends a file in
+ *  an archive with its size. Other lines, such as how many more there are, have
+ *  no mark. */
+function entryList(text) {
+  const list = document.createElement("ul");
+  list.className = "folder-list";
+  for (const line of text.split("\n")) {
+    if (!line.trim()) continue;
+    const [, mark, name, size] = line.match(/^(📁|📄|📦)?\s*(.*?)(?: {2}\(([\d.]+ [KMGT]?B|—)\))?$/su);
+    const entry = document.createElement("li");
+    if (mark === "📁") entry.append(createLineIcon("folder"));
+    if (mark === "📄") entry.append(createLineIcon("file"));
+    const label = document.createElement("span");
+    label.textContent = name;
+    entry.append(label);
+    if (size) {
+      const end = document.createElement("span");
+      end.className = "entry-size";
+      end.textContent = size;
+      entry.append(end);
+    }
+    list.appendChild(entry);
+  }
+  return list;
+}
+
 /**
  * Frontend preview renderers keyed by backend `file_type`.
  * Asset media: content === "asset" → convertFileSrc(path).
@@ -199,6 +283,19 @@ const PREVIEW_RENDERERS = {
     img.alt = item.data.name || "";
     img.loading = "lazy";
     img.decoding = "async";
+    img.onload = () => {
+      if (!el.contains(img)) return;
+      // One that took long may come when another row is selected already.
+      const selected = state.filteredItems[state.selectedIndex];
+      if (selected?.data?.path === item.data.path) flyIn(img);
+      const meta = document.getElementById("preview-meta");
+      if (!meta) return;
+      // The size takes the place of "图片", which anyone can see. A drawing
+      // (SVG) has none of its own.
+      if (item.data.extension?.toLowerCase() === "svg") return;
+      const others = meta.textContent.split(" · ").filter((part) => part !== TYPE_LABELS.image);
+      meta.textContent = [`${img.naturalWidth} × ${img.naturalHeight}`, ...others].join(" · ");
+    };
     img.onerror = () => {
       if (!el.contains(img)) return;
       clearChildren(el);
@@ -314,35 +411,21 @@ const PREVIEW_RENDERERS = {
     if (sheet && sheet !== "（没有内容）") return void el.appendChild(sheetTable(sheet));
     const pre = document.createElement("pre");
     pre.className = "preview-office";
-    pre.textContent = preview.content;
+    // Without the title line of the backend: the icon and the name say it.
+    pre.textContent = preview.content.replace(/^📝[^\n]*\n\n|^📑 /u, "");
     el.appendChild(pre);
   },
   archive(el, _item, preview) {
     if (!preview.content) return appendPreviewEmpty(el, "无法读取压缩包");
-    const pre = document.createElement("pre");
-    pre.className = "preview-archive";
-    pre.textContent = preview.content;
-    el.appendChild(pre);
+    // Without its mark it is no list, but says why there is none.
+    if (!preview.content.startsWith("📦")) return appendPreviewEmpty(el, preview.content);
+    // Its size already stands under the name.
+    el.appendChild(entryList(preview.content.replace(/^(📦[^\n]*) · 大小 [^\n]*/u, "$1")));
   },
   folder(el, _item, preview) {
-    const ul = document.createElement("ul");
-    ul.className = "folder-list";
-    if (preview.content) {
-      preview.content.split("\n").forEach((line) => {
-        if (!line.trim()) return;
-        const li = document.createElement("li");
-        // The backend marks each entry with a folder or file emoji. The last
-        // line, how many more there are, has none.
-        const [, mark, text] = line.match(/^(📁|📄)?\s*(.*)$/su);
-        const name = document.createElement("span");
-        name.textContent = text;
-        if (mark) li.append(createLineIcon(mark === "📁" ? "folder" : "file"));
-        li.append(name);
-        ul.appendChild(li);
-      });
-    }
-    if (!ul.childElementCount) return appendPreviewEmpty(el, "空文件夹");
-    el.appendChild(ul);
+    const list = entryList(preview.content ?? "");
+    if (!list.childElementCount) return appendPreviewEmpty(el, "空文件夹");
+    el.appendChild(list);
   },
   binary(el, _item, preview) {
     appendPreviewEmpty(el, preview.content || "不可直接预览");
@@ -350,6 +433,7 @@ const PREVIEW_RENDERERS = {
 };
 
 function renderPreviewBody(previewContent, item, preview) {
+  flight?.();
   clearChildren(previewContent);
   // Filled again at once, it would stay where the last file was scrolled to.
   previewContent.scrollTop = 0;
@@ -429,6 +513,7 @@ async function showPreview(item) {
     return;
   }
 
+  flight?.();
   previewMeta.textContent = "加载中…";
   clearChildren(previewContent);
 
@@ -458,6 +543,7 @@ export function holdPreview() {
 export function hidePreview() {
   clearTimeout(previewDebounceTimeout);
   cancelPdfFetch();
+  flight?.();
   previewRequestId++; // cancel in-flight showPreview
   activePreviewPath = null;
   const previewPanel = document.getElementById("preview-panel");

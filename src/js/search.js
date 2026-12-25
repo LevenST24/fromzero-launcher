@@ -48,6 +48,25 @@ export function getEngineName(prefix) {
   return prefix.charAt(0).toUpperCase() + prefix.slice(1);
 }
 
+const homeView = document.getElementById("results-left-col");
+let shownHomeRows = 0;
+
+/** As many rows of cards as fit: the title and the edges take 34px, a row 85px
+ *  and a gap. */
+function homeRows() {
+  const height = homeView?.clientHeight;
+  const rows = height ? Math.floor((height - 34 + 8) / (85 + 8)) : 3;
+  return Math.min(Math.max(rows, 1), 3);
+}
+
+// The search bar takes a moment to reach a new height or place, and the home
+// page has its final height only then.
+if (homeView) {
+  new ResizeObserver(() => {
+    if (shownHomeRows && homeRows() !== shownHomeRows) renderRecentApps();
+  }).observe(homeView);
+}
+
 export function renderRecentApps() {
   if (!recentGrid) return;
   clearChildren(recentGrid);
@@ -55,16 +74,8 @@ export function renderRecentApps() {
   if (isHome()) searchInput?.removeAttribute("aria-activedescendant");
   updateHints();
 
-  // Dynamic row slicing based on left column client height
-  const leftCol = document.getElementById("results-left-col");
-  let maxApps = 8;
-  if (leftCol) {
-    const colHeight = leftCol.clientHeight;
-    // Two rows of cards (8 apps) need 220px; below that show one row (4 apps).
-    if (colHeight > 0 && colHeight < 220) {
-      maxApps = 4;
-    }
-  }
+  shownHomeRows = homeRows();
+  const maxApps = HOME_COLUMNS * shownHomeRows;
 
   const recentApps = (state.settings.recent_apps || [])
     .map((path) => state.appsByPath.get(path))
@@ -557,6 +568,7 @@ export function handleSearch({ deferFiles = false, keys = {} } = {}) {
     hidePreview();
     if (resultsList) clearChildren(resultsList);
     lastRenderedSelectedIndex = -1;
+    placeLens();
     updateHints();
     return;
   }
@@ -738,6 +750,18 @@ async function startSearch(search, deferFiles) {
 /** Tracks last selected DOM index to avoid O(n) classList thrash on hover */
 let lastRenderedSelectedIndex = -1;
 
+const lens = document.getElementById("selection-lens");
+
+/** Moves the glass under the selected row. It does not glide when it was hidden. */
+function placeLens() {
+  if (!lens) return;
+  const index = lastRenderedSelectedIndex;
+  lens.hidden = index < 0;
+  if (index < 0) return;
+  lens.style.setProperty("--row", index);
+  lens.classList.toggle("danger", !!state.filteredItems[index]?.confirmed);
+}
+
 function hasRows() {
   return !!resultsList?.firstElementChild?.classList.contains("result-item");
 }
@@ -838,6 +862,7 @@ function renderResults({ reveal = false, empty = "无搜索匹配项" } = {}) {
   const first = resultsList.firstElementChild;
   if (!items.length) {
     lastRenderedSelectedIndex = -1;
+    placeLens();
     searchInput?.removeAttribute("aria-activedescendant");
     if (first?.classList.contains("results-empty") && !first.nextElementSibling) {
       setText(first.lastElementChild, empty);
@@ -869,6 +894,7 @@ function renderResults({ reveal = false, empty = "无搜索匹配项" } = {}) {
   });
   resultsList.appendChild(fragment);
   lastRenderedSelectedIndex = state.selectedIndex;
+  placeLens();
   const selectedEl = rows[state.selectedIndex];
   if (!selectedEl) return;
   if (reveal) selectedEl.scrollIntoView({ block: "nearest" });
@@ -913,6 +939,7 @@ export function updateSelectionVisual({ reveal = true } = {}) {
       searchInput.setAttribute("aria-activedescendant", items[next].id);
   }
   lastRenderedSelectedIndex = next;
+  placeLens();
   updateHints();
 
   const selected = state.filteredItems[state.selectedIndex];

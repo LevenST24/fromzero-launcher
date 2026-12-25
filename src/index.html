@@ -51,6 +51,7 @@
                 <!-- 搜索结果/快捷展示区域 -->
                 <main class="results-area" id="results-area">
                     <div class="results-left-col" id="results-left-col">
+                        <div class="selection-lens" id="selection-lens" hidden></div>
                         <div class="welcome-screen" id="welcome-screen">
                             <h2 class="welcome-title">常用应用</h2>
                             <div
@@ -119,65 +120,57 @@
                                 <div class="settings-desc" id="shortcut-notice" hidden></div>
                             </div>
                             <div class="settings-group settings-row">
-                                <label class="settings-label" for="theme-select">主题</label>
-                                <select class="settings-select" id="theme-select">
-                                    <option value="dark">深色</option>
-                                    <option value="light">浅色</option>
-                                    <option value="system">跟随系统</option>
-                                </select>
+                                <span class="settings-label" id="theme-label">主题</span>
+                                <div class="segmented" id="theme-select" role="radiogroup" aria-labelledby="theme-label">
+                                    <label><input type="radio" name="theme" value="dark" />深色</label>
+                                    <label><input type="radio" name="theme" value="light" />浅色</label>
+                                    <label><input type="radio" name="theme" value="system" />跟随系统</label>
+                                </div>
                             </div>
                             <div class="settings-group settings-row">
                                 <label class="settings-label" for="autostart-toggle">开机自启动</label>
                                 <label class="switch"><input type="checkbox" id="autostart-toggle" aria-label="开机自启动" /><span class="slider"></span></label>
                             </div>
-                            <div class="settings-group settings-row">
+                            <div class="settings-group settings-row" title="D:\、E:\ 等非系统盘上的绿色软件和游戏会自动识别。程序装在其他位置时才需要填。">
                                 <label class="settings-label" for="custom-dirs-input">额外的应用目录</label>
-                                <input type="text" class="settings-input" id="custom-dirs-input" placeholder="一般不用填" spellcheck="false" />
-                                <div class="settings-desc">D:\、E:\ 等非系统盘上的绿色软件和游戏会自动识别。程序装在其他位置时才需要填，多个目录用 ; 分隔。</div>
+                                <input type="text" class="settings-input" id="custom-dirs-input" placeholder="一般不用填，多个目录用 ; 分隔" spellcheck="false" />
                             </div>
-                            <div class="settings-group settings-row">
+                            <div class="settings-group settings-row" title="先输入前缀和空格，再输入要搜的内容，例如 “b 天气”。">
                                 <span class="settings-label">网页搜索前缀</span>
                                 <div class="engine-list" id="engine-list"></div>
-                                <div class="settings-desc">先输入前缀和空格，再输入要搜的内容，例如 “b 天气”。</div>
                             </div>
                         </div>
                         <div class="tab-panel" id="panel-glass" role="tabpanel" aria-labelledby="tab-btn-glass">
                             <div class="settings-section-title">折射</div>
-                            <div class="settings-group settings-row">
+                            <div class="settings-group settings-row" title="玻璃的厚度：越大，边缘把背后的画面弯折得越厉害。">
                                 <label class="settings-label" for="slider-strength">折射强度</label>
                                 <input type="range" class="settings-slider" id="slider-strength" min="0" max="60" value="25" />
                                 <span class="settings-slider-value"><span id="val-strength">25</span></span>
-                                <div class="settings-desc">玻璃的厚度：越大，边缘把背后的画面弯折得越厉害。</div>
                             </div>
-                            <div class="settings-group settings-row">
+                            <div class="settings-group settings-row" title="边缘弯曲那一圈的宽度，只有这一圈折射背后的画面；穹顶透镜模式下不起作用。">
                                 <label class="settings-label" for="slider-z-radius">弧边宽度</label>
                                 <input type="range" class="settings-slider" id="slider-z-radius" min="5" max="150" step="1" value="35" />
                                 <span class="settings-slider-value"><span id="val-z-radius">35</span>px</span>
-                                <div class="settings-desc">边缘弯曲那一圈的宽度，只有这一圈折射背后的画面；穹顶透镜模式下不起作用。</div>
                             </div>
-                            <div class="settings-group settings-row">
+                            <div class="settings-group settings-row" title="只柔化边缘折射出的画面，弯得越厉害越模糊；中间始终清晰、零延迟。">
                                 <label class="settings-label" for="slider-glass-blur">边缘模糊</label>
                                 <input type="range" class="settings-slider" id="slider-glass-blur" min="0" max="50" value="28" />
                                 <span class="settings-slider-value"><span id="val-glass-blur">28</span>px</span>
-                                <div class="settings-desc">只柔化边缘折射出的画面，弯得越厉害越模糊；中间始终清晰、零延迟。</div>
                             </div>
-                            <div class="settings-group settings-row">
+                            <div class="settings-group settings-row" title="光穿过玻璃边缘时红绿蓝分开的程度；0.12 约等于普通玻璃。">
                                 <label class="settings-label" for="slider-chroma">彩虹色散</label>
                                 <input type="range" class="settings-slider" id="slider-chroma" min="0.0" max="1.0" step="0.01" value="0.28" />
                                 <span class="settings-slider-value"><span id="val-chroma">0.28</span></span>
-                                <div class="settings-desc">光穿过玻璃边缘时红绿蓝分开的程度；0.12 约等于普通玻璃。</div>
                             </div>
-                            <div class="settings-group settings-row">
+                            <div class="settings-group settings-row" title="模拟玻璃表面的微小凹凸产生的扭曲。">
                                 <label class="settings-label" for="slider-distort">表面起伏</label>
                                 <input type="range" class="settings-slider" id="slider-distort" min="0.0" max="0.1" step="0.005" value="0.00" />
                                 <span class="settings-slider-value"><span id="val-distort">0.00</span></span>
-                                <div class="settings-desc">模拟玻璃表面的微小凹凸产生的扭曲。</div>
                             </div>
-                            <div class="settings-group settings-row">
+                            <div class="settings-group settings-row" title="实时折射背景的刷新帧率。">
                                 <label class="settings-label" for="slider-glass-fps">折射帧率</label>
                                 <input type="range" class="settings-slider" id="slider-glass-fps" min="15" max="60" step="5" value="60" />
                                 <span class="settings-slider-value"><span id="val-glass-fps">60</span></span>
-                                <div class="settings-desc">实时折射背景的刷新帧率。</div>
                             </div>
                             <div class="settings-group settings-row">
                                 <label class="settings-label" for="slider-bevel-mode">穹顶透镜模式</label>
@@ -185,42 +178,36 @@
                                 <div class="settings-desc">整块面板变成一枚透镜，中间也会折射放大背景，因此中间不再是零延迟。</div>
                             </div>
                             <div class="settings-section-title">光影</div>
-                            <div class="settings-group settings-row">
+                            <div class="settings-group settings-row" title="边缘斜角高光和内部发光的强度。">
                                 <label class="settings-label" for="slider-edge-hl">边缘高光</label>
                                 <input type="range" class="settings-slider" id="slider-edge-hl" min="0.0" max="2.0" step="0.05" value="1.00" />
                                 <span class="settings-slider-value"><span id="val-edge-hl">1.00</span></span>
-                                <div class="settings-desc">边缘斜角高光和内部发光的强度。</div>
                             </div>
-                            <div class="settings-group settings-row">
+                            <div class="settings-group settings-row" title="光源在玻璃弧面上形成的高光亮度。">
                                 <label class="settings-label" for="slider-specular">镜面反射</label>
                                 <input type="range" class="settings-slider" id="slider-specular" min="0.0" max="2.0" step="0.05" value="0.00" />
                                 <span class="settings-slider-value"><span id="val-specular">0.00</span></span>
-                                <div class="settings-desc">光源在玻璃弧面上形成的高光亮度。</div>
                             </div>
-                            <div class="settings-group settings-row">
+                            <div class="settings-group settings-row" title="倾斜视角的边缘反光强度。">
                                 <label class="settings-label" for="slider-fresnel">菲涅尔反射</label>
                                 <input type="range" class="settings-slider" id="slider-fresnel" min="0.0" max="5.0" step="0.1" value="0.50" />
                                 <span class="settings-slider-value"><span id="val-fresnel">0.50</span></span>
-                                <div class="settings-desc">倾斜视角的边缘反光强度。</div>
                             </div>
                             <div class="settings-section-title">颜色</div>
-                            <div class="settings-group settings-row">
+                            <div class="settings-group settings-row" title="负数压暗，正数提亮；背后太亮或太暗时还会自动再调一点，让文字看得清。">
                                 <label class="settings-label" for="slider-brightness">亮度</label>
                                 <input type="range" class="settings-slider" id="slider-brightness" min="-1.0" max="1.0" step="0.01" value="-0.30" />
                                 <span class="settings-slider-value"><span id="val-brightness">-0.30</span></span>
-                                <div class="settings-desc">负数压暗，正数提亮；背后太亮或太暗时还会自动再调一点，让文字看得清。</div>
                             </div>
-                            <div class="settings-group settings-row">
+                            <div class="settings-group settings-row" title="只影响边缘折射出的画面。">
                                 <label class="settings-label" for="slider-sat">饱和度</label>
                                 <input type="range" class="settings-slider" id="slider-sat" min="-1.0" max="1.0" step="0.05" value="0.00" />
                                 <span class="settings-slider-value"><span id="val-sat">0.00</span></span>
-                                <div class="settings-desc">只影响边缘折射出的画面。</div>
                             </div>
-                            <div class="settings-group settings-row">
+                            <div class="settings-group settings-row" title="叠一层冷蓝色调，深色主题偏深蓝，浅色主题偏浅蓝。">
                                 <label class="settings-label" for="slider-tint-strength">冰蓝染色</label>
                                 <input type="range" class="settings-slider" id="slider-tint-strength" min="0.0" max="1.0" step="0.05" value="0.20" />
                                 <span class="settings-slider-value"><span id="val-tint-strength">0.20</span></span>
-                                <div class="settings-desc">叠一层冷蓝色调，深色主题偏深蓝，浅色主题偏浅蓝。</div>
                             </div>
                             <div class="settings-group settings-row">
                                 <label class="settings-label" for="slider-opacity">玻璃不透明度</label>
@@ -235,11 +222,10 @@
                                 <input type="range" class="settings-slider" id="slider-corner-radius" min="0" max="100" step="1" value="30" />
                                 <span class="settings-slider-value"><span id="val-corner-radius">30</span>px</span>
                             </div>
-                            <div class="settings-group settings-row">
+                            <div class="settings-group settings-row" title="2 是普通圆角，越大越接近直角。">
                                 <label class="settings-label" for="slider-squircle-n">圆角曲线</label>
-                                <input type="range" class="settings-slider" id="slider-squircle-n" min="2" max="10" step="0.5" value="4.5" />
-                                <span class="settings-slider-value"><span id="val-squircle-n">4.5</span></span>
-                                <div class="settings-desc">2 是普通圆角，越大越接近直角。</div>
+                                <input type="range" class="settings-slider" id="slider-squircle-n" min="2" max="10" step="0.5" value="2.5" />
+                                <span class="settings-slider-value"><span id="val-squircle-n">2.5</span></span>
                             </div>
                             <div class="settings-section-title">搜索框与内容</div>
                             <div class="settings-group settings-row">
@@ -254,8 +240,8 @@
                             </div>
                             <div class="settings-group settings-row">
                                 <label class="settings-label" for="slider-results-height">内容区高度</label>
-                                <input type="range" class="settings-slider" id="slider-results-height" min="150" max="330" step="1" value="280" />
-                                <span class="settings-slider-value"><span id="val-results-height">280</span>px</span>
+                                <input type="range" class="settings-slider" id="slider-results-height" min="150" max="330" step="1" value="327" />
+                                <span class="settings-slider-value"><span id="val-results-height">327</span>px</span>
                             </div>
                         </div>
                         <div class="modal-actions">

@@ -167,6 +167,13 @@ systemLight.addEventListener("change", () => {
   if (currentTheme === "system") applyTheme(currentTheme);
 });
 
+const chosenTheme = () => themeSelect?.querySelector(":checked")?.value;
+
+function showTheme(theme) {
+  const choice = themeSelect?.querySelector(`[value="${theme || "dark"}"]`);
+  if (choice) choice.checked = true;
+}
+
 function switchTab(tab) {
   const tabs = [
     { name: "general", btn: tabBtnGeneral, panel: panelGeneral },
@@ -238,7 +245,7 @@ export function openSettings() {
     settingsOverlay.setAttribute("aria-hidden", "false");
     settingsOverlay.inert = false;
   }
-  if (themeSelect) themeSelect.value = state.settings.theme || "dark";
+  showTheme(state.settings.theme);
   currentShortcut = state.settings.shortcut || "Ctrl+Alt+Space";
   if (shortcutDisplay) shortcutDisplay.textContent = shownKeys(currentShortcut);
   if (autostartToggle)
@@ -298,7 +305,7 @@ function resetPage() {
   if (panelGeneral?.classList.contains("active")) {
     currentShortcut = "Ctrl+Alt+Space";
     if (shortcutDisplay) shortcutDisplay.textContent = shownKeys(currentShortcut);
-    if (themeSelect) themeSelect.value = "dark";
+    showTheme("dark");
     applyTheme("dark");
     if (autostartToggle) autostartToggle.checked = false;
     return;
@@ -314,7 +321,7 @@ function resetPage() {
 
 async function saveSettingsConfig() {
   const nextSettings = JSON.parse(JSON.stringify(state.settings));
-  if (themeSelect) nextSettings.theme = themeSelect.value;
+  nextSettings.theme = chosenTheme() ?? nextSettings.theme;
   nextSettings.shortcut = currentShortcut;
   if (autostartToggle) nextSettings.autostart = autostartToggle.checked;
   nextSettings.custom_app_dirs = parseCustomDirsInput();
@@ -434,6 +441,9 @@ function recordShortcut(e) {
 
 export function initSettingsUI() {
   if (settingsToggle) settingsToggle.addEventListener("click", openSettings);
+  // The notes that show under the mouse, for a screen reader.
+  document.querySelectorAll(".settings-group[title]").forEach((row) =>
+    row.querySelector("input")?.setAttribute("aria-description", row.title));
   if (settingsClose) settingsClose.addEventListener("click", closeSettings);
   if (settingsCancel) settingsCancel.addEventListener("click", closeSettings);
   if (settingsSave) settingsSave.addEventListener("click", saveSettingsConfig);
@@ -466,8 +476,7 @@ export function initSettingsUI() {
   });
 
   // The theme previews at once; closing without saving puts the old one back.
-  if (themeSelect)
-    themeSelect.addEventListener("change", () => applyTheme(themeSelect.value));
+  themeSelect?.addEventListener("change", () => applyTheme(chosenTheme()));
 
   if (recordBtn) recordBtn.addEventListener("click", toggleRecordingShortcut);
   // The hotkey in use, which never arrives as a key event.

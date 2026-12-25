@@ -37,15 +37,31 @@ pub struct GlassSettings {
 }
 
 /// Bump when the shader changes enough that old visual parameters no longer
-/// make sense; `migrate_style` then resets them to the new defaults while
-/// keeping layout preferences.
-pub const GLASS_STYLE_VERSION: u32 = 2;
+/// make sense, or when a default changes; `migrate_style` then brings
+/// settings saved for an older look up to date.
+pub const GLASS_STYLE_VERSION: u32 = 4;
 
 impl GlassSettings {
-    /// Reset the optical parameters of settings tuned for an older shader.
-    /// Layout (search bar, results height, corner radius) and FPS are kept.
+    /// Bring settings saved for an older look up to date. Those from before
+    /// version 2 were tuned for another shader: their optical parameters are
+    /// reset; layout (search bar, results height, corner radius) and FPS are
+    /// kept. Later versions changed one default each, and a value other than
+    /// the old default is the user's own.
     pub fn migrate_style(&mut self) {
         if self.style_version >= GLASS_STYLE_VERSION {
+            return;
+        }
+        let new = Self::default();
+        // Version 3 made room for a seventh row.
+        if self.style_version < 3 && self.results_height == 280 {
+            self.results_height = new.results_height;
+        }
+        // Version 4 rounds the corners more.
+        if self.squircle_n == 4.5 {
+            self.squircle_n = new.squircle_n;
+        }
+        if self.style_version >= 2 {
+            self.style_version = GLASS_STYLE_VERSION;
             return;
         }
         *self = Self {
@@ -66,10 +82,10 @@ impl Default for GlassSettings {
             glass_fps: 60,
             strength: 28,
             chroma: 0.12,
-            squircle_n: 4.5,
+            squircle_n: 2.5,
             search_height: 46,
             search_offset: 10,
-            results_height: 280,
+            results_height: 327,
             edge_hl: 0.60,
             specular: 0.60,
             fresnel: 1.00,
@@ -542,6 +558,45 @@ mod tests {
         assert_eq!(g.edge_hl, GlassSettings::default().edge_hl);
         assert_eq!(g.search_height, 52);
         assert_eq!(g.corner_radius, 24.0);
+    }
+
+    #[test]
+    fn test_glass_style_2_only_gets_the_new_default_height() {
+        let height_after = |results_height| {
+            let mut g = GlassSettings {
+                z_radius: 80.0,
+                results_height,
+                style_version: 2,
+                ..GlassSettings::default()
+            };
+            g.migrate_style();
+            assert_eq!(g.z_radius, 80.0);
+            assert_eq!(g.style_version, GLASS_STYLE_VERSION);
+            g.results_height
+        };
+        assert_eq!(height_after(280), GlassSettings::default().results_height);
+        assert_eq!(height_after(240), 240);
+    }
+
+    #[test]
+    fn test_glass_style_3_only_gets_the_new_corner_curve() {
+        let migrated = |squircle_n| {
+            let mut g = GlassSettings {
+                z_radius: 80.0,
+                results_height: 280,
+                squircle_n,
+                style_version: 3,
+                ..GlassSettings::default()
+            };
+            g.migrate_style();
+            assert_eq!(g.z_radius, 80.0);
+            // Picked after version 3 changed the default.
+            assert_eq!(g.results_height, 280);
+            assert_eq!(g.style_version, GLASS_STYLE_VERSION);
+            g.squircle_n
+        };
+        assert_eq!(migrated(4.5), GlassSettings::default().squircle_n);
+        assert_eq!(migrated(6.0), 6.0);
     }
 
     #[test]
