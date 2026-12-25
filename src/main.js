@@ -214,7 +214,7 @@ async function registerTauriListeners() {
         `[FromZero] Received background apps update: ${newApps.length} apps`,
       );
       setApps(newApps);
-      showAppStatus(`应用列表已更新，共 ${state.appItems.length} 个`);
+      showAppStatus(`共 ${state.appItems.length} 个`);
     }),
     // The program that held the hotkey was closed.
     listen("shortcut-works", async () => {
@@ -267,7 +267,7 @@ async function loadApps() {
     // A newer apps-updated event can beat the cached scan response.
     if (state.appItems !== previous) return;
     setApps(apps);
-    showAppStatus(`已成功加载 ${state.appItems.length} 个应用`);
+    showAppStatus(`共 ${state.appItems.length} 个应用`);
     console.log(`[FromZero] Loaded ${state.appItems.length} apps`);
   } catch (error) {
     console.error("[FromZero] Scan error:", error);

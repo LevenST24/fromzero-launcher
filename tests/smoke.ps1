@@ -68,7 +68,7 @@ $log = New-TemporaryFile
 $launcher = Start-Process $Exe -PassThru -RedirectStandardError $log
 try {
   Wait-Until 'the search box is there' { Test-Shown '^搜索应用和文件$' } 60
-  Wait-Until 'the apps are read' { Test-Shown '应用列表已更新，共 [1-9]|已成功加载 [1-9]\d* 个应用' } 60
+  Wait-Until 'the apps are read' { Test-Shown '共 [1-9]\d* 个应用' } 60
   $launcher.Refresh()
   $handle = $launcher.MainWindowHandle
 
