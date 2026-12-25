@@ -981,6 +981,14 @@ float4 PSMain(VSOut i) : SV_Target
             // of it lifts the dark parts to their limit.
             liftC = 1.0 + (hue - high) * min(0.45, 0.12 / max(luma(high - hue), 1e-3));
             liftA = max(liftA, saturate((gToneLight - lv.y) / max(luma(liftC) - lv.y, 1e-3)) * gAdapt);
+            // The footer's small text sits at the bottom, often over the
+            // darkest part of a picture, which the level of the whole window
+            // does not show: lift the bottom strip further, fading upwards.
+            float up = halfSize.y - (px.y - gCenter.y);
+            float strip = (1.0 - smoothstep(28.0 * gPx, 112.0 * gPx, up)) * step(200.0 * gPx, gSize.y);
+            float now = max(lv.y, gToneLight);
+            float more = saturate((0.67 - now) / max(luma(liftC) - now, 1e-3)) * strip * gAdapt;
+            liftA = 1.0 - (1.0 - liftA) * (1.0 - more);
         }
     }
     // The tone is a tinted sheet: light that crosses less of it is toned
@@ -2007,74 +2015,6 @@ pub fn is_ready() -> bool {
     NATIVE.get().is_some()
 }
 
-/// A D3D11 device made ahead of `init` (`prepare`).
-struct Early {
-    /// The monitor it was made for: the primary one, where the window opens.
-    monitor: HMONITOR,
-    factory: Option<IDXGIFactory1>,
-    made: windows::core::Result<(ID3D11Device, ID3D11DeviceContext)>,
-}
-
-// SAFETY: D3D11 devices, their immediate context and DXGI factories may be
-// used from any thread; one thread at a time uses these.
-unsafe impl Send for Early {}
-
-impl Early {
-    /// The device on the adapter of the primary monitor.
-    fn make() -> Early {
-        use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTOPRIMARY};
-        let monitor = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
-        let factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }.ok();
-        let adapter = factory
-            .as_ref()
-            .and_then(|f| unsafe { adapter_for_monitor(f, monitor) });
-        let made = create_device(adapter.as_ref());
-        Early {
-            monitor,
-            factory,
-            made,
-        }
-    }
-
-    /// Its factory and device, if they were made for `monitor`.
-    fn take(
-        self,
-        monitor: HMONITOR,
-    ) -> Option<(Option<IDXGIFactory1>, ID3D11Device, ID3D11DeviceContext)> {
-        let (device, context) = self.made.ok()?;
-        (self.monitor == monitor).then_some((self.factory, device, context))
-    }
-}
-
-/// `Early::make`, on its own thread since `prepare`.
-static EARLY: Mutex<Option<std::thread::JoinHandle<Early>>> = Mutex::new(None);
-
-/// Starts making the glass's D3D11 device, which took about a quarter of a
-/// second of `init`, on a thread of its own while Tauri still builds the
-/// window and its WebView2. `init` takes it if the window opened on the
-/// primary monitor; otherwise, and after a device loss, the device is made
-/// as before.
-pub fn prepare() {
-    let mut slot = lock(&EARLY);
-    if slot.is_none() && !is_ready() {
-        *slot = std::thread::Builder::new()
-            .name("glass-device".into())
-            .spawn(Early::make)
-            .ok();
-    }
-}
-
-/// The device `prepare` made, if it was made for `monitor`.
-fn early_device(
-    monitor: HMONITOR,
-) -> Option<(Option<IDXGIFactory1>, ID3D11Device, ID3D11DeviceContext)> {
-    let made = lock(&EARLY).take()?;
-    made.join().ok()?.take(monitor)
-}
-
-#[cfg(test)]
-mod early_check;
-
 // =============================================
 // Setup (UI thread, once)
 // =============================================
@@ -2275,17 +2215,15 @@ impl Gpu {
         refused: &std::cell::Cell<bool>,
     ) -> windows::core::Result<Self> {
         let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-        let (factory, device, context) = match early_device(monitor) {
-            Some(early) => early,
-            None => {
-                let factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }.ok();
-                let adapter = factory
-                    .as_ref()
-                    .and_then(|f| unsafe { adapter_for_monitor(f, monitor) });
-                let (device, context) = create_device(adapter.as_ref())?;
-                (factory, device, context)
-            }
-        };
+        let factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }.ok();
+        let adapter = factory
+            .as_ref()
+            .and_then(|f| unsafe { adapter_for_monitor(f, monitor) });
+        // On this thread, though it takes a quarter of a second: NVIDIA's driver
+        // looks up a system folder while Windows holds its lock for loading
+        // DLLs. Another thread that looks one up meanwhile, and loads a DLL for
+        // it, waits for that lock, and neither ever goes on.
+        let (device, context) = create_device(adapter.as_ref())?;
         if let Ok(mt) = context.cast::<ID3D11Multithread>() {
             unsafe {
                 let _ = mt.SetMultithreadProtected(true);

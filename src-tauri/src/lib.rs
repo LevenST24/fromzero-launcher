@@ -193,18 +193,6 @@ pub fn run() {
                 None => ASKED_FOR.store(true, Ordering::Relaxed),
             },
         ))
-        // The native glass's GPU device is made while Tauri builds the window
-        // and its WebView2 (after the single-instance check: a second launch
-        // has exited by then).
-        .plugin(
-            tauri::plugin::Builder::<tauri::Wry, ()>::new("glass-device")
-                .setup(|_app, _api| {
-                    #[cfg(target_os = "windows")]
-                    native_glass::prepare();
-                    Ok(())
-                })
-                .build(),
-        )
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
@@ -259,7 +247,7 @@ pub fn run() {
             refresh_lock: Mutex::new(()),
             scanned: Mutex::new(None),
             search_epoch: Default::default(),
-            walks: Mutex::default(),
+            walk: Mutex::default(),
             settings_lock: Mutex::new(()),
             shortcut: Mutex::default(),
             tray: Mutex::new(None),

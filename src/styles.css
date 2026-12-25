@@ -1491,7 +1491,11 @@ input:checked + .slider:before {
 }
 
 [data-theme="light"] .launcher-container.liquid-glass-active {
-    --text-halo: 0 0 1px rgba(255, 255, 255, 0.45), 0 0 6px rgba(255, 255, 255, 0.6);
+    --text-halo: 0 0 2px rgba(255, 255, 255, 0.6), 0 0 7px rgba(255, 255, 255, 0.8);
+    /* Over a dark part of the desktop the glass is no brighter than mid-grey,
+       where a paler text could not be read. */
+    --text-secondary: rgba(11, 26, 74, 0.94);
+    --text-dim: rgba(11, 26, 74, 0.9);
 }
 
 /* Form controls (the app cards are buttons) do not inherit text-shadow. */

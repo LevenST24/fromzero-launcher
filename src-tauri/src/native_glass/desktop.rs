@@ -504,7 +504,9 @@ mod tests {
         launcher.fill(RED);
 
         let monitor = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
-        let (_, device, context) = Early::make().take(monitor).unwrap();
+        let factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }.unwrap();
+        let adapter = unsafe { adapter_for_monitor(&factory, monitor) };
+        let (device, context) = create_device(adapter.as_ref()).unwrap();
         let output = unsafe { output_of(&device, monitor) }.unwrap();
         let duplication = match unsafe { output.DuplicateOutput(&device) } {
             Ok(duplication) => Some(duplication),
