@@ -1928,11 +1928,24 @@ test("the home page shows as many rows of apps as fit", async (t) => {
   const cards = () => page.locator(".recent-card").count();
   await appList(page, 20);
   assert.equal(await cards(), 12);
+  assert.match(await page.locator("#footer-status").textContent(), /共 20 个应用$/);
   assert.ok(await page.locator("#results-left-col").evaluate((e) => e.scrollHeight <= e.clientHeight));
   await page.locator("#settings-toggle").click();
   await page.locator("#tab-btn-layout").click();
-  await page.locator("#slider-results-height").fill("280");
-  assert.equal(await cards(), 8);
+  const slider = (name, value) => page.locator(`#slider-${name}`).fill(value);
+  const fits = () => page.locator("#results-left-col").evaluate((e) => e.scrollHeight <= e.clientHeight);
+  for (const height of ["280", "303", "210"]) {
+    await slider("results-height", height);
+    await page.waitForTimeout(50);
+    assert.ok(await fits(), height);
+  }
+  await slider("results-height", "327");
+  await page.waitForFunction(() => document.querySelectorAll(".recent-card").length === 12);
+  // The search bar takes a moment to get to its new place, and back.
+  await slider("search-offset", "150");
+  await page.waitForFunction(() => document.querySelectorAll(".recent-card").length === 4);
+  await slider("search-offset", "10");
+  await page.waitForFunction(() => document.querySelectorAll(".recent-card").length === 12);
 });
 
 test("previews tell the size of a picture and list an archive with icons", async (t) => {
@@ -1942,7 +1955,7 @@ test("previews tell the size of a picture and list an archive with icons", async
       "C:\\a.png": { file_type: "image", content: "asset", size: 2048, modified: 0 },
       "C:\\b.zip": {
         file_type: "archive", size: 2048, modified: 0,
-        content: "📦 ZIP 压缩包 · 共 3 项 · 大小 2.0 KB\n\n📁 图/\n📄 a (1).txt  (1.5 KB)\n\n… 另有 1 项未显示",
+        content: "📦 ZIP 压缩包 · 共 3 项 · 大小 2.0 KB\n\n📁 图/\n📄 a (1).txt  (1.5 KB)\n📄 空.txt  (—)\n\n… 另有 1 项未显示",
       },
     };
     const canvas = Object.assign(document.createElement("canvas"), { width: 30, height: 20 });
@@ -1959,7 +1972,7 @@ test("previews tell the size of a picture and list an archive with icons", async
   await entries.first().waitFor();
   assert.deepEqual(await entries.evaluateAll((all) => all.map((entry) =>
     [!!entry.querySelector("svg"), ...[...entry.querySelectorAll("span")].map((s) => s.textContent)])),
-    [[false, "ZIP 压缩包 · 共 3 项"], [true, "图/"], [true, "a (1).txt", "1.5 KB"], [false, "… 另有 1 项未显示"]]);
+    [[false, "ZIP 压缩包 · 共 3 项"], [true, "图/"], [true, "a (1).txt", "1.5 KB"], [true, "空.txt", "—"], [false, "… 另有 1 项未显示"]]);
 });
 
 test("a picture that lands in the preview leaves nothing behind", async (t) => {

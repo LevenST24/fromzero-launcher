@@ -441,6 +441,9 @@ function recordShortcut(e) {
 
 export function initSettingsUI() {
   if (settingsToggle) settingsToggle.addEventListener("click", openSettings);
+  // The notes that show under the mouse, for a screen reader.
+  document.querySelectorAll(".settings-group[title]").forEach((row) =>
+    row.querySelector("input")?.setAttribute("aria-description", row.title));
   if (settingsClose) settingsClose.addEventListener("click", closeSettings);
   if (settingsCancel) settingsCancel.addEventListener("click", closeSettings);
   if (settingsSave) settingsSave.addEventListener("click", saveSettingsConfig);
