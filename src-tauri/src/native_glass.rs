@@ -968,7 +968,10 @@ float4 PSMain(VSOut i) : SV_Target
             // How bright the bright parts may stay: what a black layer would
             // leave of them, a little less over strong colours, whose light
             // counts for more against white text than their luma says.
-            float black = max(dimA, saturate(1.0 - gToneDark / max(lv.x, 1e-3)) * gAdapt);
+            // Over white and pale content a step lower still: the small,
+            // dimmer text needs it there.
+            float goal = gToneDark - 0.07 * smoothstep(0.7, 0.95, lv.x);
+            float black = max(dimA, saturate(1.0 - goal / max(lv.x, 1e-3)) * gAdapt);
             float most = lv.x * (1.0 - black) * (1.0 - 0.05 * chroma);
             // The hue at its purest, dark: a pure yellow or cyan would
             // itself be brighter than that.
@@ -1028,8 +1031,10 @@ float4 PSMain(VSOut i) : SV_Target
     float3 R = reflect(float3(0.0, 0.0, -1.0), N);
     float sky = saturate(0.5 - R.y * 0.8);
     // (In the light theme the ground is light too: a dark one soiled the
-    // lower edge over pale colours.)
-    float3 ground = lerp(float3(0.62, 0.66, 0.72), float3(0.24, 0.27, 0.34), gDark);
+    // lower edge over pale colours.
+    // On the rim the dark theme's is lifted a little; its face stays dark.)
+    float3 ground = lerp(float3(0.62, 0.66, 0.72),
+                         lerp(float3(0.10, 0.11, 0.13), float3(0.24, 0.27, 0.34), saturate(F * 5.0 - 0.2)), gDark);
     float3 env = lerp(ground, float3(0.95, 0.97, 1.0), sky);
     over(P, A, env, min(F * gFresnel * 0.9, 0.85));
 
