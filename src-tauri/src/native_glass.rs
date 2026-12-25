@@ -702,8 +702,6 @@ void over(inout float3 P, inout float A, float3 c, float a)
     A = a + A * (1.0 - a);
 }
 
-// Coverage of a tinted sheet that covers a seen through all of it, seen
-// through the fraction t of its thickness instead (Beer and Lambert).
 // How much of a colour may stay for its linear light (what the contrast of
 // text is reckoned with) to be `light` at most.
 float dimTo(float3 c, float light)
@@ -712,6 +710,8 @@ float dimTo(float3 c, float light)
     return min(1.0, pow(light / max(l, 1e-3), 1.0 / 2.2));
 }
 
+// Coverage of a tinted sheet that covers a seen through all of it, seen
+// through the fraction t of its thickness instead (Beer and Lambert).
 float thinned(float a, float t)
 {
     return 1.0 - pow(max(1.0 - a, 1e-6), t);
