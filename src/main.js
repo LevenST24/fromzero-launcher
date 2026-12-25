@@ -214,7 +214,7 @@ async function registerTauriListeners() {
         `[FromZero] Received background apps update: ${newApps.length} apps`,
       );
       setApps(newApps);
-      showAppStatus(`共 ${state.appItems.length} 个`);
+      showAppStatus(`共 ${state.appItems.length} 个应用`);
     }),
     // The program that held the hotkey was closed.
     listen("shortcut-works", async () => {
