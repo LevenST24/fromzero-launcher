@@ -84,7 +84,10 @@ use windows::Win32::System::WinRT::Direct3D11::{
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetClientRect, SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+};
 
 mod desktop;
 
@@ -217,7 +220,7 @@ struct Constants {
     top_mip: f32,
     target_off: [f32; 2],
     adapt: f32,
-    _pad1: f32,
+    sweep: f32,
     thick_r: f32,
     gap_r: f32,
     prof_p: f32,
@@ -490,7 +493,7 @@ cbuffer Glass : register(b0)
     float gTopMip;       // mip level of the source copy that is 1x1 (its average)
     float2 gTargetOff;   // where this update lands inside the surface texture
     float gAdapt;        // 0..1: dim/lift the body tone to keep the UI readable
-    float gPad1;
+    float gSweep;        // over 0: how far the light has passed over the panel (to 1)
     float gThickR;       // glass thickness at the face, in rim widths (times strength)
     float gGapR;         // air gap under the glass, in rim widths
     float gProfP;        // rim cross-section: superellipse exponent
@@ -1008,6 +1011,22 @@ float4 PSMain(VSOut i) : SV_Target
         light += lineL * gEdgeHL * 0.9 + specL * gSpec * 1.1;
     }
 
+    // As the glass appears, a beam of light passes over it once, from the
+    // upper left to the lower right. The polished edge catches it, on the
+    // panel and on the search bar; the face shows no more than a breath of it.
+    [branch] if (gSweep > 0.0)
+    {
+        float2 dir = normalize(float2(1.0, 0.45));
+        float reach = dot(halfSize, dir);
+        float width = 70.0 * gPx;
+        float off_ = (dot(px - gCenter, dir) - lerp(-1.0, 1.0, gSweep) * (reach + 2.0 * width)) / width;
+        float beam = exp(-off_ * off_);
+        float catches = 0.95 * line_ + 0.40 * exp(-echo * echo) + 0.16 * exp(-d / (6.0 * gPx));
+        if (dl < WL)
+            catches += 0.55 * exp(-dl / gPx) * maskL;
+        light += beam * (catches + 0.035) * lerp(1.0.xxx, glowTint, 0.35) * gEdgeHL / 0.6;
+    }
+
     // Gentle top-down sheen across the face.
     float yN = saturate((px.y - (gCenter.y - halfSize.y)) / gSize.y);
     light += gSpec * 0.045 * (1.0 - yN) * (1.0 - yN) * lerp(1.0, 0.6, gDark);
@@ -1134,6 +1153,10 @@ struct Gpu {
     /// FADE_IN. The fade drawn last, and when the last draw was made.
     first_drawn: Option<std::time::Instant>,
     drawn_fade: f32,
+    /// Whether the light that passes over the glass as it appears (`sweep_at`)
+    /// was in the last draw; and whether Windows lets windows animate.
+    sweeping: bool,
+    animate: bool,
     last_draw: std::time::Instant,
     /// `src` changed since the last draw (a new frame, not a redraw).
     fresh: bool,
@@ -1724,6 +1747,8 @@ impl Gpu {
             tone_prev,
             first_drawn: None,
             drawn_fade: 0.0,
+            sweeping: false,
+            animate: false,
             last_draw: std::time::Instant::now(),
             fresh: false,
             motion,
@@ -2374,9 +2399,14 @@ impl Gpu {
             (Some(_), Some(at)) => fade_in(now - at + self.refresh_period()),
             (Some(_), None) => {
                 self.first_drawn = Some(now);
+                self.animate = animations_on();
                 fade_in(self.refresh_period())
             }
             (None, _) => 0.0,
+        };
+        let sweep = match self.first_drawn {
+            Some(at) if self.animate => sweep_at(now - at),
+            _ => 0.0,
         };
         let (src_origin, src_size, has_frame, top_mip) = match &self.src {
             Some(s) => (
@@ -2413,6 +2443,7 @@ impl Gpu {
             opacity: p.opacity,
             top_mip,
             adapt: 1.0,
+            sweep,
             thick_r: RIM_THICKNESS,
             gap_r: RIM_GAP,
             prof_p: RIM_PROFILE,
@@ -2525,6 +2556,7 @@ impl Gpu {
         };
         self.fresh = false;
         self.drawn_fade = fade;
+        self.sweeping = sweep > 0.0;
         self.last_draw = sent;
         Ok(())
     }
@@ -2533,9 +2565,10 @@ impl Gpu {
         std::time::Duration::from_nanos(self.refresh.max(10_000) as u64 * 100)
     }
 
-    /// The captured layer is still fading in (see `first_drawn`).
+    /// The captured layer is still fading in (see `first_drawn`), or the light
+    /// still passing over the glass.
     fn fading(&self) -> bool {
-        self.src.is_some() && self.drawn_fade < 1.0
+        self.src.is_some() && (self.drawn_fade < 1.0 || self.sweeping)
     }
 
     /// When the settle thread is next due: when the prediction is to be taken
@@ -2568,6 +2601,7 @@ impl Gpu {
         self.motion_valid = false;
         self.first_drawn = None;
         self.drawn_fade = 0.0;
+        self.sweeping = false;
         let _ = self.draw(p);
     }
 }
@@ -2584,6 +2618,33 @@ const FADE_IN: std::time::Duration = std::time::Duration::from_millis(120);
 fn fade_in(t: std::time::Duration) -> f32 {
     let x = (t.as_secs_f32() / FADE_IN.as_secs_f32()).clamp(0.0, 1.0);
     x * x * (3.0 - 2.0 * x)
+}
+
+/// How long the light takes to pass over the glass once it has appeared.
+const SWEEP: std::time::Duration = std::time::Duration::from_millis(650);
+
+/// How far that light has come `t` after the first frame was drawn: quick at
+/// first, then slowing down; just over 0 to 1 over SWEEP, and 0 (no light) after.
+fn sweep_at(t: std::time::Duration) -> f32 {
+    let left = 1.0 - t.as_secs_f32() / SWEEP.as_secs_f32();
+    if left <= 0.0 {
+        return 0.0;
+    }
+    (1.0 - left * left).max(1e-3)
+}
+
+/// Whether the user left animations on in Windows' accessibility settings.
+fn animations_on() -> bool {
+    let mut on = windows::core::BOOL(1);
+    let _ = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&raw mut on).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    on.as_bool()
 }
 
 /// Redraw with the current parameters and the last captured pixels.
