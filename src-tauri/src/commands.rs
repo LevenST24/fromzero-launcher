@@ -672,6 +672,9 @@ pub fn show_and_focus_window(window: &tauri::WebviewWindow) {
         crate::idle::wake(window);
         follow_mouse(window);
         crate::text_size::follow(window);
+        if !window.is_visible().unwrap_or(false) {
+            crate::native_glass::summoned(window);
+        }
     }
     let _ = window.show();
     let _ = window.set_focus();
