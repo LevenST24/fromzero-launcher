@@ -1928,6 +1928,7 @@ test("the home page shows as many rows of apps as fit", async (t) => {
   const cards = () => page.locator(".recent-card").count();
   await appList(page, 20);
   assert.equal(await cards(), 12);
+  assert.match(await page.locator("#footer-status").textContent(), /共 20 个应用$/);
   assert.ok(await page.locator("#results-left-col").evaluate((e) => e.scrollHeight <= e.clientHeight));
   await page.locator("#settings-toggle").click();
   await page.locator("#tab-btn-layout").click();
