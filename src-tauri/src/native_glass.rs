@@ -882,6 +882,14 @@ float4 PSMain(VSOut i) : SV_Target
             // of it lifts the dark parts to their limit.
             liftC = 1.0 + (hue - high) * min(0.45, 0.12 / max(luma(high - hue), 1e-3));
             liftA = max(liftA, saturate((gToneLight - lv.y) / max(luma(liftC) - lv.y, 1e-3)) * gAdapt);
+            // The footer's small text sits at the bottom, often over the
+            // darkest part of a picture, which the level of the whole window
+            // does not show: lift the bottom strip further, fading upwards.
+            float up = halfSize.y - (px.y - gCenter.y);
+            float strip = (1.0 - smoothstep(28.0 * gPx, 112.0 * gPx, up)) * step(200.0 * gPx, gSize.y);
+            float now = max(lv.y, gToneLight);
+            float more = saturate((0.67 - now) / max(luma(liftC) - now, 1e-3)) * strip * gAdapt;
+            liftA = 1.0 - (1.0 - liftA) * (1.0 - more);
         }
     }
     // The tone is a tinted sheet: light that crosses less of it is toned
