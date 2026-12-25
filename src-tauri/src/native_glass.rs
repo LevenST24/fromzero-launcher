@@ -944,8 +944,9 @@ float4 PSMain(VSOut i) : SV_Target
     // The layers take the hue of what is behind, as light scattered in the
     // glass does: black and white ones turned every colour muddy. Over a
     // colourless desktop they are black and white.
-    // In the light theme the plain dimming is weaker: it greyed white pages.
-    float dimA = saturate(-gBright) * lerp(0.6, 1.0, gDark);
+    // In the light theme the default plain dimming is left out: it greyed
+    // white pages and muddied colours. The setting still dims below that.
+    float dimA = lerp(0.6 * saturate(-gBright - 0.12), saturate(-gBright), gDark);
     float liftA = saturate(gBright) * 0.6;
     float evenly = 0.0;         // the dark level: high only if all is bright
     float3 dimC = 0.0;
@@ -999,7 +1000,7 @@ float4 PSMain(VSOut i) : SV_Target
     // rounding even over a plain backdrop. The outermost 1-2 px, the polished
     // wall seen through the sheet edge-on, keep the full tone: the outline
     // stays crisp. No text of the page comes this close to the edge.
-    float tintA = saturate(gTint) * 0.4;
+    float tintA = saturate(gTint) * lerp(0.7, 0.4, gDark);
     float WC = min(W, 12.0 * gPx);
     [branch] if (gBevel < 0.5 && d < WC)
     {
@@ -1050,21 +1051,17 @@ float4 PSMain(VSOut i) : SV_Target
         over(P, A, float3(0, 0, 0), inner * max(-facing, 0.0) * lerp(0.03, 0.10, gDark) * gEdgeHL);
     }
 
-    // Light the rim gathers from behind the glass: its inner glow takes the
-    // colour of the content under the edge and is brighter over bright
-    // content, as a real glass edge concentrates the light passing through;
-    // its polished edge line takes on a little of that colour.
-    float3 glowTint = 1.0;
+    // How bright it is under the edge: the edge's inner reflection is
+    // stronger over bright content, as a real glass edge concentrates the
+    // light passing through.
     float glowGain = 0.7;
     float edgeLum = 0.0;
     if (gHasFrame > 0.0 && d < W)
     {
         float2 at = px + inward * min(Dg, 24.0 * gPx) + pred;
-        float3 c = gSrc.SampleLevel(gSamp, (at + gSrcOrigin) / gSrcSize, 4.0).rgb;
-        float m = max(max(c.r, c.g), max(c.b, 1e-3));
-        glowTint = lerp(1.0.xxx, c / m, 0.6 * gHasFrame);
-        glowGain = lerp(glowGain, 0.35 + 1.1 * luma(c), gHasFrame);
-        edgeLum = luma(c) * gHasFrame;
+        float l = luma(gSrc.SampleLevel(gSamp, (at + gSrcOrigin) / gSrcSize, 4.0).rgb);
+        glowGain = lerp(glowGain, 0.35 + 1.1 * l, gHasFrame);
+        edgeLum = l * gHasFrame;
     }
 
     // Over a bright backdrop a glass edge looks dark, not bright: its steep
@@ -1073,75 +1070,65 @@ float4 PSMain(VSOut i) : SV_Target
     float onBright = smoothstep(0.55, 0.95, edgeLum);
     over(P, A, float3(0, 0, 0), lerp(0.14, 0.26, gDark) * onBright * exp(-d / (1.1 * gPx)));
 
-    // Additive light (premultiplied: added without coverage).
-    // A crisp polished edge plus a short falloff; no broad haze, which would
-    // read as frosted plastic rather than clear glass. Just inside the bright
-    // edge line the polished edge turns the view away from the light: a fine
-    // darker line, which sets the edge off crisply. Further in, the edge's own
-    // reflection inside the glass: a second, faint bright line that follows
-    // the outline. None of it is visible more than 16 px in.
-    float line_ = 0.0;
-    float glow = 0.0;
+    // The lines of light on the edge. They are mixed in as white, not added:
+    // light added to a strong colour clips and shifts its hue (yellow lines
+    // on orange). All are thin; a broad haze would read as frosted plastic.
+    //  - The polished lip: one even, fine line all round, brighter towards
+    //    the key light.
+    //  - Just inside it a finer dark line, where the edge turns the view
+    //    away from the light; it sets the lip off crisply.
+    //  - Light reflected inside the glass by the far wall: a second line
+    //    close to the lip, on the side that faces away from the key light.
+    //  - The edge's own reflection in the glass: a faint, softer line
+    //    further in that follows the outline all round.
+    float white_ = 0.0;
+    float toward = 0.5 + 0.5 * facing;
     [branch] if (d < 16.0 * gPx)
     {
-        float under = (d - 2.3 * gPx) / (0.8 * gPx);
-        float echo = (d - 5.0 * gPx) / gPx;
+        float u = d / gPx;
+        float under = (u - 1.9) / 0.9;
         over(P, A, float3(0, 0, 0),
-             saturate(lerp(0.12, 0.22, gDark) * exp(-under * under) * (1.0 - 0.5 * max(facing, 0.0)) * gEdgeHL));
-        line_ = exp(-d / (1.1 * gPx)) * (1.0 - 0.6 * onBright);
-        glow = 0.45 * exp(-d / (3.0 * gPx)) + 0.55 * exp(-echo * echo);
+             saturate(lerp(0.09, 0.18, gDark) * exp(-under * under) * (0.55 + 0.25 * toward) * gEdgeHL / 0.6));
+        float lip = (u - 0.55) / 0.75;
+        float second = (u - 2.6) / 0.8;
+        float echo = (u - 5.4) / 1.8;
+        float away = 1.0 - toward;
+        white_ = exp(-lip * lip) * (0.40 + 0.52 * toward * toward + 0.10 * away) * (1.0 - 0.6 * onBright)
+               + exp(-second * second) * (0.03 + 0.38 * away * away)
+               + exp(-echo * echo) * (0.10 + 0.10 * toward) * lerp(0.7, 1.3, glowGain);
+        white_ *= gEdgeHL / 0.6;
     }
-    float lit = pow(max(facing, 0.0), 2.0);
-    float back = pow(max(-facing, 0.0), 2.0) * 0.55;
-    float3 light = (line_ * (0.18 + 0.82 * lit + back) * lerp(1.0.xxx, glowTint, 0.5)
-                  + glow * (0.10 + 0.22 * lit + 0.10 * back) * glowGain * glowTint)
-                 * gEdgeHL * 1.1;
-    light += inner * pow(max(facing, 0.0), 1.5) * 0.05 * gEdgeHL;
+    float3 light = 1.0.xxx * (inner * pow(max(facing, 0.0), 1.5) * 0.05 * gEdgeHL);
 
-    // The rim's highlights (none reach past it: the face skips them).
-    [branch] if (d < W)
+    // A small bright spot in the corner that faces the light: the key light
+    // itself, mirrored where the rounded rim has just the right tilt.
+    [branch] if (d < W && gBevel < 0.5)
     {
-        // A broad gloss over the band that faces the key light (a soft light
-        // seen in the gently curved part of the rim).
-        float3 V = float3(0.0, 0.0, 1.0);
-        float3 H1 = normalize(normalize(float3(-0.45, -0.70, 0.55)) + V);
-        float s0 = pow(max(dot(N, H1), 0.0), 10.0) * 0.12;
-
-        // Specular streaks on the polished edge. Its rounded lip holds every
-        // tilt within a pixel or two, so the bright key light is mirrored
-        // there wherever the edge faces it: a crisp crescent round the corner
-        // that faces the light, fading along the edges next to it, as the
-        // edge turns away. Light that enters the glass and is reflected inside
-        // by the far wall leaves round the opposite corner, weaker and just
-        // inside the edge.
-        float nearLobe = pow(max(facing, 0.0), 8.0);
-        float farLobe = pow(max(-facing, 0.0), 8.0);
-        float core = exp(-d / (1.0 * gPx));
-        float halo = exp(-d / (3.5 * gPx));
-        float farBand = exp(-abs(d - 2.5 * gPx) / (1.5 * gPx));
-        float streak = (nearLobe * (core + 0.35 * halo) + 0.45 * farLobe * farBand) * 1.4;
-        light += (s0 + streak) * gSpec * bezelMask;
+        float v = 1.0 - saturate(d / W);
+        float h = pow(max(1.0 - pow(v, 2.15), 1e-5), 1.0 / 2.15);
+        float slope = min(16.0, 0.5 * pow(v / max(h, 0.006), 1.15));
+        float3 M = normalize(float3(n2 * slope, 1.0));
+        float3 mirrored = reflect(float3(0.0, 0.0, -1.0), M);
+        float spot = pow(saturate(dot(mirrored, float3(-0.6117, -0.5757, 0.5426))), 80.0);
+        white_ += 0.85 * spot * gSpec / 0.6;
     }
 
-    // On a white page the light theme's glass is nearly white itself: added
-    // light would wash out the dark lines that draw its outline there.
-    light *= 1.0 - 0.8 * smoothstep(0.8, 0.98, edgeLum) * (1.0 - gDark)
-                       * (1.0 - smoothstep(4.0 * gPx, 24.0 * gPx, d));
+    // On a white page the light theme's glass is nearly white itself: more
+    // white would wash out the dark lines that draw its outline there.
+    float faint = 1.0 - 0.8 * smoothstep(0.8, 0.98, edgeLum) * (1.0 - gDark)
+                            * (1.0 - smoothstep(4.0 * gPx, 24.0 * gPx, d));
+    light *= faint;
+    over(P, A, 1.0.xxx, min(white_ * faint, 0.97));
 
-    // The search bar slab's own light: its polished edge line, brighter on
-    // the side facing the light, and the same streaks on its edge, smaller.
+    // The search bar slab's own edge: the same fine line, fainter.
     if (dl < WL + 2.0 * gPx)
     {
-        float fl = dot(nl, L2);
-        float lineL = exp(-dl / gPx) * maskL
-                    * (0.16 + 0.70 * pow(max(fl, 0.0), 2.0) + 0.45 * pow(max(-fl, 0.0), 2.0));
-        float specL = (pow(max(fl, 0.0), 8.0) * (exp(-dl / gPx) + 0.35 * exp(-dl / (2.5 * gPx)))
-                     + 0.45 * pow(max(-fl, 0.0), 8.0) * exp(-abs(dl - 1.5 * gPx) / gPx))
-                    * (1.0 - smoothstep(0.0, 1.0, dl / (WL + 2.0 * gPx))) * maskL;
-        // The same there: a fine dark line in place of the light.
+        float fl = 0.5 + 0.5 * dot(nl, L2);
+        float lip = (dl / gPx - 0.55) / 0.75;
+        // On white pages a fine dark line in place of the light.
         float white = smoothstep(0.8, 0.98, evenly) * (1.0 - gDark);
         over(P, A, float3(0, 0, 0), 0.16 * white * exp(-dl / gPx) * maskL);
-        light += (lineL * gEdgeHL * 0.9 + specL * gSpec * 1.1) * (1.0 - 0.8 * white);
+        over(P, A, 1.0.xxx, saturate(exp(-lip * lip) * maskL * (0.16 + 0.22 * fl * fl) * gEdgeHL / 0.6 * (1.0 - 0.8 * white)));
     }
 
     // Gentle top-down sheen across the face.
