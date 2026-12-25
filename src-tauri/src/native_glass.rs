@@ -450,7 +450,8 @@ float4 PSGate(float4 pos : SV_Position) : SV_Target
 const SHADER: &str = r#"
 Texture2D<float4> gSrc : register(t0);
 // 1x1, from PSTone: x = bright level, y = dark level of what is behind;
-// z, w = its mean colour's red and blue less its luma, as 0.5 + 0.5 * v.
+// z, w = its mean colour's red and blue less its luma, v from -1 to 1 as
+// (128 + 127 v) / 255: 8 bits hold a grey's 0 exactly, so it gets no tint.
 Texture2D<float4> gTone : register(t1);
 // Motion of what is behind (MOTION_SHADER): the shift between the last two
 // frames with its confidence, and per 32 px block whether the content there
@@ -717,7 +718,7 @@ float4 PSTone(VSOut i) : SV_Target
     float n = (float)((hi.x - lo.x) * (hi.y - lo.y));
     float3 mean = sum / n;
     return float4(pow(sb / n, 1.0 / gTonePow), 1.0 - pow(sd / n, 1.0 / gTonePow),
-                  0.5 + 0.5 * (mean.rb - luma(mean)));
+                  (128.0 + 127.0 * (mean.rb - luma(mean))) / 255.0);
 }
 
 float4 PSMain(VSOut i) : SV_Target
@@ -845,8 +846,9 @@ float4 PSMain(VSOut i) : SV_Target
     // glass does: black and white ones turned every colour muddy. Over a
     // colourless desktop they are black and white.
     // In the light theme the plain dimming is weaker: it greyed white pages.
-    float dimA = saturate(-gBright) * lerp(0.4, 1.0, gDark);
+    float dimA = saturate(-gBright) * lerp(0.6, 1.0, gDark);
     float liftA = saturate(gBright) * 0.6;
+    float evenly = 0.0;         // the dark level: high only if all is bright
     float3 dimC = 0.0;
     float3 liftC = 1.0;
     if (gAdapt > 0.0)
@@ -855,7 +857,8 @@ float4 PSMain(VSOut i) : SV_Target
         // stopped (what is behind is often the same again), then a fade over
         // to the new ones: the tone does not jump when the glass appears.
         float4 lv = lerp(gTonePrev.Load(int3(0, 0, 0)), gTone.Load(int3(0, 0, 0)), gHasFrame);
-        float2 rb = lv.zw * 2.0 - 1.0;
+        evenly = lv.y;
+        float2 rb = (lv.zw * 255.0 - 128.0) / 127.0;
         float3 hue = float3(rb.x, -(0.2126 * rb.x + 0.0722 * rb.y) / 0.7152, rb.y);
         float low = min(hue.r, min(hue.g, hue.b));
         float high = max(hue.r, max(hue.g, hue.b));
@@ -937,7 +940,7 @@ float4 PSMain(VSOut i) : SV_Target
             ? smoothstep(lerp(0.6, 0.35, gDark) * W, 0.95 * W, d) * exp(-max(d - 0.95 * W, 0.0) / (14.0 * gPx))
               * (1.0 - smoothstep(W + 20.0 * gPx, W + 36.0 * gPx, d))
             : 0.0;
-        over(P, A, float3(0, 0, 0), inner * max(-facing, 0.0) * 0.05 * gEdgeHL * lerp(0.55, 1.0, gDark));
+        over(P, A, float3(0, 0, 0), inner * max(-facing, 0.0) * lerp(0.03, 0.10, gDark) * gEdgeHL);
     }
 
     // Light the rim gathers from behind the glass: its inner glow takes the
@@ -963,19 +966,24 @@ float4 PSMain(VSOut i) : SV_Target
     float onBright = smoothstep(0.55, 0.95, edgeLum);
     over(P, A, float3(0, 0, 0), 0.26 * onBright * exp(-d / (1.1 * gPx)));
 
-    // Just inside the bright edge line the polished edge turns the view away
-    // from the light: a fine darker line, which sets the edge off crisply.
-    // Further in, the edge's own reflection inside the glass: a second, faint
-    // bright line that follows the outline.
-    float under = (d - 2.3 * gPx) / (0.8 * gPx);
-    over(P, A, float3(0, 0, 0), 0.13 * exp(-under * under) * (1.0 - 0.5 * max(facing, 0.0)) * gEdgeHL / 0.6);
-    float echo = (d - 5.0 * gPx) / (1.0 * gPx);
-
     // Additive light (premultiplied: added without coverage).
     // A crisp polished edge plus a short falloff; no broad haze, which would
-    // read as frosted plastic rather than clear glass.
-    float line_ = exp(-d / (1.1 * gPx)) * (1.0 - 0.6 * onBright);
-    float glow = exp(-d / (3.0 * gPx)) * 0.45 + 0.55 * exp(-echo * echo);
+    // read as frosted plastic rather than clear glass. Just inside the bright
+    // edge line the polished edge turns the view away from the light: a fine
+    // darker line, which sets the edge off crisply. Further in, the edge's own
+    // reflection inside the glass: a second, faint bright line that follows
+    // the outline. None of it is visible more than 16 px in.
+    float line_ = 0.0;
+    float glow = 0.0;
+    [branch] if (d < 16.0 * gPx)
+    {
+        float under = (d - 2.3 * gPx) / (0.8 * gPx);
+        float echo = (d - 5.0 * gPx) / gPx;
+        over(P, A, float3(0, 0, 0),
+             saturate(0.22 * exp(-under * under) * (1.0 - 0.5 * max(facing, 0.0)) * gEdgeHL));
+        line_ = exp(-d / (1.1 * gPx)) * (1.0 - 0.6 * onBright);
+        glow = 0.45 * exp(-d / (3.0 * gPx)) + 0.55 * exp(-echo * echo);
+    }
     float lit = pow(max(facing, 0.0), 2.0);
     float back = pow(max(-facing, 0.0), 2.0) * 0.55;
     float3 light = (line_ * (0.18 + 0.82 * lit + back) * lerp(1.0.xxx, glowTint, 0.5)
@@ -1008,6 +1016,11 @@ float4 PSMain(VSOut i) : SV_Target
         light += (s0 + streak) * gSpec * bezelMask;
     }
 
+    // On a white page the light theme's glass is nearly white itself: added
+    // light would wash out the dark lines that draw its outline there.
+    light *= 1.0 - 0.8 * smoothstep(0.8, 0.98, edgeLum) * (1.0 - gDark)
+                       * (1.0 - smoothstep(4.0 * gPx, 24.0 * gPx, d));
+
     // The search bar slab's own light: its polished edge line, brighter on
     // the side facing the light, and the same streaks on its edge, smaller.
     if (dl < WL + 2.0 * gPx)
@@ -1018,7 +1031,10 @@ float4 PSMain(VSOut i) : SV_Target
         float specL = (pow(max(fl, 0.0), 8.0) * (exp(-dl / gPx) + 0.35 * exp(-dl / (2.5 * gPx)))
                      + 0.45 * pow(max(-fl, 0.0), 8.0) * exp(-abs(dl - 1.5 * gPx) / gPx))
                     * (1.0 - smoothstep(0.0, 1.0, dl / (WL + 2.0 * gPx))) * maskL;
-        light += lineL * gEdgeHL * 0.9 + specL * gSpec * 1.1;
+        // The same there: a fine dark line in place of the light.
+        float white = smoothstep(0.8, 0.98, evenly) * (1.0 - gDark);
+        over(P, A, float3(0, 0, 0), 0.16 * white * exp(-dl / gPx) * maskL);
+        light += (lineL * gEdgeHL * 0.9 + specL * gSpec * 1.1) * (1.0 - 0.8 * white);
     }
 
     // Gentle top-down sheen across the face.
@@ -1681,7 +1697,7 @@ impl Gpu {
         let tone_prev = small_target(&device, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM)?;
         // No levels measured yet: black as the brightest, white as the darkest
         // (neither theme then dims or lifts more than its base amount).
-        unsafe { context.ClearRenderTargetView(&tone_prev.rtv, &[0.0, 1.0, 0.5, 0.5]) };
+        unsafe { context.ClearRenderTargetView(&tone_prev.rtv, &[0.0, 1.0, 128.0 / 255.0, 128.0 / 255.0]) };
 
         // DirectComposition visual below the window's child windows (the
         // WebView2). Its surfaces are allocated on our device.
