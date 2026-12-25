@@ -859,14 +859,27 @@ float4 PSMain(VSOut i) : SV_Target
         float3 hue = float3(rb.x, -(0.2126 * rb.x + 0.0722 * rb.y) / 0.7152, rb.y);
         float low = min(hue.r, min(hue.g, hue.b));
         float high = max(hue.r, max(hue.g, hue.b));
-        // The hue at its purest, dark; and white with a part of the hue.
-        dimC = saturate((hue - low) * 0.8);
-        liftC = 1.0 + (hue - high) * 0.45;
-        // As much of the layer as brings the level to its limit.
+        float chroma = high - low;
         if (gDark > 0.5)
-            dimA = max(dimA, saturate((lv.x - gToneDark) / max(lv.x - luma(dimC), 1e-3)) * gAdapt);
+        {
+            // How bright the bright parts may stay: what a black layer would
+            // leave of them, a little less over strong colours, whose light
+            // counts for more against white text than their luma says.
+            float black = max(dimA, saturate(1.0 - gToneDark / max(lv.x, 1e-3)) * gAdapt);
+            float most = lv.x * (1.0 - black) * (1.0 - 0.05 * chroma);
+            // The hue at its purest, dark: a pure yellow or cyan would
+            // itself be brighter than that.
+            dimC = saturate((hue - low) * 0.8);
+            dimC *= min(1.0, min(0.16, 0.5 * most) / max(luma(dimC), 1e-3));
+            dimA = saturate((lv.x - most) / max(lv.x - luma(dimC), 1e-3));
+        }
         else
+        {
+            // White with a part of the hue, light enough that a thin layer
+            // of it lifts the dark parts to their limit.
+            liftC = 1.0 + (hue - high) * min(0.45, 0.12 / max(luma(high - hue), 1e-3));
             liftA = max(liftA, saturate((gToneLight - lv.y) / max(luma(liftC) - lv.y, 1e-3)) * gAdapt);
+        }
     }
     // The tone is a tinted sheet: light that crosses less of it is toned
     // less (Beer and Lambert). The sheet rounds off over the outer 12 px of
