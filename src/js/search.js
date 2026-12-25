@@ -48,6 +48,25 @@ export function getEngineName(prefix) {
   return prefix.charAt(0).toUpperCase() + prefix.slice(1);
 }
 
+const homeView = document.getElementById("results-left-col");
+let shownHomeRows = 0;
+
+/** As many rows of cards as fit: the title and the edges take 34px, a row 85px
+ *  and a gap. */
+function homeRows() {
+  const height = homeView?.clientHeight;
+  const rows = height ? Math.floor((height - 34 + 8) / (85 + 8)) : 3;
+  return Math.min(Math.max(rows, 1), 3);
+}
+
+// The search bar takes a moment to reach a new height or place, and the home
+// page has its final height only then.
+if (homeView) {
+  new ResizeObserver(() => {
+    if (shownHomeRows && homeRows() !== shownHomeRows) renderRecentApps();
+  }).observe(homeView);
+}
+
 export function renderRecentApps() {
   if (!recentGrid) return;
   clearChildren(recentGrid);
@@ -55,10 +74,8 @@ export function renderRecentApps() {
   if (isHome()) searchInput?.removeAttribute("aria-activedescendant");
   updateHints();
 
-  // As many rows of cards as fit: the title takes 30px, a row 85px and a gap.
-  const colHeight = document.getElementById("results-left-col")?.clientHeight;
-  const rows = colHeight ? Math.floor((colHeight - 30 + 8) / (85 + 8)) : 3;
-  const maxApps = HOME_COLUMNS * Math.min(Math.max(rows, 1), 3);
+  shownHomeRows = homeRows();
+  const maxApps = HOME_COLUMNS * shownHomeRows;
 
   const recentApps = (state.settings.recent_apps || [])
     .map((path) => state.appsByPath.get(path))
