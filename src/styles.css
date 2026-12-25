@@ -450,8 +450,8 @@ body {
 }
 
 .results-right-col.active {
-    width: 45%;
-    min-width: 200px;
+    /* All that a wider window adds. */
+    width: calc(100% - 341px);
     opacity: 1;
     visibility: visible;
     border-left: 1px solid var(--border-subtle);
