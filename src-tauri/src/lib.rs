@@ -259,7 +259,7 @@ pub fn run() {
             refresh_lock: Mutex::new(()),
             scanned: Mutex::new(None),
             search_epoch: Default::default(),
-            walks: Mutex::default(),
+            walk: Mutex::default(),
             settings_lock: Mutex::new(()),
             shortcut: Mutex::default(),
             tray: Mutex::new(None),

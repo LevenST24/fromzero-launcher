@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant, SystemTime};
 use tauri::Manager;
 use tauri::{AppHandle, Emitter};
 #[cfg(target_os = "windows")]
@@ -61,11 +62,19 @@ pub fn save_apps_cache(app_handle: &AppHandle, apps: &[AppItem]) -> Result<(), S
         .path()
         .app_cache_dir()
         .map_err(|e| e.to_string())?;
-    fs::create_dir_all(&cache_dir).map_err(|e| e.to_string())?;
-    let cache_path = cache_dir.join("apps_cache.json");
+    write_cache(&cache_dir, "apps_cache.json", apps)
+}
+
+fn write_cache(
+    cache_dir: &Path,
+    name: &str,
+    content: &(impl Serialize + ?Sized),
+) -> Result<(), String> {
+    fs::create_dir_all(cache_dir).map_err(|e| e.to_string())?;
+    let cache_path = cache_dir.join(name);
     // Refreshes are serialized. Replace the last good cache only once complete.
-    let tmp = cache_dir.join("apps_cache.json.tmp");
-    let content = serde_json::to_vec(apps).map_err(|e| e.to_string())?;
+    let tmp = cache_dir.join(format!("{name}.tmp"));
+    let content = serde_json::to_vec(content).map_err(|e| e.to_string())?;
     if let Err(e) = fs::write(&tmp, content).and_then(|_| fs::rename(&tmp, &cache_path)) {
         let _ = fs::remove_file(tmp);
         return Err(e.to_string());
@@ -373,14 +382,16 @@ fn add_games(
     games: Vec<Game>,
     seen: &mut HashSet<String>,
     icons_dir: &Path,
+    consoles: &mut Consoles,
 ) {
     let with_shortcut = shortcut_games(apps);
     // Some games share a folder, like those of Half-Life 2.
     let mut programs = HashSet::new();
     for game in games {
-        let mut state = ScanState::new(icons_dir, HashSet::new());
+        let mut state = ScanState::new(icons_dir, HashSet::new(), std::mem::take(consoles));
         let library = game.folder.parent().unwrap_or(&game.folder);
         state.detect(&game.folder, 0, library);
+        *consoles = std::mem::take(&mut state.consoles);
         // Another one than the drive walk would take, perhaps.
         let program = game.program.map(|file| file.to_string_lossy().into_owned());
         state
@@ -597,15 +608,83 @@ fn is_system_dir(name_lower: &str) -> bool {
 struct ExeCandidate {
     stem: String,
     size: u64,
+    /// In nanoseconds since 1970.
+    modified: Option<u64>,
     path: PathBuf,
 }
 
+/// Which programs run in a console window, as far as their headers have been
+/// read. Virus scanners look through a program each time it is opened, which can
+/// take seconds, so each is opened once.
+#[derive(Default)]
+struct Consoles {
+    /// By path, with what the file was like then.
+    known: HashMap<String, (ExeVersion, bool)>,
+    /// Those of `known` that are still there, and the new ones.
+    seen: HashMap<String, (ExeVersion, bool)>,
+    /// For opening programs. Once it is used up, the others count as programs
+    /// with a window until a later scan gets to them.
+    time_left: Duration,
+}
+
+type ExeVersion = (u64, Option<u64>);
+
+const CONSOLES_FILE: &str = "console_programs.json";
+
+impl Consoles {
+    fn load(cache_dir: &Path) -> Self {
+        let file = fs::read(cache_dir.join(CONSOLES_FILE)).ok();
+        Self {
+            known: file
+                .and_then(|text| serde_json::from_slice(&text).ok())
+                .unwrap_or_default(),
+            seen: HashMap::new(),
+            time_left: Duration::from_secs(10),
+        }
+    }
+
+    /// `whole`: every folder has been looked at, so what was not seen is gone.
+    fn save(mut self, cache_dir: &Path, whole: bool) -> Result<(), String> {
+        if !whole {
+            for (path, entry) in &self.known {
+                self.seen.entry(path.clone()).or_insert(*entry);
+            }
+        }
+        if self.seen == self.known {
+            return Ok(());
+        }
+        write_cache(cache_dir, CONSOLES_FILE, &self.seen)
+    }
+
+    fn contains(&mut self, exe: &ExeCandidate) -> bool {
+        let path = exe.path.to_string_lossy().into_owned();
+        let version = (exe.size, exe.modified);
+        let entry = self.seen.get(&path).or_else(|| self.known.get(&path));
+        if let Some(&entry) = entry.filter(|entry| entry.0 == version) {
+            self.seen.insert(path, entry);
+            return entry.1;
+        }
+        if self.time_left.is_zero() {
+            return false;
+        }
+        let started = Instant::now();
+        let console = is_console_program(&exe.path);
+        self.time_left = self.time_left.saturating_sub(started.elapsed());
+        if let Some(console) = console {
+            self.seen.insert(path, (version, console));
+        }
+        console.unwrap_or(false)
+    }
+}
+
 /// Whether the program runs in a console window, as its header says. Next to a
-/// program with a window of its own it is a helper, such as ffmpeg.
-fn is_console_program(path: &Path) -> bool {
+/// program with a window of its own it is a helper, such as ffmpeg. None if it
+/// cannot be read.
+fn is_console_program(path: &Path) -> Option<bool> {
     use std::io::Read;
     let mut head = Vec::new();
-    let read = fs::File::open(path).and_then(|file| file.take(4096).read_to_end(&mut head));
+    let file = fs::File::open(path).ok()?;
+    file.take(4096).read_to_end(&mut head).ok()?;
     let subsystem = || {
         let at = u32::from_le_bytes(head.get(0x3c..0x40)?.try_into().ok()?) as usize;
         let header = head.get(at..)?.strip_prefix(b"PE\0\0")?;
@@ -613,7 +692,7 @@ fn is_console_program(path: &Path) -> bool {
         header.get(88..90)
     };
     const CONSOLE: [u8; 2] = [3, 0];
-    read.is_ok() && subsystem() == Some(&CONSOLE)
+    Some(subsystem() == Some(&CONSOLE))
 }
 
 fn entry_is_hidden(entry: &std::fs::DirEntry) -> bool {
@@ -746,7 +825,11 @@ fn is_collection(name: &str, exes: &[ExeCandidate], subdirs: &[PathBuf]) -> bool
 /// generic signals: launcher-style names, a window of its own, a name matching
 /// the folder, then the largest binary (the primary program is almost always
 /// the biggest file).
-fn pick_main_exe(group: &[&ExeCandidate], app_name: &str) -> usize {
+fn pick_main_exe(
+    group: &[ExeCandidate],
+    app_name: &str,
+    mut is_console: impl FnMut(&ExeCandidate) -> bool,
+) -> usize {
     // Most folders: no need to read the program's header.
     if group.len() < 2 {
         return 0;
@@ -768,19 +851,22 @@ fn pick_main_exe(group: &[&ExeCandidate], app_name: &str) -> usize {
         let named =
             !app.is_empty() && !stem.is_empty() && (stem.contains(&app) || app.contains(&stem));
         let unseen = has_visible_twin(&stem);
-        (
-            has_launch_hint(&c.stem.to_lowercase()),
-            !unseen && !is_console_program(&c.path),
-            named,
-            !unseen,
-            c.size,
-        )
+        let hint = has_launch_hint(&c.stem.to_lowercase());
+        (hint, named, !unseen, c.size)
     };
-    // Of equal ones the first.
-    (0..group.len())
-        .rev()
-        .max_by_key(|&i| score(group[i]))
-        .unwrap()
+    // The best first, of equal ones the first.
+    let mut best: Vec<_> = group.iter().map(score).enumerate().collect();
+    best.sort_by_key(|&(_, score)| std::cmp::Reverse(score));
+    let (first, (hint, ..)) = best[0];
+    best.retain(|(_, score)| score.0 == hint);
+    if best.len() == 1 {
+        return first;
+    }
+    // A window of its own counts for more than the rest. Asked in this order,
+    // one program is all that has to be read in most folders.
+    let with_window =
+        |&&(i, (_, _, seen, _)): &&(usize, (bool, bool, bool, u64))| seen && !is_console(&group[i]);
+    best.iter().find(with_window).map_or(first, |&(i, _)| i)
 }
 
 /// Local secondary drives only. Explicit file search also visits removable
@@ -846,11 +932,12 @@ struct ScanState<'a> {
     apps: Vec<AppItem>,
     seen: HashSet<String>,
     budget: u32,
-    deadline: std::time::Instant,
+    deadline: Instant,
+    consoles: Consoles,
 }
 
 impl<'a> ScanState<'a> {
-    fn new(icons_dir: &'a Path, seen: HashSet<String>) -> Self {
+    fn new(icons_dir: &'a Path, seen: HashSet<String>, consoles: Consoles) -> Self {
         Self {
             icons_dir,
             apps: Vec::new(),
@@ -860,12 +947,13 @@ impl<'a> ScanState<'a> {
             // (millions of files). Must NOT truncate real drives — doing so
             // silently drops whatever sorts last (e.g. an "E:\yuzusoft" folder).
             budget: 3_000_000,
-            deadline: std::time::Instant::now() + std::time::Duration::from_secs(120),
+            deadline: Instant::now() + Duration::from_secs(120),
+            consoles,
         }
     }
 
     fn out_of_budget(&self) -> bool {
-        self.apps.len() >= 2000 || self.budget == 0 || std::time::Instant::now() >= self.deadline
+        self.apps.len() >= 2000 || self.budget == 0 || Instant::now() >= self.deadline
     }
 
     /// Add one app entry, deduped by chosen exe path (case-insensitive).
@@ -935,8 +1023,20 @@ impl<'a> ScanState<'a> {
                 if stem.is_empty() || is_noise_exe(&stem.to_lowercase()) {
                     continue;
                 }
-                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                direct_exes.push(ExeCandidate { stem, size, path });
+                let metadata = entry.metadata().ok();
+                direct_exes.push(ExeCandidate {
+                    stem,
+                    size: metadata.as_ref().map_or(0, |m| m.len()),
+                    modified: metadata.and_then(|m| {
+                        let time = m
+                            .modified()
+                            .ok()?
+                            .duration_since(SystemTime::UNIX_EPOCH)
+                            .ok()?;
+                        u64::try_from(time.as_nanos()).ok()
+                    }),
+                    path,
+                });
             }
         }
 
@@ -949,8 +1049,7 @@ impl<'a> ScanState<'a> {
                 self.descend(&subdirs, depth, root);
                 return;
             }
-            let refs: Vec<&ExeCandidate> = direct_exes.iter().collect();
-            let idx = pick_main_exe(&refs, &name);
+            let idx = pick_main_exe(&direct_exes, &name, |exe| self.consoles.contains(exe));
             self.push_app(name, &direct_exes[idx].path);
             return;
         }
@@ -1003,7 +1102,7 @@ impl<'a> ScanState<'a> {
     /// Adds what was found to the Start Menu's `apps`. A disk that was too busy
     /// or too full to be read in time has not lost its programs: then those
     /// found before stay too, as far as they still exist.
-    fn add_to(self, apps: &mut Vec<AppItem>, previous: &[AppItem]) {
+    fn add_to(self, apps: &mut Vec<AppItem>, previous: &[AppItem]) -> Consoles {
         let cut_short = self.out_of_budget();
         apps.extend(self.apps);
         if cut_short {
@@ -1012,6 +1111,7 @@ impl<'a> ScanState<'a> {
             let previous: Vec<_> = previous.iter().filter(there).cloned().collect();
             keep_libraries(apps, &previous);
         }
+        self.consoles
     }
 
     /// Walk each user-configured library path — a supplement to the auto scan
@@ -1047,8 +1147,15 @@ pub fn scan_libraries(app_handle: &AppHandle, apps: &mut Vec<AppItem>, previous:
     // Seed dedup with Start Menu targets so a game already pinned there isn't
     // duplicated by the drive walk.
     let mut seen = listed_programs(apps);
-    add_games(apps, libraries::installed(), &mut seen, &icons_dir);
-    let mut state = ScanState::new(&icons_dir, seen);
+    let mut consoles = Consoles::load(&cache_dir);
+    add_games(
+        apps,
+        libraries::installed(),
+        &mut seen,
+        &icons_dir,
+        &mut consoles,
+    );
+    let mut state = ScanState::new(&icons_dir, seen, consoles);
 
     let settings = crate::settings::load_settings(app_handle);
     let searched = searched_folders(&settings);
@@ -1060,7 +1167,11 @@ pub fn scan_libraries(app_handle: &AppHandle, apps: &mut Vec<AppItem>, previous:
         state.scan_dirs(&settings.custom_app_dirs);
     }
 
-    state.add_to(apps, &still_searched(previous, &searched));
+    let whole = !state.out_of_budget();
+    let consoles = state.add_to(apps, &still_searched(previous, &searched));
+    if let Err(error) = consoles.save(&cache_dir, whole) {
+        eprintln!("[FromZero] Failed to save console programs: {error}");
+    }
 }
 
 /// The folders that could be read when programs were last looked for in them.
@@ -1192,6 +1303,10 @@ pub fn trigger_icon_extraction(app_handle: AppHandle, apps: Arc<[AppItem]>, star
 mod tests {
     use super::*;
 
+    fn no_consoles() -> Consoles {
+        Consoles::load(Path::new(""))
+    }
+
     #[test]
     fn missing_icons_skips_cached_and_dead_apps_and_puts_recent_first() {
         let dir = std::env::temp_dir().join(format!("fz-icons-{}", std::process::id()));
@@ -1232,7 +1347,7 @@ mod tests {
         let old = item();
         assert_eq!(old, item());
         fs::write(&old.icon_path, b"x").unwrap();
-        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        let later = SystemTime::now() + Duration::from_secs(5);
         let file = fs::File::options().write(true).open(&exe).unwrap();
         file.set_modified(later).unwrap();
         let new = item();
@@ -1492,8 +1607,8 @@ mod tests {
         let mut apps = start_menu.to_vec();
         let mut seen = apps.iter().map(|a| a.target.to_lowercase()).collect();
         let games = libraries::steam_games(&top.join("Steam"));
-        add_games(&mut apps, games, &mut seen, &top);
-        let mut state = ScanState::new(&top, seen);
+        add_games(&mut apps, games, &mut seen, &top, &mut no_consoles());
+        let mut state = ScanState::new(&top, seen, no_consoles());
         for folder in ["Steam", "Library"] {
             state.detect(&top.join(folder), 0, &top.join(folder));
         }
@@ -1634,7 +1749,7 @@ mod tests {
                 arguments: arguments.into(),
             };
             let mut apps = shortcut_apps(vec![shortcut], Path::new(""));
-            let mut state = ScanState::new(Path::new(""), listed_programs(&apps));
+            let mut state = ScanState::new(Path::new(""), listed_programs(&apps), no_consoles());
             state.push_app("Yuzu".into(), Path::new(emulator));
             let menu = apps.clone();
             state.add_to(&mut apps, &[]);
@@ -1708,10 +1823,10 @@ mod tests {
         let previous = [program("Riddle"), program("Gone"), program("Tool")];
         fs::remove_dir_all(dir.join("Gone")).unwrap();
         let names = |in_time: bool| {
-            let mut state = ScanState::new(Path::new(""), HashSet::new());
+            let mut state = ScanState::new(Path::new(""), HashSet::new(), no_consoles());
             state.detect(&dir.join("Riddle"), 0, &dir);
             if !in_time {
-                state.deadline = std::time::Instant::now();
+                state.deadline = Instant::now();
             }
             let mut apps = Vec::new();
             state.add_to(&mut apps, &previous);
@@ -1753,7 +1868,7 @@ mod tests {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, b"x").unwrap();
         }
-        let mut state = ScanState::new(Path::new(""), HashSet::new());
+        let mut state = ScanState::new(Path::new(""), HashSet::new(), no_consoles());
         state.detect(&root, 0, &root);
         fs::remove_dir_all(&top).unwrap();
         let mut names: Vec<_> = state.apps.into_iter().map(|a| a.name).collect();
@@ -1811,7 +1926,7 @@ mod tests {
                 fs::write(dir.join(name), exe(subsystem, kb * 1024)).unwrap();
             }
             fs::write(dir.join("core.dll"), b"x").unwrap();
-            let mut state = ScanState::new(Path::new(""), HashSet::new());
+            let mut state = ScanState::new(Path::new(""), HashSet::new(), no_consoles());
             state.detect(&dir, 0, &top);
             let found: Vec<_> = state
                 .apps
@@ -1850,6 +1965,72 @@ mod tests {
         let files = [("ffmpeg.exe", 3, 900), ("ffprobe.exe", 3, 800)];
         assert_eq!(main("转码", &files), "ffmpeg.exe");
         fs::remove_dir_all(&top).unwrap();
+    }
+
+    #[test]
+    fn a_program_is_opened_once_to_see_whether_it_has_a_window() {
+        let dir = std::env::temp_dir().join(format!("fz-console-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tool.exe");
+        let write = |subsystem: u8| {
+            let mut bytes = vec![0; 200];
+            bytes[0x3c] = 0x40;
+            bytes[0x40..0x44].copy_from_slice(b"PE\0\0");
+            bytes[0x40 + 24 + 68] = subsystem;
+            fs::write(&path, bytes).unwrap();
+        };
+        let tool = |day: u64| ExeCandidate {
+            stem: "tool".into(),
+            size: 200,
+            modified: Some(day),
+            path: path.clone(),
+        };
+        write(3);
+        let mut consoles = Consoles::load(&dir);
+        assert!(consoles.contains(&tool(1)));
+        consoles.save(&dir, true).unwrap();
+        // Another program, but nothing about the file says so: not opened again.
+        write(2);
+        let mut consoles = Consoles::load(&dir);
+        assert!(consoles.contains(&tool(1)));
+        assert!(!consoles.contains(&tool(2)));
+        // One that is too slow to open is left for the next time.
+        let mut consoles = Consoles::load(&dir);
+        consoles.time_left = Duration::ZERO;
+        assert!(!consoles.contains(&tool(2)));
+        // It was not seen, but not everything was looked at.
+        Consoles::load(&dir).save(&dir, false).unwrap();
+        assert_eq!(Consoles::load(&dir).known.len(), 1);
+        Consoles::load(&dir).save(&dir, true).unwrap();
+        assert!(Consoles::load(&dir).known.is_empty());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn few_programs_are_opened_to_pick_one() {
+        let mk = |stem: &str, size: u64| ExeCandidate {
+            stem: stem.into(),
+            size,
+            modified: None,
+            path: PathBuf::from(stem),
+        };
+        let group = [mk("x", 1), mk("app", 2), mk("y", 9), mk("z", 8)];
+        let picked = |consoles: &[&str]| {
+            let mut asked = Vec::new();
+            let i = pick_main_exe(&group, "App", |exe| {
+                asked.push(exe.stem.clone());
+                consoles.contains(&&*exe.stem)
+            });
+            (group[i].stem.clone(), asked.join(" "))
+        };
+        assert_eq!(picked(&[]), ("app".into(), "app".into()));
+        assert_eq!(picked(&["app"]), ("y".into(), "app y".into()));
+        assert_eq!(
+            picked(&["x", "app", "y", "z"]),
+            ("app".into(), "app y z x".into())
+        );
+        let group = [mk("启动", 1), mk("app", 2)];
+        assert_eq!(pick_main_exe(&group, "App", |_| panic!()), 0);
     }
 
     #[test]
@@ -1935,24 +2116,22 @@ mod tests {
         let mk = |stem: &str, size: u64| ExeCandidate {
             stem: stem.to_string(),
             size,
+            modified: None,
             path: PathBuf::from(format!(r"E:\lib\g\{}.exe", stem)),
         };
         // Launcher-style name wins even against a larger engine binary.
         let a = [mk("nine_kokoiro", 50 * 1024 * 1024), mk("启动游戏", 1024)];
-        let ar: Vec<&ExeCandidate> = a.iter().collect();
-        assert_eq!(pick_main_exe(&ar, "9-nine"), 1);
+        assert_eq!(pick_main_exe(&a, "9-nine", |_| false), 1);
 
         // No hint and no name match -> largest binary wins.
         let b = [mk("tool", 1024), mk("bigapp", 90 * 1024 * 1024)];
-        let br: Vec<&ExeCandidate> = b.iter().collect();
-        assert_eq!(pick_main_exe(&br, "SomeApp"), 1);
+        assert_eq!(pick_main_exe(&b, "SomeApp", |_| false), 1);
 
         // Name matching the app folder wins over a bigger unrelated binary.
         let c = [
             mk("helper2", 80 * 1024 * 1024),
             mk("PhotoShop", 5 * 1024 * 1024),
         ];
-        let cr: Vec<&ExeCandidate> = c.iter().collect();
-        assert_eq!(pick_main_exe(&cr, "PhotoShop"), 1);
+        assert_eq!(pick_main_exe(&c, "PhotoShop", |_| false), 1);
     }
 }
