@@ -39,13 +39,22 @@ pub struct GlassSettings {
 /// Bump when the shader changes enough that old visual parameters no longer
 /// make sense; `migrate_style` then resets them to the new defaults while
 /// keeping layout preferences.
-pub const GLASS_STYLE_VERSION: u32 = 2;
+pub const GLASS_STYLE_VERSION: u32 = 3;
 
 impl GlassSettings {
     /// Reset the optical parameters of settings tuned for an older shader.
     /// Layout (search bar, results height, corner radius) and FPS are kept.
     pub fn migrate_style(&mut self) {
         if self.style_version >= GLASS_STYLE_VERSION {
+            return;
+        }
+        // Version 3 only made room for a seventh row. Another height than the
+        // old default is the user's own.
+        if self.results_height == 280 {
+            self.results_height = Self::default().results_height;
+        }
+        if self.style_version == 2 {
+            self.style_version = GLASS_STYLE_VERSION;
             return;
         }
         *self = Self {
@@ -69,7 +78,7 @@ impl Default for GlassSettings {
             squircle_n: 4.5,
             search_height: 46,
             search_offset: 10,
-            results_height: 280,
+            results_height: 327,
             edge_hl: 0.60,
             specular: 0.60,
             fresnel: 1.00,
@@ -542,6 +551,24 @@ mod tests {
         assert_eq!(g.edge_hl, GlassSettings::default().edge_hl);
         assert_eq!(g.search_height, 52);
         assert_eq!(g.corner_radius, 24.0);
+    }
+
+    #[test]
+    fn test_glass_style_2_only_gets_the_new_default_height() {
+        let height_after = |results_height| {
+            let mut g = GlassSettings {
+                z_radius: 80.0,
+                results_height,
+                style_version: 2,
+                ..GlassSettings::default()
+            };
+            g.migrate_style();
+            assert_eq!(g.z_radius, 80.0);
+            assert_eq!(g.style_version, GLASS_STYLE_VERSION);
+            g.results_height
+        };
+        assert_eq!(height_after(280), GlassSettings::default().results_height);
+        assert_eq!(height_after(240), 240);
     }
 
     #[test]
