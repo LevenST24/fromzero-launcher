@@ -1050,7 +1050,7 @@ float4 PSMain(VSOut i) : SV_Target
         float width = 70.0 * gPx;
         float off_ = (dot(px - gCenter, dir) - lerp(-1.0, 1.0, gSweep) * (reach + 2.0 * width)) / width;
         float beam = exp(-off_ * off_);
-        float catches = 0.95 * line_ + 0.40 * exp(-echo * echo) + 0.16 * exp(-d / (6.0 * gPx));
+        float catches = 0.95 * line_ + 0.70 * glow + 0.10 * exp(-d / (6.0 * gPx));
         if (dl < WL)
             catches += 0.55 * exp(-dl / gPx) * maskL;
         light += beam * (catches + 0.035) * lerp(1.0.xxx, glowTint, 0.35) * gEdgeHL / 0.6;
