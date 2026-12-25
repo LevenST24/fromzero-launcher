@@ -716,7 +716,10 @@ body {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    max-width: 100%;
+    /* Room for the halo around the letters, which overflow would cut off. */
+    padding: 8px;
+    margin: -8px;
+    max-width: calc(100% + 16px);
 }
 
 /* ── Result Items ── */
@@ -1506,6 +1509,17 @@ input:checked + .slider:before {
 
 .launcher-container.liquid-glass-active .modal-overlay :is(button, input, select) {
     text-shadow: none;
+}
+
+/* The names under the app icons stand alone on the glass. Dark ink needs a
+   denser halo there: letters of the page behind can lie right under it. */
+[data-theme="light"] .launcher-container.liquid-glass-active :is(.welcome-title, .recent-name) {
+    text-shadow:
+        0 0 3px rgba(255, 255, 255, 0.9),
+        0 0 5px rgba(255, 255, 255, 0.9),
+        0 0 5px rgba(255, 255, 255, 0.9),
+        0 0 8px rgba(255, 255, 255, 0.9),
+        0 0 8px rgba(255, 255, 255, 0.9);
 }
 
 /* Native glass: the search bar is a smaller slab of glass lying on the
