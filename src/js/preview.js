@@ -247,7 +247,7 @@ function entryList(text) {
   list.className = "folder-list";
   for (const line of text.split("\n")) {
     if (!line.trim()) continue;
-    const [, mark, name, size] = line.match(/^(📁|📄|📦)?\s*(.*?)(?: {2}\(([\d.]+ [KMGT]?B)\))?$/su);
+    const [, mark, name, size] = line.match(/^(📁|📄|📦)?\s*(.*?)(?: {2}\(([\d.]+ [KMGT]?B|—)\))?$/su);
     const entry = document.createElement("li");
     if (mark === "📁") entry.append(createLineIcon("folder"));
     if (mark === "📄") entry.append(createLineIcon("file"));
@@ -285,7 +285,9 @@ const PREVIEW_RENDERERS = {
     img.decoding = "async";
     img.onload = () => {
       if (!el.contains(img)) return;
-      flyIn(img);
+      // One that took long may come when another row is selected already.
+      const selected = state.filteredItems[state.selectedIndex];
+      if (selected?.data?.path === item.data.path) flyIn(img);
       const meta = document.getElementById("preview-meta");
       if (!meta) return;
       // The size takes the place of "图片", which anyone can see. A drawing
@@ -415,6 +417,8 @@ const PREVIEW_RENDERERS = {
   },
   archive(el, _item, preview) {
     if (!preview.content) return appendPreviewEmpty(el, "无法读取压缩包");
+    // Without its mark it is no list, but says why there is none.
+    if (!preview.content.startsWith("📦")) return appendPreviewEmpty(el, preview.content);
     // Its size already stands under the name.
     el.appendChild(entryList(preview.content.replace(/^(📦[^\n]*) · 大小 [^\n]*/u, "$1")));
   },

@@ -639,6 +639,7 @@ body {
 
 .welcome-title {
     font-size: 12px;
+    line-height: 16px;
     font-weight: 600;
     color: var(--text-secondary);
     margin: 0 0 8px 12px;
@@ -992,6 +993,10 @@ body {
     box-shadow:
         0 0 0 1px var(--border-light),
         0 8px 24px var(--shadow-color);
+}
+
+.modal-overlay.peek .settings-group.peeking::before {
+    display: none;
 }
 
 .settings-modal {
