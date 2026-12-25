@@ -7,7 +7,7 @@
 //! instead:
 //!
 //! * A DirectComposition visual is attached to the launcher window *below*
-//!   the WebView2 child window and shows a premultiplied-alpha surface.
+//!   the WebView2 child window and shows a premultiplied-alpha layer.
 //! * The flat face of the glass is left transparent. DWM composes the real
 //!   desktop through it in the same frame, so it has no latency at all; the
 //!   shader only lays a flat tint and light over it, like a sheet of glass on
@@ -16,25 +16,30 @@
 //! * Only the curved rim, where real glass bends light, needs the pixels
 //!   behind the window. They come from Windows.Graphics.Capture on our own
 //!   D3D11 device; each new frame is drawn by the GPU straight from the
-//!   capture texture and committed immediately, so the rim trails the desktop
-//!   by one refresh (measured: 4.25 ms on a 240 Hz panel, p95 4.5 ms). On
-//!   Windows 10, which would show a yellow frame around the screen meanwhile,
-//!   they come from Desktop Duplication (desktop.rs).
+//!   capture texture and handed to DWM at once. An update that is early
+//!   enough is shown in the same refresh as the desktop it was drawn from;
+//!   any other one is drawn ahead, to where the desktop has scrolled by the
+//!   refresh that shows it (`Timing`). On Windows 10, which would show a
+//!   yellow frame around the screen meanwhile, the pixels come from Desktop
+//!   Duplication (desktop.rs).
 //! * Frames identical to the one on screen (the capture re-delivers the
 //!   desktop after each update of our own layer) are detected on the GPU and
 //!   skipped, so a still screen costs no drawing at all. While the GPU is
 //!   busy with other work, the thread sleeps until the answer is there.
 //!
 //! The launcher window (including this visual) is excluded from capture, so
-//! the glass never sees itself. A DirectComposition surface is used rather
-//! than a swap chain: there is no Present call, so FPS overlays that hook
+//! the glass never sees itself. Its updates reach DWM through the composition
+//! swapchain API of Windows 11, or a DirectComposition surface where that does
+//! not serve, and never through a DXGI swap chain: FPS overlays that hook its
 //! Present (RivaTuner/Afterburner) do not paint themselves onto the launcher.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use serde::Deserialize;
-use windows::core::{Interface, PCSTR, PCWSTR};
+use windows::core::{h, w, IUnknown, Interface, Owned, GUID, HRESULT, PCSTR, PCWSTR};
+use windows::Foundation::Metadata::ApiInformation;
 use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Graphics::Capture::{
     Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureDirtyRegionMode,
@@ -43,7 +48,14 @@ use windows::Graphics::Capture::{
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
-use windows::Win32::Foundation::{HANDLE, HMODULE, HWND, LUID, POINT, RECT};
+use windows::Win32::Foundation::{
+    HANDLE, HMODULE, HWND, LUID, POINT, PRESENTATION_ERROR_LOST, RECT, WAIT_OBJECT_0,
+};
+use windows::Win32::Graphics::CompositionSwapchain::{
+    IPresentStatusPresentStatistics, IPresentationBuffer, IPresentationFactory,
+    IPresentationManager, IPresentationSurface, PresentStatisticsKind_PresentStatus,
+    PresentStatus_Canceled,
+};
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCompile, D3DCOMPILE_OPTIMIZATION_LEVEL3};
 use windows::Win32::Graphics::Direct3D::{
     ID3DBlob, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_10_0,
@@ -57,13 +69,16 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11Texture2D, ID3D11VertexShader, D3D11_ASYNC_GETDATA_DONOTFLUSH,
     D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX,
     D3D11_BUFFER_DESC, D3D11_COMPARISON_NEVER, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-    D3D11_FENCE_FLAG_NONE, D3D11_FILTER_ANISOTROPIC, D3D11_QUERY_DESC, D3D11_QUERY_OCCLUSION,
-    D3D11_RESOURCE_MISC_GENERATE_MIPS, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
-    D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT, D3D11_VIEWPORT,
+    D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS, D3D11_FENCE_FLAG_NONE,
+    D3D11_FILTER_ANISOTROPIC, D3D11_QUERY_DESC, D3D11_QUERY_OCCLUSION,
+    D3D11_RESOURCE_MISC_GENERATE_MIPS, D3D11_RESOURCE_MISC_SHARED,
+    D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
+    D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT, D3D11_VIEWPORT,
 };
 use windows::Win32::Graphics::DirectComposition::{
-    DCompositionCreateDevice2, IDCompositionDesktopDevice, IDCompositionDevice,
-    IDCompositionSurface, IDCompositionTarget, IDCompositionVisual2,
+    DCompositionCreateDevice2, DCompositionCreateSurfaceHandle, IDCompositionDesktopDevice,
+    IDCompositionDevice, IDCompositionSurface, IDCompositionTarget, IDCompositionVisual2,
+    COMPOSITION_FRAME_STATS, COMPOSITION_TARGET_ID,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -78,7 +93,12 @@ use windows::Win32::Graphics::Gdi::{
     ENUM_CURRENT_SETTINGS, HMONITOR, MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::Com::CoIncrementMTAUsage;
-use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject, INFINITE};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use windows::Win32::System::Threading::{
+    CreateEventW, CreateWaitableTimerExW, SetEvent, SetWaitableTimer, WaitForSingleObject,
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, TIMER_ALL_ACCESS,
+};
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
@@ -227,12 +247,17 @@ struct Constants {
     tone_pow: f32,
     tone_mip: f32,
     predict: f32,
-    _pad4: [f32; 3],
+    step: f32,
+    last_step: f32,
+    changes: f32,
     lens: [f32; 4],
     lens_r: f32,
     lens_w: f32,
     _pad5: [f32; 2],
 }
+
+// MOTION_SHADER declares `step` and `last_step` at c11.y and c11.z.
+const _: () = assert!(std::mem::offset_of!(Constants, step) == 11 * 16 + 4);
 
 // =============================================
 // HLSL
@@ -268,15 +293,16 @@ Texture2D<float4> gPrev : register(t1);
 Texture2D<float4> gPart : register(t2);    // band scores, one band per row of tiles
 Texture2D<float4> gCoarse : register(t3);  // x = mean difference, y = samples
 Texture2D<float4> gFine : register(t4);
-Texture2D<float4> gMotion : register(t5);  // xy = shift (px), z = confidence
-Texture2D<float4> gLast : register(t6);    // the same for the frame before (zero if none)
-SamplerState gSamp : register(s0);
+Texture2D<float4> gMotion : register(t5);  // PSPick (2x1): xy = shift (px), z = confidence, w
+Texture2D<float4> gLast : register(t6);    // the same for the frame before (0, 0, 0, 1 if none)
 
 cbuffer Glass : register(b0)
 {
-    float2 gRes;
-    float2 gSrcOrigin;
-    float2 gSrcSize;
+    float2 gRes : packoffset(c0.x);
+    float2 gSrcOrigin : packoffset(c0.z);
+    float2 gSrcSize : packoffset(c1.x);
+    float gStep : packoffset(c11.y);      // refreshes between gPrev and gSrc
+    float gLastStep : packoffset(c11.z);  // and between the frames of gLast
 };
 
 static const int COARSE_R = 8;
@@ -291,8 +317,10 @@ float luma(float3 c)
 }
 
 // Sum of |src(x) - prev(x - c)| and the number of samples, over one band of
-// the panel on mip `mip` (every `step` texels), counting only the samples
-// where the content changed.
+// the panel on mip `mip` (one in every `step` by `step` texels), counting
+// only the samples where the content changed. Each one sits elsewhere in its
+// square: on a plain grid, lines of text spaced like the grid show the same
+// part of every line to all samples, and shifts a few px apart look alike.
 float2 bandScore(int2 c, int mip, int step, int band)
 {
     uint w, h, levels;
@@ -308,9 +336,12 @@ float2 bandScore(int2 c, int mip, int step, int band)
     float n = 0.0;
     [loop] for (int r = r0; r < r1; r++)
     {
-        int y = lo.y + r * step;
-        [loop] for (int x = lo.x; x < hi.x; x += step)
+        [loop] for (int c0 = 0; lo.x + c0 * step < hi.x; c0++)
         {
+            int x = lo.x + c0 * step + (c0 * 5 + r * 7) % step;
+            int y = lo.y + r * step + (c0 * 7 + r * 11) % step;
+            if (x >= hi.x || y >= hi.y)
+                continue;
             float a = luma(gSrc.Load(int3(x, y, mip)).rgb);
             if (abs(a - luma(gPrev.Load(int3(x, y, mip)).rgb)) < CHANGED)
                 continue;
@@ -324,12 +355,13 @@ float2 bandScore(int2 c, int mip, int step, int band)
     return float2(s, n);
 }
 
-// Centre of the coarse search (mip-3 texels): where the content went the frame
-// before, if that was clear.
+// Centre of the coarse search (mip-3 texels): where the content goes if it
+// keeps the speed found last, if that was clear.
 int2 centre()
 {
     float4 m = gLast.Load(int3(0, 0, 0));
-    return m.z >= 0.5 ? int2(round(m.xy / 8.0)) : int2(0, 0);
+    float further = m.w > 0.5 ? gStep / gLastStep : 1.0;
+    return m.z >= 0.5 ? int2(round(m.xy * further / 8.0)) : int2(0, 0);
 }
 
 float4 sumBands(int2 p, int side)
@@ -396,21 +428,56 @@ float4 PSFineSum(float4 pos : SV_Position) : SV_Target
     return sumBands(int2(pos.xy), 2 * FINE_R + 1);
 }
 
-float4 PSPick(float4 pos : SV_Position) : SV_Target
+// The shift between the two frames: xy (px), z = confidence, w: timed.
+float4 pick()
 {
     float coarse;
     int2 bc = best(gCoarse, COARSE_R, coarse);
     float fine;
     int2 bf = best(gFine, FINE_R, fine);
     int2 cf = (centre() + bc) * 8 + bf;   // px
+    // w: does the content go further the longer a frame takes (1: the page
+    // follows the time and missed a refresh), or as far with every frame (0:
+    // the page has its own pace)? Told where two steps took a different time.
+    float4 l = gLast.Load(int3(0, 0, 0));
+    float timed = l.w;
+    if (l.z >= 0.5 && gStep != gLastStep)
+        timed = distance(float2(cf), l.xy * gStep / gLastStep) <= distance(float2(cf), l.xy) ? 1.0 : 0.0;
     if (fine >= 1e3 || (cf.x == 0 && cf.y == 0))
-        return float4(0.0, 0.0, 0.0, 1.0);
+        return float4(0.0, 0.0, 0.0, timed);
     // Confidence: the shift must explain the change much better than
     // standing still.
     float ratio = fine / max(gFine.Load(int3(2 * FINE_R + 1, 0, 0)).x, 1e-4);
     // Whole pixels: pages scroll and windows move by whole pixels, and a
     // fraction would only blur the rim.
-    return float4(float2(cf), saturate((0.8 - ratio) * 4.0), 1.0);
+    return float4(float2(cf), saturate((0.8 - ratio) * 4.0), timed);
+}
+
+// Each pick decays the ones before it by this in the recent motion, and by
+// TURN where it goes against them (the content turned).
+static const float DECAY = 0.7;
+static const float TURN = 0.25;
+
+// Texel 0 of the result: the pick. Texel 1: the recent motion, which the
+// rim's lead may not outrun (SHADER's speedLimit): sums over the picks so
+// far, each weighted by its confidence and by DECAY for every pick since,
+// xy = shift (px), z = refreshes, w = 1 + picks; cleared to (0, 0, 0, 1),
+// none yet. Where nothing behind the panel changed between the two frames
+// right after a step that moved, the content stood still for the step, as
+// surely as a shift found: a page that catches up after missing compositions
+// moves twice as far in one step as in its time and not at all in the next.
+// (Once it rests, the recent motion only fades.)
+float4 PSPick(float4 pos : SV_Position) : SV_Target
+{
+    float4 m = pick();
+    if (pos.x < 1.0)
+        return m;
+    float4 s = gLast.Load(int3(1, 0, 0));
+    bool still = gFine.Load(int3(2 * FINE_R + 1, 0, 0)).y < MIN_SAMPLES
+        && gLast.Load(int3(0, 0, 0)).z >= 0.5;
+    float decay = m.z >= 0.5 && dot(s.xy, m.xy) < 0.0 ? TURN : DECAY;
+    float4 add = still ? float4(0.0, 0.0, gStep, 1.0) : m.z * float4(m.xy, gStep, 1.0);
+    return float4(s.xyz * decay, 1.0 + (s.w - 1.0) * decay) + add;
 }
 
 // One texel per 32 px block of the source: x = gate * weight, y = weight.
@@ -419,25 +486,27 @@ float4 PSPick(float4 pos : SV_Position) : SV_Target
 // the glass takes the gate of their neighbours.
 float4 PSGate(float4 pos : SV_Position) : SV_Target
 {
-    float2 mv = gMotion.Load(int3(0, 0, 0)).xy;
+    int2 mv = int2(round(gMotion.Load(int3(0, 0, 0)).xy));
     uint w, h, levels;
     gSrc.GetDimensions(0, w, h, levels);
-    int2 dim = int2(max(w >> 2, 1u), max(h >> 2, 1u));
-    int2 cell = int2(pos.xy) * 8;   // 8 texels of mip 2 = 32 px
+    int2 dim = int2(w, h);
+    int2 cell = int2(pos.xy) * 32;
+    // On single pixels: what scrolled by whole pixels matches exactly, fine
+    // text too, which a smaller copy would blur differently at every shift.
     float e0 = 0.0;
     float e1 = 0.0;
     float n = 0.0;
-    [unroll] for (int y = 1; y < 8; y += 2)
+    [loop] for (int y = 2; y < 32; y += 4)
     {
-        [unroll] for (int x = 1; x < 8; x += 2)
+        [loop] for (int x = 2; x < 32; x += 4)
         {
-            int2 t = cell + int2(x, y);
+            // Odd rows and columns in turns, so that thin lines get hit.
+            int2 t = cell + int2(x + ((y >> 2) & 1), y + ((x >> 2) & 1));
             if (t.x < dim.x && t.y < dim.y)
             {
-                float a = luma(gSrc.Load(int3(t, 2)).rgb);
-                e0 += abs(a - luma(gPrev.Load(int3(t, 2)).rgb));
-                float2 uv = (float2(t) + 0.5 - mv * 0.25) / float2(dim);
-                e1 += abs(a - luma(gPrev.SampleLevel(gSamp, uv, 2.0).rgb));
+                float a = luma(gSrc.Load(int3(t, 0)).rgb);
+                e0 += abs(a - luma(gPrev.Load(int3(t, 0)).rgb));
+                e1 += abs(a - luma(gPrev.Load(int3(clamp(t - mv, int2(0, 0), dim - 1), 0)).rgb));
                 n += 1.0;
             }
         }
@@ -454,8 +523,8 @@ Texture2D<float4> gSrc : register(t0);
 // (128 + 127 v) / 255: 8 bits hold a grey's 0 exactly, so it gets no tint.
 Texture2D<float4> gTone : register(t1);
 // Motion of what is behind (MOTION_SHADER): the shift between the last two
-// frames with its confidence, and per 32 px block whether the content there
-// moved with it.
+// frames with its confidence and the recent motion (2x1, see PSPick), and per
+// 32 px block whether the content there moved with it.
 Texture2D<float4> gMotion : register(t2);
 Texture2D<float4> gGate : register(t3);
 // gTone as last measured before the capture stopped (or no levels yet).
@@ -500,8 +569,11 @@ cbuffer Glass : register(b0)
     float gToneLight;    // light theme: lift it up to this at least
     float gTonePow;      // power-mean exponent of the bright and dark levels
     float gToneMip;      // mip level (block size) the levels are measured on
-    float gPredict;      // 1: draw the rim where the moving content will be
-    float3 gPad4;
+    float gPredict;      // over 0: draw the rim where the moving content will be,
+                         // this many times the time between the last two frames on
+    float gStep;         // that time, in refreshes
+    float gLastStep;     // and the time between the two frames before
+    float gChanges;      // how many times the content moves until then
     float4 gLens;        // search bar slab: left, top, width, height (px); width 0: none
     float gLensR;        // its corner radius (px)
     float gLensW;        // width of its curved rim (px)
@@ -671,11 +743,36 @@ float3 rimColor(float2 px, float d, float W, float T, float G, float2 n, float2 
     return saturate(lerp(luma(col).xxx, col, 1.0 + gSat * grow));
 }
 
-// Prediction: while the content behind moves at every refresh, a rim drawn
-// from a frame one refresh old shows the content at screen point p where it
-// will be at the next refresh, like the live face. Only where the content
-// there really moved that way: a static part next to a scrolling one keeps
-// its place.
+// How much of the latest shift m the rim may be drawn on with: no faster
+// than the recent motion (texel 1 of gMotion, see MOTION_SHADER's PSPick),
+// none against it. One pair of frames can show far more motion than its time
+// (a page that missed compositions and then caught up at once); drawn on for
+// several refreshes, that threw the rim far ahead. Rather a little late.
+float speedLimit(float4 m)
+{
+    float4 s = gMotion.Load(int3(1, 0, 0));
+    float d = dot(m.xy, m.xy);
+    if (d <= 0.0 || s.z <= 0.0)
+        return 1.0;
+    // The recent motion along m, in shifts m.
+    float along = dot(s.xy, m.xy) / d;
+    // Timed content: px per refresh against the mean px per refresh.
+    if (m.w > 0.5)
+        return saturate(along * gStep / s.z);
+    // Else px per frame against the mean px per frame, and gChanges frames
+    // on no further than the mean px per refresh takes it in the time ahead
+    // (a pair that caught up looks like content of its own pace, as far with
+    // every frame).
+    float k = s.w > 1.0 ? along / (s.w - 1.0) : 1.0;
+    if (gChanges > 0.0)
+        k = min(k, along * gPredict * gStep / (s.z * gChanges));
+    return saturate(k);
+}
+
+// Prediction: while the content behind moves from frame to frame, a rim that
+// is shown with a later one shows the content at screen point p where it
+// will be by then, like the live face. Only where the content there really
+// moved that way: a static part next to a scrolling one keeps its place.
 float2 predictAt(float2 p)
 {
     float4 m = gMotion.Load(int3(0, 0, 0));
@@ -685,7 +782,9 @@ float2 predictAt(float2 p)
     gGate.GetDimensions(gw, gh);
     float2 g = gGate.SampleLevel(gSamp, (p + gSrcOrigin) / (float2(gw, gh) * 32.0), 0.0).xy;
     float gate = g.y > 0.004 ? saturate(g.x / g.y) : 0.0;
-    return -m.xy * (m.z * gate);
+    float k = speedLimit(m);
+    float2 shift = round(m.xy * (m.w > 0.5 ? gPredict * k : gChanges * k));
+    return -shift * (m.z * gate);
 }
 
 // Tone levels (a 1x1 pass before the glass): how bright the bright parts
@@ -784,7 +883,7 @@ float4 PSMain(VSOut i) : SV_Target
     float grow = smoothstep(1.6, 12.0 * gPx, bend);
 
     float2 pred = 0.0;
-    if (gPredict > 0.5 && w > 0.002)
+    if (gPredict > 0.0 && w > 0.002)
         pred = predictAt(px + off);
     float3 P = 0.0;
     float A = 0.0;
@@ -829,7 +928,7 @@ float4 PSMain(VSOut i) : SV_Target
         float wL = gHasFrame * smoothstep(0.35, 1.6, DL) * maskL;
         if (wL > 0.002)
         {
-            float2 predL = gPredict > 0.5 ? predictAt(px - nl * DL) : 0.0;
+            float2 predL = gPredict > 0.0 ? predictAt(px - nl * DL) : 0.0;
             float3 col = rimColor(px, dl, WL, TL, 0.0, nl, predL, smoothstep(1.6, 12.0 * gPx, DL));
             P = col * wL + P * (1.0 - wL);
             A = wL + A * (1.0 - wL);
@@ -1124,6 +1223,579 @@ struct SrcCopy {
     origin: (i32, i32),
 }
 
+/// What the glass is drawn into.
+enum Layer {
+    /// Buffers of our own that DWM shows in turns (the composition swapchain
+    /// API of Windows 11). An update takes less CPU time than through a
+    /// surface, DWM can still take it up in the refresh it is working on, and
+    /// it tells which refresh showed each one.
+    Buffers(Buffers),
+    /// A DirectComposition surface (older systems), and the render target
+    /// view of the texture it handed out last (it hands out the same few
+    /// textures over and over).
+    Surface(
+        IDCompositionSurface,
+        Option<(usize, ID3D11RenderTargetView)>,
+    ),
+}
+
+struct Buffers {
+    manager: IPresentationManager,
+    surface: IPresentationSurface,
+    list: Vec<(ID3D11RenderTargetView, IPresentationBuffer)>,
+    /// `surface` as content for the visual, until the first update is in it.
+    content: Option<IUnknown>,
+    /// Tells when a composition frame was shown (None: nothing is learned).
+    frame_stats: Option<FrameStats>,
+    /// The updates whose refresh is not known yet, the oldest first.
+    sent: VecDeque<Sent>,
+    /// Set once `manager` cannot show anything any more.
+    lost: Owned<HANDLE>,
+    /// What both APIs know `surface` by.
+    _handle: Owned<HANDLE>,
+}
+
+/// One on the screen, two on their way there (`Timing::again_at`), one to
+/// draw into, and room for those DWM still holds after a later update took
+/// their place. With 4, about 100 draws a second at 240 Hz found none free
+/// and were put off, and the rim showed later (p95 3 ms); with 8, none.
+const BUFFERS: usize = 8;
+
+/// An update handed to DWM, until it is known which refresh showed it.
+#[derive(Clone, Copy)]
+struct Sent {
+    id: u64,
+    /// When it was decided on, and when it is on the screen at the latest (on
+    /// the clock of the capture's time stamps).
+    decided: i64,
+    due: i64,
+    /// What is behind was moving: DWM then composes at every refresh, the
+    /// timing that matters.
+    moving: bool,
+    /// The composition frame that took it up, once told (`u64::MAX`: none
+    /// to learn from).
+    frame: Option<u64>,
+}
+
+impl Buffers {
+    fn new(
+        device: &ID3D11Device,
+        dcomp: &IDCompositionDesktopDevice,
+        w: u32,
+        h: u32,
+    ) -> windows::core::Result<Self> {
+        const COMPOSITIONOBJECT_ALL_ACCESS: u32 = 3;
+        let fail = || windows::core::Error::from(windows::Win32::Foundation::E_FAIL);
+        let factory = presentation_factory(device).ok_or_else(fail)?;
+        unsafe {
+            let manager = factory.CreatePresentationManager()?;
+            // Which composition frame took up each update (or let a later one
+            // replace it); about 15 us to read each, and they are read once.
+            let frame_stats = frame_stats().filter(|_| {
+                manager
+                    .EnablePresentStatisticsKind(PresentStatisticsKind_PresentStatus, 1)
+                    .is_ok()
+            });
+            let handle = Owned::new(DCompositionCreateSurfaceHandle(
+                COMPOSITIONOBJECT_ALL_ACCESS,
+                None,
+            )?);
+            let surface = manager.CreatePresentationSurface(*handle)?;
+            surface.SetAlphaMode(DXGI_ALPHA_MODE_PREMULTIPLIED)?;
+            surface.SetSourceRect(&RECT {
+                left: 0,
+                top: 0,
+                right: w as i32,
+                bottom: h as i32,
+            })?;
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: (D3D11_RESOURCE_MISC_SHARED.0 | D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0)
+                    as u32,
+            };
+            let mut list = Vec::with_capacity(BUFFERS);
+            for _ in 0..BUFFERS {
+                let mut tex = None;
+                let mut rtv = None;
+                device.CreateTexture2D(&desc, None, Some(&mut tex))?;
+                let tex = tex.ok_or_else(fail)?;
+                device.CreateRenderTargetView(&tex, None, Some(&mut rtv))?;
+                list.push((rtv.ok_or_else(fail)?, manager.AddBufferFromResource(&tex)?));
+            }
+            let content = dcomp.CreateSurfaceFromHandle(*handle)?;
+            let lost = Owned::new(manager.GetLostEvent()?);
+            Ok(Buffers {
+                manager,
+                surface,
+                list,
+                content: Some(content),
+                frame_stats,
+                sent: VecDeque::new(),
+                lost,
+                _handle: handle,
+            })
+        }
+    }
+
+    /// A buffer that DWM is done with, if there is one. An error once the
+    /// manager is lost, since none is ever handed back then.
+    fn free(
+        &self,
+    ) -> windows::core::Result<Option<&(ID3D11RenderTargetView, IPresentationBuffer)>> {
+        let free = self
+            .list
+            .iter()
+            .find(|(_, b)| unsafe { b.IsAvailable() }.is_ok_and(|free| free != 0));
+        if free.is_none() && unsafe { WaitForSingleObject(*self.lost, 0) } == WAIT_OBJECT_0 {
+            return Err(PRESENTATION_ERROR_LOST.into());
+        }
+        Ok(free)
+    }
+
+    /// Keep an update handed to DWM until it is told which refresh showed it.
+    fn sent(&mut self, sent: Sent) {
+        if self.frame_stats.is_none() {
+            return;
+        }
+        // (Nothing is told while the window is hidden.)
+        if self.sent.len() >= 4 * BUFFERS {
+            self.sent.pop_front();
+        }
+        self.sent.push_back(sent);
+    }
+
+    /// The next update made while what is behind moved that DWM has told the
+    /// refresh of: when it was decided on, and the time stamp of the refresh
+    /// that showed it. DWM is asked only once one is due, since asking takes
+    /// about 15 us.
+    fn landed(&mut self) -> Option<(i64, i64)> {
+        let frame_stats = self.frame_stats?;
+        let now = clock();
+        if self.sent.front()?.due <= now {
+            while let Ok(told) = unsafe { self.manager.GetNextPresentStatistics() } {
+                let id = unsafe { told.GetPresentId() };
+                // Queued: shown in that composition frame. Skipped: a later
+                // update took its place there (measured), so it made that
+                // refresh too. Told in order: one before it is told no more.
+                let frame = told
+                    .cast::<IPresentStatusPresentStatistics>()
+                    .ok()
+                    .filter(|s| unsafe { s.GetPresentStatus() } != PresentStatus_Canceled)
+                    .map_or(u64::MAX, |s| unsafe { s.GetCompositionFrameId() });
+                for s in self.sent.iter_mut().take_while(|s| s.id <= id) {
+                    if s.frame.is_none() {
+                        s.frame = Some(if s.id == id { frame } else { u64::MAX });
+                    }
+                }
+            }
+        }
+        // The time stamp of that frame's refresh, once DWM has it (a little
+        // after it told the frame).
+        while let Some(&s) = self.sent.front() {
+            let Some(frame) = s.frame else {
+                break;
+            };
+            if s.moving && frame != 0 && frame != u64::MAX {
+                let mut stats = COMPOSITION_FRAME_STATS::default();
+                let (ids, count) = (std::ptr::null_mut(), std::ptr::null_mut());
+                // SAFETY: no targets are asked for.
+                if unsafe { frame_stats(frame, &mut stats, 0, ids, count) }.is_ok() {
+                    self.sent.pop_front();
+                    return Some((s.decided, ticks_to_100ns(stats.targetTime as i64)));
+                }
+                if now < s.due + 1_000_000 {
+                    break;
+                }
+            }
+            self.sent.pop_front();
+        }
+        None
+    }
+}
+
+/// Whether the capture can tell which parts of the screen a frame changed
+/// (Windows 11 24H2 and later).
+fn reports_dirty_regions() -> bool {
+    ApiInformation::IsPropertyPresent(
+        h!("Windows.Graphics.Capture.GraphicsCaptureSession"),
+        h!("DirtyRegionMode"),
+    )
+    .unwrap_or(false)
+}
+
+/// `DCompositionGetStatistics` of dcomp.dll: among others, the refresh a
+/// composition frame was made for (its target time, which is also the time
+/// stamp of its capture).
+type FrameStats = unsafe extern "system" fn(
+    u64,
+    *mut COMPOSITION_FRAME_STATS,
+    u32,
+    *mut COMPOSITION_TARGET_ID,
+    *mut u32,
+) -> HRESULT;
+
+/// Looked up at run time, like `CreatePresentationFactory`.
+fn frame_stats() -> Option<FrameStats> {
+    unsafe {
+        let dll = GetModuleHandleW(w!("dcomp.dll")).ok()?;
+        let stats = GetProcAddress(dll, PCSTR(c"DCompositionGetStatistics".as_ptr().cast()))?;
+        // SAFETY: the documented signature of that function.
+        Some(std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            FrameStats,
+        >(stats))
+    }
+}
+
+/// `CreatePresentationFactory` of dcomp.dll. It is looked up at run time:
+/// Windows 10 does not have it, and the launcher would not start there with
+/// an import of it.
+fn presentation_factory(device: &ID3D11Device) -> Option<IPresentationFactory> {
+    type Create = unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *const GUID,
+        *mut *mut core::ffi::c_void,
+    ) -> HRESULT;
+    unsafe {
+        let dll = GetModuleHandleW(w!("dcomp.dll")).ok()?;
+        let create = GetProcAddress(dll, PCSTR(c"CreatePresentationFactory".as_ptr().cast()))?;
+        // SAFETY: the documented signature of that function.
+        let create: Create = std::mem::transmute(create);
+        let mut raw = std::ptr::null_mut();
+        create(device.as_raw(), &IPresentationFactory::IID, &mut raw)
+            .ok()
+            .ok()?;
+        if raw.is_null() {
+            return None;
+        }
+        let factory = IPresentationFactory::from_raw(raw);
+        (factory.IsPresentationSupported() != 0).then_some(factory)
+    }
+}
+
+/// Which refresh shows an update of the glass. DWM takes up what it has been
+/// handed when it composes, a while before the refresh it composes for: an
+/// update that is early enough is shown in the refresh of the very frame it
+/// was drawn from, any other one in a later one (several later where the GPU
+/// is slow). Where that line runs depends on the system, the GPU and its load,
+/// and it moves from refresh to refresh, so it is learned as a band from where
+/// the updates landed (`Buffers::landed`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Landing {
+    /// An update decided on before this moment, counted from the time stamp of
+    /// a refresh (100 ns; negative: before it), makes that refresh; one decided
+    /// on after `misses` does not. In between it may do either.
+    makes: i64,
+    misses: i64,
+    /// The latest moment at which an update made its refresh lately, and the
+    /// earliest at which one missed it, counted the same way. Each fades away
+    /// over about a second of updates; until then the band stays clear of it.
+    made: i64,
+    missed: i64,
+}
+
+impl Landing {
+    /// Around where the line was measured first (Windows 11, 240 Hz).
+    fn new() -> Self {
+        Landing {
+            makes: -15_000,
+            misses: 5_000,
+            made: i64::MIN / 4,
+            missed: i64::MAX / 4,
+        }
+    }
+
+    /// The refreshes in which an update lands at the soonest and at the latest,
+    /// counted from one stamped `phase` before it was decided on (0: that one).
+    fn lands(&self, phase: i64, refresh: i64) -> (i64, i64) {
+        let first = |line: i64| ((phase - line).div_euclid(refresh) + 1).max(0);
+        (first(self.misses), first(self.makes))
+    }
+
+    /// An update decided on `late` after the time stamp of the refresh that
+    /// showed it (before it: negative) made that refresh, and missed the one
+    /// before. What agrees with the band narrows it a little; it is widened at
+    /// once to take in what contradicts it, and stays so while that is recent.
+    /// An update that lands other than the band says shows the rim a refresh
+    /// off; one in the band costs a second draw at most (`Timing::plan`).
+    fn landed(&mut self, late: i64, refresh: i64) {
+        let (little, fade, margin) = (refresh / 80, refresh / 512, refresh / 8);
+        let missed = late + refresh;
+        self.made = (self.made - fade).max(late);
+        self.missed = (self.missed + fade).min(missed);
+        if (self.makes..self.misses).contains(&late) {
+            self.makes += (late - self.makes) / 16 + little;
+        }
+        if (self.makes..self.misses).contains(&missed) {
+            self.misses -= (self.misses - missed) / 16 + little;
+        }
+        self.makes = self
+            .makes
+            .min(self.missed - margin)
+            .clamp(-8 * refresh, refresh);
+        self.misses = self
+            .misses
+            .max(self.made + margin)
+            .clamp(self.makes, refresh + refresh / 4);
+    }
+}
+
+/// When what is behind moves next. Content slower than the panel (120 or 60 fps
+/// on a 240 Hz one) moves at every few refreshes, and a page that cannot keep
+/// up misses some, mostly in a pattern that comes back: what has mostly
+/// followed two such steps lately is expected again.
+struct Cadence {
+    /// The last steps in refreshes, the latest at the end; 0: a pause.
+    steps: [u8; 32],
+}
+
+impl Cadence {
+    /// Anything that takes longer is a pause.
+    const LONGEST: i64 = 8;
+
+    fn new() -> Self {
+        Cadence { steps: [0; 32] }
+    }
+
+    /// What is behind moved, `step` refreshes after the time before.
+    fn moved(&mut self, step: i64) {
+        self.steps.rotate_left(1);
+        if let Some(latest) = self.steps.last_mut() {
+            *latest = if step > Self::LONGEST { 0 } else { step as u8 };
+        }
+    }
+
+    /// The step expected after these two (0: none to be told).
+    fn after(&self, before: u8, latest: u8) -> u8 {
+        let mut votes = [0; Self::LONGEST as usize + 1];
+        // Unless more is known, the next step is like the latest.
+        votes[usize::from(latest)] = 1;
+        for s in self.steps.windows(3) {
+            if (s[0], s[1]) == (before, latest) {
+                votes[usize::from(s[2])] += 2;
+            }
+        }
+        let most = votes.iter().max();
+        votes.iter().position(|v| Some(v) == most).unwrap_or(0) as u8
+    }
+
+    /// When it moves again, and again after that, as far as can be told: in
+    /// refreshes after the last time it moved.
+    fn changes(&self) -> impl Iterator<Item = i64> + '_ {
+        let [.., mut before, mut latest] = self.steps;
+        let mut at = 0;
+        std::iter::from_fn(move || {
+            (before, latest) = (latest, self.after(before, latest));
+            at += i64::from(latest);
+            (latest > 0).then_some(at)
+        })
+    }
+}
+
+/// What an update of the glass shows: the last frame, moved on to where what
+/// is behind will be `ahead` refreshes after it, having moved `changes` times
+/// by then (0: as it is).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Plan {
+    ahead: i64,
+    changes: i64,
+}
+
+/// Decides what the rim is to show so that it matches the live face next to
+/// it: what is behind the window at the refresh that shows the update. An
+/// update that is sure to land in the refresh of its frame shows the frame as
+/// it is. One that lands later is drawn ahead to that refresh. If what is
+/// behind moves on before the next frame's own update can be on the screen,
+/// the glass is drawn again for that change, as soon as an update can only
+/// land with it. Nothing waits on a target time: DWM shows an update with a
+/// target time up to about 22 ms before it (measured). All times are on the
+/// clock of the capture's time stamps (100 ns).
+struct Timing {
+    /// Refresh period of the monitor captured.
+    refresh: i64,
+    /// Time stamps of `Gpu::src` and of the changed frame before it (which
+    /// `Gpu::spare` holds until the next frame comes in), and the refreshes in
+    /// between.
+    frame: i64,
+    before: i64,
+    step: i64,
+    cadence: Cadence,
+    /// None where nothing tells which refresh showed an update (a surface):
+    /// every one is then taken to land a refresh after its frame.
+    landing: Option<Landing>,
+    /// What is behind moves from frame to frame.
+    moving: bool,
+    /// `frame` has not been drawn yet.
+    fresh: bool,
+    /// The refresh after `frame` by which the next frame's own update is on
+    /// the screen, if it comes when expected.
+    own: i64,
+    /// When the glass is to be drawn again for a change.
+    again_at: Option<i64>,
+    /// When what is behind counts as stopped unless a new frame comes, and
+    /// whether the update drawn last is ahead of it.
+    stops_at: i64,
+    ahead: bool,
+}
+
+impl Timing {
+    fn new(landing: Option<Landing>) -> Self {
+        Timing {
+            refresh: 10_000_000 / 60,
+            frame: 0,
+            before: 0,
+            step: 1,
+            cadence: Cadence::new(),
+            landing,
+            moving: false,
+            fresh: false,
+            own: 0,
+            again_at: None,
+            stops_at: 0,
+            ahead: false,
+        }
+    }
+
+    /// A frame with something new came in, stamped `stamp`. Its motion can be
+    /// told if it shows the `same_place` as the one before.
+    fn frame(&mut self, stamp: i64, same_place: bool) {
+        self.before = std::mem::replace(&mut self.frame, stamp);
+        self.step = ((stamp - self.before + self.refresh / 2) / self.refresh).max(1);
+        self.cadence.moved(self.step);
+        self.moving = same_place && self.step <= Cadence::LONGEST;
+        self.fresh = true;
+    }
+
+    /// The refreshes after `frame` in which an update decided on at `now`
+    /// lands at the soonest and at the latest.
+    fn lands(&self, now: i64) -> (i64, i64) {
+        match &self.landing {
+            Some(l) => l.lands(now - self.frame, self.refresh),
+            None => (1, 1),
+        }
+    }
+
+    /// When an update decided on at `decided` is on the screen at the latest.
+    fn lands_by(&self, decided: i64) -> i64 {
+        self.frame + self.lands(decided).1 * self.refresh
+    }
+
+    /// An update decided on at `decided` was shown in the refresh stamped
+    /// `stamp`.
+    fn landed(&mut self, decided: i64, stamp: i64) {
+        if let Some(l) = self.landing.as_mut() {
+            l.landed(decided - stamp, self.refresh);
+        }
+    }
+
+    /// What to draw at `now`: what is behind as it will be at the soonest
+    /// refresh this update can land in. If what is behind moves on after that,
+    /// before the next frame's own update is there, `again_at` is set.
+    fn plan(&mut self, now: i64) -> Plan {
+        let fresh = std::mem::take(&mut self.fresh);
+        self.moving &= fresh || now < self.stops_at;
+        self.again_at = None;
+        let mut plan = Plan::default();
+        if self.moving {
+            let (soonest, latest) = self.lands(now);
+            // Steps as long as at 60 fps at most: once what is behind stops,
+            // the rim is ahead of it for that long.
+            let longest = (166_667 + self.refresh * 3 / 4) / self.refresh;
+            let mut last = 0;
+            for (i, at) in self.cadence.changes().enumerate() {
+                if at - last > longest {
+                    break;
+                }
+                last = at;
+                if fresh && i == 0 {
+                    // The next frame's own update is there by then, if the
+                    // frame comes when expected and is drawn no later.
+                    self.own = at + latest;
+                }
+                if at > soonest {
+                    // Once an update can only land with this change.
+                    if at < self.own {
+                        self.again_at = self
+                            .landing
+                            .map(|l| self.frame + (at - 1) * self.refresh + l.misses);
+                    }
+                    break;
+                }
+                plan = Plan {
+                    ahead: at,
+                    changes: i as i64 + 1,
+                };
+            }
+        }
+        self.ahead = plan.ahead > 0;
+        plan
+    }
+
+    /// The update planned last was handed to DWM at `now`. For a new frame,
+    /// the next one is due when what is behind moves again; 1.25 refreshes
+    /// later (one that is a refresh late takes 1) it has stopped. Counted from
+    /// now, since the GPU may be late with this one.
+    fn drawn(&mut self, now: i64, fresh: bool) {
+        if fresh {
+            let next = self.cadence.changes().next().unwrap_or(0);
+            self.stops_at = now + next * self.refresh + self.refresh * 5 / 4;
+        }
+    }
+
+    /// When the glass is to be drawn next without a new frame: for a change,
+    /// or as it is once what is behind has stopped.
+    fn due(&self) -> Option<i64> {
+        let stop = (self.moving && self.ahead).then_some(self.stops_at);
+        [self.again_at, stop].into_iter().flatten().min()
+    }
+
+    /// The capture stopped, or its frames show nothing of the window.
+    fn stop(&mut self) {
+        self.moving = false;
+        self.fresh = false;
+        self.ahead = false;
+        self.again_at = None;
+    }
+}
+
+/// The clock of the capture's time stamps (100 ns).
+fn clock() -> i64 {
+    let mut now = 0;
+    let _ = unsafe { QueryPerformanceCounter(&mut now) };
+    ticks_to_100ns(now)
+}
+
+/// A reading of the performance counter, on that clock.
+fn ticks_to_100ns(ticks: i64) -> i64 {
+    static HZ: OnceLock<i64> = OnceLock::new();
+    let hz = *HZ.get_or_init(|| {
+        let mut hz = 0;
+        let _ = unsafe { QueryPerformanceFrequency(&mut hz) };
+        hz.max(1)
+    });
+    (i128::from(ticks) * 10_000_000 / i128::from(hz)) as i64
+}
+
+/// Where one update of the glass is drawn (`Gpu::canvas`).
+struct Canvas {
+    rtv: ID3D11RenderTargetView,
+    /// Where our rectangle lies in the view's texture.
+    at: POINT,
+    /// The buffer to show (None: the surface takes its texture back).
+    buffer: Option<IPresentationBuffer>,
+}
+
 struct Gpu {
     hwnd: HWND,
     device: ID3D11Device,
@@ -1140,11 +1812,17 @@ struct Gpu {
     dcomp: IDCompositionDesktopDevice,
     _target: IDCompositionTarget,
     visual: IDCompositionVisual2,
-    surface: Option<IDCompositionSurface>,
-    surface_size: (u32, u32),
-    /// Render target view of the texture DComp handed out last (it hands out
-    /// the same few textures over and over).
-    rtv: Option<(usize, ID3D11RenderTargetView)>,
+    /// Made at the first draw, and again for a new window size (the one
+    /// before stays until the new one shows something).
+    layer: Option<Layer>,
+    old_layer: Option<Layer>,
+    layer_size: (u32, u32),
+    /// Cleared when buffers do not work here: the surface is used then.
+    use_buffers: bool,
+    /// Draws in a row that found no free buffer, and when the last one was:
+    /// what they would have shown is still to be drawn (`settle`).
+    owed: u32,
+    owed_at: std::time::Instant,
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
     cbuf: ID3D11Buffer,
@@ -1158,6 +1836,11 @@ struct Gpu {
     cmp_ps: ID3D11PixelShader,
     cmp_rt: Option<(u32, u32, ID3D11RenderTargetView)>,
     query: ID3D11Query,
+    /// Frames in a row that differed from the one before (as far as known),
+    /// and whether the answer for one that was not waited for is still to be
+    /// read (`ingest`).
+    changing: u32,
+    unread: bool,
     /// Puts the wait for the compare's answer to sleep (None without fences).
     fence: Option<Fence>,
     /// Tone pass: one pixel holding the bright and dark levels of what is
@@ -1172,21 +1855,16 @@ struct Gpu {
     first_drawn: Option<std::time::Instant>,
     drawn_fade: f32,
     last_draw: std::time::Instant,
-    /// `src` changed since the last draw (a new frame, not a redraw).
-    fresh: bool,
     motion: Motion,
-    /// Capture times (100 ns) of `src` and of the changed frame before it,
-    /// which `spare` holds until the next frame comes in.
-    src_time: i64,
-    prev_time: i64,
-    /// Refresh period of the monitor captured (100 ns).
-    refresh: i64,
-    /// The next draw predicts the rim; the motion targets hold the result
-    /// for `src` and the frame before it; when the last draw predicted.
-    predict: bool,
+    /// The motion targets hold the result for `src` and the frame before it.
     motion_valid: bool,
-    predicted: Option<std::time::Instant>,
+    /// What the rim is to show, and when to draw it again.
+    timing: Timing,
 }
+
+/// Changed frames in a row after which the next one is taken to be changed
+/// too (`Gpu::ingest`).
+const SURE_CHANGING: u32 = 4;
 
 /// Grid sizes of MOTION_SHADER (2 * COARSE_R + 1, 2 * FINE_R + 1, BANDS)
 /// and its gate block (px).
@@ -1194,6 +1872,8 @@ const ME_COARSE_SIDE: u32 = 17;
 const ME_FINE_SIDE: u32 = 13;
 const ME_BANDS: u32 = 8;
 const ME_CELL: u32 = 32;
+/// Width of the motion result (MOTION_SHADER's PSPick), one row.
+const ME_OUT: u32 = 2;
 
 /// Motion search for the rim's prediction (MOTION_SHADER).
 struct Motion {
@@ -1207,12 +1887,15 @@ struct Motion {
     coarse: Target,
     fine_part: Target,
     fine: Target,
-    /// The result, in turns: `out[cur]` is the latest (found for the frame
-    /// captured at `time`), the other one the one before, which the next
-    /// search starts from.
+    /// The result (ME_OUT texels: the shift found and the recent motion), in
+    /// turns: `out[cur]` is the latest (found for the frame captured at
+    /// `time`), the other one the one before, which the next search starts
+    /// from.
     out: [Target; 2],
     cur: usize,
     time: i64,
+    /// Refreshes between the two frames it was found from.
+    step: i64,
     /// One texel per ME_CELL block of the source; sized with it.
     gate: Option<(u32, u32, Target)>,
 }
@@ -1310,6 +1993,8 @@ struct Native {
     /// Auto-reset event the GPU sets when work a thread waits for is done
     /// (`Fence`); one thread waits at a time, holding `gpu`.
     done: HANDLE,
+    /// Goes off at the glass's next deadline (`schedule`, `settle_loop`).
+    timer: HANDLE,
 }
 
 // SAFETY: the D3D11 device is created free-threaded (multithread protected);
@@ -1350,6 +2035,10 @@ fn init_inner(hwnd: HWND, params: GlassParams) -> windows::core::Result<()> {
     }
     let lost = unsafe { CreateEventW(None, false, false, PCWSTR::null())? };
     let done = unsafe { CreateEventW(None, false, false, PCWSTR::null())? };
+    // High resolution where the system has it (Windows 10 1803 and later).
+    let make_timer =
+        |flags| unsafe { CreateWaitableTimerExW(None, PCWSTR::null(), flags, TIMER_ALL_ACCESS.0) };
+    let timer = make_timer(CREATE_WAITABLE_TIMER_HIGH_RESOLUTION).or_else(|_| make_timer(0))?;
     let gpu = Gpu::new(hwnd, lost, done)?;
     let native = Native {
         hwnd,
@@ -1360,17 +2049,15 @@ fn init_inner(hwnd: HWND, params: GlassParams) -> windows::core::Result<()> {
         epoch: AtomicU64::new(1),
         lost,
         done,
+        timer,
     };
     if NATIVE.set(native).is_err() {
         return Ok(());
     }
     if let Some(n) = NATIVE.get() {
-        if let Ok(h) = std::thread::Builder::new()
+        let _ = std::thread::Builder::new()
             .name("glass-settle".into())
-            .spawn(move || settle_loop(n))
-        {
-            let _ = SETTLE.set(h.thread().clone());
-        }
+            .spawn(move || settle_loop(n));
         let _ = std::thread::Builder::new()
             .name("glass-recover".into())
             .spawn(move || recover_loop(n));
@@ -1583,11 +2270,12 @@ impl Gpu {
                 DXGI_FORMAT_R32G32_FLOAT,
             )?,
             out: [
-                small_target(&device, 1, 1, DXGI_FORMAT_R32G32B32A32_FLOAT)?,
-                small_target(&device, 1, 1, DXGI_FORMAT_R32G32B32A32_FLOAT)?,
+                small_target(&device, ME_OUT, 1, DXGI_FORMAT_R32G32B32A32_FLOAT)?,
+                small_target(&device, ME_OUT, 1, DXGI_FORMAT_R32G32B32A32_FLOAT)?,
             ],
             cur: 0,
-            time: i64::MIN,
+            time: 0,
+            step: 1,
             gate: None,
         };
         let ps = pixel_shader(&code.ps)?;
@@ -1656,6 +2344,10 @@ impl Gpu {
         let adapter = unsafe { dxgi_device.GetAdapter() }
             .ok()
             .and_then(|a| adapter_luid(&a));
+        // Buffers are used where the capture tells our own updates from what
+        // is new behind the window (Windows 11 24H2); they were not tried on
+        // older systems.
+        let come_back = reports_dirty_regions();
         // Wakes the recovery thread when the driver removes the device.
         let removed_cookie = device
             .cast::<ID3D11Device4>()
@@ -1674,9 +2366,12 @@ impl Gpu {
             dcomp,
             _target: target,
             visual,
-            surface: None,
-            surface_size: (0, 0),
-            rtv: None,
+            layer: None,
+            old_layer: None,
+            layer_size: (0, 0),
+            use_buffers: come_back,
+            owed: 0,
+            owed_at: std::time::Instant::now(),
             vs: vs.ok_or_else(fail)?,
             ps,
             cbuf: cbuf.ok_or_else(fail)?,
@@ -1687,6 +2382,8 @@ impl Gpu {
             cmp_ps,
             cmp_rt: None,
             query: query.ok_or_else(fail)?,
+            changing: 0,
+            unread: false,
             fence,
             tone_ps,
             tone,
@@ -1694,14 +2391,9 @@ impl Gpu {
             first_drawn: None,
             drawn_fade: 0.0,
             last_draw: std::time::Instant::now(),
-            fresh: false,
             motion,
-            src_time: 0,
-            prev_time: 0,
-            refresh: 10_000_000 / 60,
-            predict: false,
             motion_valid: false,
-            predicted: None,
+            timing: Timing::new(come_back.then(Landing::new)),
         })
     }
 
@@ -1757,7 +2449,9 @@ impl Drop for Gpu {
 }
 
 /// D3D11 device on `adapter` (the one that drives the window's monitor), or
-/// on the default hardware adapter.
+/// on the default hardware adapter. Without the driver's own worker threads:
+/// NVIDIA's took more CPU time for the glass's few draws per refresh than
+/// our calls themselves.
 fn create_device(
     adapter: Option<&IDXGIAdapter>,
 ) -> windows::core::Result<(ID3D11Device, ID3D11DeviceContext)> {
@@ -1767,6 +2461,8 @@ fn create_device(
         D3D_FEATURE_LEVEL_10_1,
         D3D_FEATURE_LEVEL_10_0,
     ];
+    let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT
+        | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS;
     let mut device = None;
     let mut context = None;
     unsafe {
@@ -1775,7 +2471,7 @@ fn create_device(
                 a,
                 D3D_DRIVER_TYPE_UNKNOWN,
                 HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                flags,
                 Some(&levels),
                 D3D11_SDK_VERSION,
                 Some(&mut device),
@@ -1791,7 +2487,7 @@ fn create_device(
                 None,
                 D3D_DRIVER_TYPE_HARDWARE,
                 HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                flags,
                 Some(&levels),
                 D3D11_SDK_VERSION,
                 Some(&mut device),
@@ -1892,14 +2588,22 @@ impl Gpu {
     /// of our own layer makes the capture deliver the unchanged desktop once
     /// more. Drawing that would trigger the next such delivery, and the glass
     /// would keep DWM and the GPU busy at the full refresh rate for nothing.
+    ///
+    /// With `dirty`, such a delivery has been told from a change already
+    /// (`changes_near`). Then, while one frame after the other differs (a
+    /// scroll, a video), the next one is taken to differ too, so that it is
+    /// drawn without waiting for the GPU's answer. One in eight is compared
+    /// all the same, its answer read at the frame after it; one that did not
+    /// differ ends this.
     fn ingest(
         &mut self,
         frame: &ID3D11Texture2D,
         mon_origin: (i32, i32),
         time: i64,
         refresh: i64,
+        dirty: bool,
     ) -> windows::core::Result<bool> {
-        self.refresh = refresh;
+        self.timing.refresh = refresh;
         let Some((cx, cy, cw, ch)) = client_rect_screen(self.hwnd) else {
             return Ok(false);
         };
@@ -1911,7 +2615,7 @@ impl Gpu {
         let x1 = (cx - mon_origin.0 + cw as i32 + MARGIN).clamp(0, fw);
         let y1 = (cy - mon_origin.1 + ch as i32 + MARGIN).clamp(0, fh);
         if x1 <= x0 || y1 <= y0 {
-            self.predict = false;
+            self.timing.stop();
             return Ok(self.src.take().is_some());
         }
         let (w, h) = ((x1 - x0) as u32, (y1 - y0) as u32);
@@ -1935,37 +2639,60 @@ impl Gpu {
             origin: (x0 + mon_origin.0, y0 + mon_origin.1),
             ..next
         };
-        if self.same_as_shown(&next) {
+        if self.unread {
+            if let Ok(Some(differing)) = self.compared() {
+                self.unread = false;
+                if differing == 0 {
+                    self.changing = 0;
+                }
+            }
+        }
+        let same = if dirty && self.changing >= SURE_CHANGING {
+            if !self.unread && self.changing % 8 == 0 {
+                self.unread = self.start_compare(&next);
+            }
+            false
+        } else {
+            self.unread = false;
+            self.same_as_shown(&next)
+        };
+        self.changing = if same {
+            0
+        } else {
+            self.changing.saturating_add(1)
+        };
+        if same {
             // `spare` no longer holds the frame before `src`; the motion
             // found from it still holds.
             self.spare = Some(next);
-            self.predict &= self.motion_valid;
+            self.timing.moving &= self.motion_valid;
             return Ok(false);
         }
         unsafe { self.context.GenerateMips(&next.srv) };
         let prev = self.src.replace(next);
         self.src_window = Some((cx, cy, cw, ch));
-        self.prev_time = std::mem::replace(&mut self.src_time, time);
-        // Predict only from two frames of the same place about a refresh apart.
-        // Up to two: a frame is sometimes composed (and stamped) a refresh
-        // late, and the next one on time. Content that changes less often
-        // than that would be shown ahead of itself.
-        self.predict = self.src_time - self.prev_time <= refresh * 9 / 4
-            && matches!((&prev, &self.src),
-                (Some(p), Some(s)) if p.w == s.w && p.h == s.h && p.origin == s.origin);
+        // Predict only from two frames of the same place.
+        let same_place = matches!((&prev, &self.src),
+            (Some(p), Some(s)) if p.w == s.w && p.h == s.h && p.origin == s.origin);
+        self.timing.frame(time, same_place);
         self.motion_valid = false;
         self.spare = prev;
-        self.fresh = true;
         Ok(true)
     }
 
     /// Whether a frame may change what the glass shows: it reports a change
     /// where the glass reads the screen (the window and MARGIN around it, in
     /// the frame's monitor coordinates), or the window moved since `src` was
-    /// copied. A region that is exactly the window is our own update coming
-    /// back (the window is excluded from the capture, see `ingest`): nothing
-    /// behind changed. Anything it cannot tell counts as a change.
-    fn changes_near(&self, changed: Option<&[RECT]>, mon_origin: (i32, i32)) -> bool {
+    /// copied. A region that is exactly the window (what of it is on the
+    /// picture, `size`) is our own update coming back (the window is excluded
+    /// from the capture, see `ingest`): nothing behind changed. Anything it
+    /// cannot tell counts as a change.
+    fn changes_near(
+        &self,
+        changed: Option<&[RECT]>,
+        mon_origin: (i32, i32),
+        size: (i32, i32),
+    ) -> bool {
         let Some(win) = client_rect_screen(self.hwnd) else {
             return true;
         };
@@ -1976,10 +2703,10 @@ impl Gpu {
         let (wx, wy, ww, wh) = (cx - mon_origin.0, cy - mon_origin.1, cw as i32, ch as i32);
         let (x0, y0, x1, y1) = (wx - MARGIN, wy - MARGIN, wx + ww + MARGIN, wy + wh + MARGIN);
         let own = RECT {
-            left: wx,
-            top: wy,
-            right: wx + ww,
-            bottom: wy + wh,
+            left: wx.max(0),
+            top: wy.max(0),
+            right: (wx + ww).min(size.0),
+            bottom: (wy + wh).min(size.1),
         };
         changed.map_or(true, |rects| {
             rects
@@ -1988,26 +2715,24 @@ impl Gpu {
         })
     }
 
-    /// Called by the settle thread: once nothing new came in for 2.25
-    /// refreshes after a predicted draw (a frame a refresh late takes 2),
-    /// what is behind has stopped, and the rim (drawn one refresh ahead of
-    /// it) is drawn again where it is. While the captured layer fades in, the
-    /// glass is drawn again at every refresh that brought no new frame.
+    /// Called by the settle thread: draws the glass again when its rim is to
+    /// show something else before a new frame comes (`Timing::due`), and,
+    /// while the captured layer fades in, at every refresh that brought no new
+    /// frame.
     fn settle(&mut self, p: &GlassParams) -> windows::core::Result<()> {
-        let settled = self
-            .predicted
-            .is_some_and(|at| at.elapsed() >= self.settle_after());
-        if settled {
-            self.predict = false;
-        }
-        if settled || (self.fading() && self.last_draw.elapsed() >= self.refresh_period()) {
+        if self.timing.due().is_some_and(|at| at <= clock())
+            || (self.fading() && self.last_draw.elapsed() >= self.refresh_period())
+            || (self.owed > 0 && self.owed_at.elapsed() >= self.owed_after())
+        {
             self.draw(p)?;
         }
         Ok(())
     }
 
-    fn settle_after(&self) -> std::time::Duration {
-        std::time::Duration::from_nanos(self.refresh.max(0) as u64 * 225)
+    /// When to try again after `owed` draws found no free buffer: at the next
+    /// refresh, then less and less often while DWM takes none up.
+    fn owed_after(&self) -> std::time::Duration {
+        self.refresh_period() * (1 << (self.owed.clamp(1, 8) - 1))
     }
 
     /// Run the motion passes (MOTION_SHADER) for `src` and the frame before
@@ -2026,10 +2751,14 @@ impl Gpu {
         let Some((_, _, gate)) = m.gate.as_ref() else {
             return false;
         };
-        // Start from the shift found for the frame before, if there was one.
+        // Start from the shift found last, if that was not long ago (none is
+        // looked for while the glass is drawn as it is).
         let (last, out) = (&m.out[m.cur], &m.out[1 - m.cur]);
-        if m.time != self.prev_time {
-            unsafe { self.context.ClearRenderTargetView(&last.rtv, &[0.0; 4]) };
+        if self.timing.before - m.time > Cadence::LONGEST * self.timing.refresh {
+            unsafe {
+                self.context
+                    .ClearRenderTargetView(&last.rtv, &[0.0, 0.0, 0.0, 1.0])
+            };
         }
         let s = Some(src.srv.clone());
         let p = Some(prev.srv.clone());
@@ -2094,7 +2823,7 @@ impl Gpu {
         pass(
             &m.pick_ps,
             out,
-            1,
+            ME_OUT,
             1,
             [
                 None,
@@ -2115,7 +2844,8 @@ impl Gpu {
         );
         unsafe { ctx.PSSetShaderResources(0, Some(&[None, None, None, None, None, None, None])) };
         self.motion.cur = 1 - self.motion.cur;
-        self.motion.time = self.src_time;
+        self.motion.time = self.timing.frame;
+        self.motion.step = self.timing.step;
         true
     }
 
@@ -2156,11 +2886,10 @@ impl Gpu {
         })
     }
 
-    /// Compare a fresh copy with the one on screen, on the GPU: an occlusion
-    /// query counts the pixels that differ. The answer comes after about
-    /// 0.2 ms; a longer wait (the GPU busy with other work) is slept through
-    /// on a fence rather than polled. Any failure counts as "changed".
-    fn same_as_shown(&mut self, next: &SrcCopy) -> bool {
+    /// Have the GPU compare a fresh copy with the one on screen: an occlusion
+    /// query counts the pixels that differ (`compared`). False if it could not
+    /// (then the two count as different).
+    fn start_compare(&mut self, next: &SrcCopy) -> bool {
         let (w, h) = (next.w, next.h);
         let cur_srv = match &self.src {
             Some(c) if c.w == w && c.h == h && c.origin == next.origin => c.srv.clone(),
@@ -2235,104 +2964,207 @@ impl Gpu {
             ctx.End(&self.query);
             ctx.PSSetShaderResources(0, Some(&[None, None]));
             ctx.OMSetRenderTargets(None, None);
-            // The answer comes after 0.1-0.5 ms (measured: 0.19 ms on average
-            // while a page scrolls behind): polled for up to SPIN, which
-            // answers soonest. Past that the GPU is busy with other work (a
-            // game, a video), and the thread sleeps until it is done instead
-            // of polling for up to 4 ms at every frame.
-            const SPIN: std::time::Duration = std::time::Duration::from_micros(500);
-            let limit = std::time::Duration::from_millis(4);
-            let started = std::time::Instant::now();
-            let mut fence = match self.fence.as_mut() {
-                Some(f) => f.signal().then_some(&*f),
-                None => {
-                    ctx.Flush();
-                    None
-                }
-            };
-            loop {
-                let mut differing = u64::MAX;
-                let polled = ctx.GetData(
-                    &self.query,
-                    Some(&mut differing as *mut u64 as *mut _),
-                    std::mem::size_of::<u64>() as u32,
-                    D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32,
-                );
-                if polled.is_err() {
-                    return false;
-                }
-                if differing != u64::MAX {
-                    return differing == 0;
-                }
-                let waited = started.elapsed();
-                if waited > limit {
-                    return false;
-                }
-                if waited > SPIN {
-                    if let Some(f) = fence.take() {
-                        if !f.sleep(limit - waited) {
-                            return false;
-                        }
-                        continue;
-                    }
-                }
-                std::hint::spin_loop();
+        }
+        true
+    }
+
+    /// How many pixels the last compare found to differ; None while the GPU
+    /// has not got to it yet.
+    fn compared(&self) -> windows::core::Result<Option<u64>> {
+        let mut differing = u64::MAX;
+        unsafe {
+            self.context.GetData(
+                &self.query,
+                Some(&mut differing as *mut u64 as *mut _),
+                std::mem::size_of::<u64>() as u32,
+                D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32,
+            )?;
+        }
+        Ok((differing != u64::MAX).then_some(differing))
+    }
+
+    /// Compare a fresh copy with the one on screen and wait for the answer. It
+    /// comes after about 0.2 ms; a longer wait (the GPU busy with other work)
+    /// is slept through on a fence rather than polled. Any failure counts as
+    /// "changed".
+    fn same_as_shown(&mut self, next: &SrcCopy) -> bool {
+        if !self.start_compare(next) {
+            return false;
+        }
+        // The answer comes after 0.1-0.5 ms (measured: 0.19 ms on average
+        // while a page scrolls behind): polled for up to SPIN, which answers
+        // soonest. Past that the GPU is busy with other work (a game, a
+        // video), and the thread sleeps until it is done instead of polling
+        // for up to 4 ms at every frame.
+        const SPIN: std::time::Duration = std::time::Duration::from_micros(500);
+        let limit = std::time::Duration::from_millis(4);
+        let started = std::time::Instant::now();
+        let mut signalled = match self.fence.as_mut() {
+            Some(f) => f.signal(),
+            None => {
+                unsafe { self.context.Flush() };
+                false
             }
+        };
+        loop {
+            match self.compared() {
+                Err(_) => return false,
+                Ok(Some(differing)) => return differing == 0,
+                Ok(None) => {}
+            }
+            let waited = started.elapsed();
+            if waited > limit {
+                return false;
+            }
+            if waited > SPIN && std::mem::take(&mut signalled) {
+                let done = self.fence.as_ref().map(|f| f.sleep(limit - waited));
+                if done != Some(true) {
+                    return false;
+                }
+                continue;
+            }
+            std::hint::spin_loop();
         }
     }
+
+    /// Where to draw the next update for a window of this size. None while
+    /// DWM still holds every buffer.
+    fn canvas(&mut self, w: u32, h: u32) -> windows::core::Result<Option<Canvas>> {
+        if self.layer.is_none() || (w, h) != self.layer_size {
+            let mut layer = None;
+            if self.use_buffers {
+                match Buffers::new(&self.device, &self.dcomp, w, h) {
+                    Ok(b) => layer = Some(Layer::Buffers(b)),
+                    Err(_) => {
+                        self.use_buffers = false;
+                        self.timing.landing = None;
+                    }
+                }
+            }
+            let layer = match layer {
+                Some(l) => l,
+                None => unsafe {
+                    let surface = self.dcomp.CreateSurface(
+                        w,
+                        h,
+                        DXGI_FORMAT_B8G8R8A8_UNORM,
+                        DXGI_ALPHA_MODE_PREMULTIPLIED,
+                    )?;
+                    self.visual.SetContent(&surface)?;
+                    Layer::Surface(surface, None)
+                },
+            };
+            self.old_layer = self.layer.replace(layer);
+            self.layer_size = (w, h);
+        }
+        match self.layer.as_mut() {
+            Some(Layer::Buffers(b)) => Ok(b.free()?.map(|(rtv, buffer)| Canvas {
+                rtv: rtv.clone(),
+                at: POINT::default(),
+                buffer: Some(buffer.clone()),
+            })),
+            // The whole surface is redrawn every time. DComp hands out a
+            // texture (possibly an atlas) and where our rectangle lies in it.
+            Some(Layer::Surface(surface, known)) => {
+                let mut at = POINT::default();
+                let target: ID3D11Texture2D = unsafe { surface.BeginDraw(None, &mut at)? };
+                let key = target.as_raw() as usize;
+                let rtv = match known.take() {
+                    Some((k, rtv)) if k == key => Ok(Some(rtv)),
+                    _ => {
+                        let mut rtv = None;
+                        unsafe {
+                            self.device
+                                .CreateRenderTargetView(&target, None, Some(&mut rtv))
+                        }
+                        .map(|()| rtv)
+                    }
+                };
+                match rtv {
+                    Ok(Some(rtv)) => {
+                        *known = Some((key, rtv.clone()));
+                        let buffer = None;
+                        Ok(Some(Canvas { rtv, at, buffer }))
+                    }
+                    other => {
+                        unsafe {
+                            let _ = surface.EndDraw();
+                        }
+                        other.map(|_| None)
+                    }
+                }
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Hand a drawn update, decided on at `decided`, to DWM, which shows it at
+    /// its next composition (no vsync wait here).
+    fn show(&mut self, canvas: Canvas, decided: i64) -> windows::core::Result<()> {
+        unsafe {
+            match (self.layer.as_mut(), canvas.buffer) {
+                (Some(Layer::Buffers(b)), Some(buffer)) => {
+                    let id = b.manager.GetNextPresentId();
+                    b.surface.SetBuffer(&buffer)?;
+                    b.manager.Present()?;
+                    b.sent(Sent {
+                        id,
+                        decided,
+                        due: self.timing.lands_by(decided),
+                        moving: self.timing.moving,
+                        frame: None,
+                    });
+                    if let Some(content) = b.content.take() {
+                        self.visual.SetContent(&content)?;
+                        self.dcomp.Commit()?;
+                    }
+                }
+                (Some(Layer::Surface(surface, _)), _) => {
+                    surface.EndDraw()?;
+                    self.dcomp.Commit()?;
+                }
+                _ => {}
+            }
+        }
+        self.old_layer = None;
+        Ok(())
+    }
+
+    /// Draw the glass: from `src` as it is, or ahead, to where what is behind
+    /// will be when this update is on the screen (`Timing::plan`).
     fn draw(&mut self, p: &GlassParams) -> windows::core::Result<()> {
+        if let Some(Layer::Buffers(b)) = self.layer.as_mut() {
+            while let Some((decided, stamp)) = b.landed() {
+                self.timing.landed(decided, stamp);
+            }
+        }
+        let now = clock();
+        let fresh = self.timing.fresh;
+        let plan = self.timing.plan(now);
+        self.render(p, plan, now)?;
+        self.timing.drawn(clock(), fresh);
+        Ok(())
+    }
+
+    /// Draw `src` as `plan` says and hand it to DWM (decided on at `decided`).
+    fn render(&mut self, p: &GlassParams, plan: Plan, decided: i64) -> windows::core::Result<()> {
         let Some((cx, cy, cw, ch)) = client_rect_screen(self.hwnd) else {
             return Ok(());
         };
         if cw == 0 || ch == 0 {
             return Ok(());
         }
-        if self.surface.is_none() || (cw, ch) != self.surface_size {
-            let surface = unsafe {
-                self.dcomp.CreateSurface(
-                    cw,
-                    ch,
-                    DXGI_FORMAT_B8G8R8A8_UNORM,
-                    DXGI_ALPHA_MODE_PREMULTIPLIED,
-                )?
-            };
-            unsafe { self.visual.SetContent(&surface)? };
-            self.surface = Some(surface);
-            self.surface_size = (cw, ch);
-            self.rtv = None;
-        }
-        let Some(surface) = self.surface.clone() else {
-            return Ok(());
-        };
-
-        // The whole surface is redrawn every time. DComp hands out a texture
-        // (possibly an atlas) and the offset of our rectangle inside it.
-        let mut offset = POINT { x: 0, y: 0 };
-        let target: ID3D11Texture2D = unsafe { surface.BeginDraw(None, &mut offset)? };
-        let key = target.as_raw() as usize;
-        if !matches!(&self.rtv, Some((k, _)) if *k == key) {
-            let mut rtv = None;
-            let made = unsafe {
-                self.device
-                    .CreateRenderTargetView(&target, None, Some(&mut rtv))
-            };
-            match (made, rtv) {
-                (Ok(()), Some(rtv)) => self.rtv = Some((key, rtv)),
-                (Err(e), _) => {
-                    unsafe {
-                        let _ = surface.EndDraw();
-                    }
-                    return Err(e);
-                }
-                _ => {
-                    unsafe {
-                        let _ = surface.EndDraw();
-                    }
-                    return Ok(());
-                }
+        let canvas = match self.canvas(cw, ch) {
+            Ok(Some(canvas)) => canvas,
+            Ok(None) => {
+                self.owed = self.owed.saturating_add(1);
+                self.owed_at = std::time::Instant::now();
+                return Ok(());
             }
-        }
-        let rtv = self.rtv.as_ref().map(|(_, v)| v.clone());
+            Err(e) => return self.layer_failed(e, p),
+        };
+        self.owed = 0;
+        let offset = canvas.at;
 
         let scale = (unsafe { GetDpiForWindow(self.hwnd) } as f32 / 96.0).max(0.5)
             * crate::text_size::page_scale();
@@ -2389,11 +3221,10 @@ impl Gpu {
             tone_light: TONE_LIGHT,
             tone_pow: TONE_POW,
             tone_mip: TONE_MIP,
-            predict: if self.predict && has_frame > 0.0 {
-                1.0
-            } else {
-                0.0
-            },
+            predict: plan.ahead as f32 / self.timing.step as f32,
+            step: self.timing.step as f32,
+            last_step: self.motion.step as f32,
+            changes: plan.changes as f32,
             target_off: [offset.x as f32, offset.y as f32],
             lens: if has_lens { lens } else { [0.0; 4] },
             lens_r: p.lens_radius * scale,
@@ -2446,12 +3277,12 @@ impl Gpu {
                 ctx.Draw(3, 0);
             }
         }
-        // Motion of what is behind, for the rim's prediction (about 0.15 ms of
-        // GPU time per frame, and only while it moves at every refresh).
-        let predict =
-            self.predict && srv.is_some() && (self.motion_valid || self.estimate_motion());
-        self.motion_valid = predict;
-        let (motion, gate) = match (predict, self.motion.gate.as_ref()) {
+        // Motion of what is behind, for a rim drawn ahead (about 0.15 ms of GPU
+        // time per frame).
+        let ahead =
+            plan.ahead > 0 && srv.is_some() && (self.motion_valid || self.estimate_motion());
+        self.motion_valid |= ahead;
+        let (motion, gate) = match (ahead, self.motion.gate.as_ref()) {
             (true, Some((_, _, g))) => (
                 Some(self.motion.out[self.motion.cur].srv.clone()),
                 Some(g.srv.clone()),
@@ -2460,7 +3291,7 @@ impl Gpu {
         };
         unsafe {
             let ctx = &self.context;
-            ctx.OMSetRenderTargets(Some(&[rtv]), None);
+            ctx.OMSetRenderTargets(Some(&[Some(canvas.rtv.clone())]), None);
             ctx.RSSetViewports(Some(&[viewport]));
             ctx.PSSetShader(&self.ps, None);
             ctx.PSSetShaderResources(
@@ -2474,32 +3305,38 @@ impl Gpu {
                 ]),
             );
             ctx.Draw(3, 0);
-            // Unbind the surface texture before handing it back to DComp, and
-            // the small targets before the next passes render into them.
+            // Unbind the target before handing it to DWM, and the small
+            // targets before the next passes render into them.
             ctx.PSSetShaderResources(0, Some(&[None, None, None, None, None]));
             ctx.OMSetRenderTargets(None, None);
-            surface.EndDraw()?;
-            // Shown at DWM's next composition; no vsync wait here.
-            self.dcomp.Commit()?;
         }
-        // The settle deadline runs from when the last new frame drawn ahead
-        // went out (after the GPU work, or a frame a refresh late would find
-        // its prediction taken back); a redraw of the same frame (a fade
-        // step, new parameters) keeps it.
-        let sent = std::time::Instant::now();
-        self.predicted = match (predict, self.fresh) {
-            (false, _) => None,
-            (true, true) => Some(sent),
-            (true, false) => self.predicted.or(Some(sent)),
-        };
-        self.fresh = false;
+        if let Err(e) = self.show(canvas, decided) {
+            return self.layer_failed(e, p);
+        }
+        self.last_draw = std::time::Instant::now();
         self.drawn_fade = fade;
-        self.last_draw = sent;
         Ok(())
     }
 
+    /// The layer took no update. If only the buffers fail, not the devices, a
+    /// surface is used from now on.
+    fn layer_failed(
+        &mut self,
+        e: windows::core::Error,
+        p: &GlassParams,
+    ) -> windows::core::Result<()> {
+        if !self.use_buffers || !self.alive() {
+            return Err(e);
+        }
+        eprintln!("[FromZero] Native glass: buffers failed ({e}), using a surface");
+        self.use_buffers = false;
+        self.timing.landing = None;
+        self.layer = None;
+        self.render(p, Plan::default(), clock())
+    }
+
     fn refresh_period(&self) -> std::time::Duration {
-        std::time::Duration::from_nanos(self.refresh.max(10_000) as u64 * 100)
+        std::time::Duration::from_nanos(self.timing.refresh.max(10_000) as u64 * 100)
     }
 
     /// The captured layer is still fading in (see `first_drawn`).
@@ -2507,17 +3344,19 @@ impl Gpu {
         self.src.is_some() && self.drawn_fade < 1.0
     }
 
-    /// When the settle thread is next due: when the prediction is to be taken
-    /// back, and a refresh after the last draw while the captured layer fades in.
+    /// When the settle thread is next due: when `Timing` says, a refresh after
+    /// the last draw while the captured layer fades in, and when a draw that
+    /// found no free buffer is to be made.
     fn next_due(&self) -> Option<std::time::Instant> {
-        let settle = self.predicted.map(|at| at + self.settle_after());
+        let timing = self.timing.due().map(|at| {
+            let left = (at - clock()).max(0) as u64;
+            std::time::Instant::now() + std::time::Duration::from_nanos(left * 100)
+        });
         let fade = self
             .fading()
             .then(|| self.last_draw + self.refresh_period());
-        match (settle, fade) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        let owed = (self.owed > 0).then(|| self.owed_at + self.owed_after());
+        [timing, fade, owed].into_iter().flatten().min()
     }
 
     /// The capture stopped: drop its pixels, so the next summon never shows a
@@ -2533,7 +3372,8 @@ impl Gpu {
         }
         self.src = None;
         self.spare = None;
-        self.predict = false;
+        self.changing = 0;
+        self.timing.stop();
         self.motion_valid = false;
         self.first_drawn = None;
         self.drawn_fade = 0.0;
@@ -2562,10 +3402,13 @@ fn redraw() {
     };
     let params = *lock(&n.params);
     if let Some(gpu) = lock(&n.gpu).as_mut() {
-        if let Err(e) = gpu.draw(&params) {
-            eprintln!("[FromZero] Native glass draw failed: {e}");
-            if !gpu.alive() {
-                signal_lost(n);
+        match gpu.draw(&params) {
+            Ok(()) => schedule(n, gpu),
+            Err(e) => {
+                eprintln!("[FromZero] Native glass draw failed: {e}");
+                if !gpu.alive() {
+                    signal_lost(n);
+                }
             }
         }
     }
@@ -2636,6 +3479,7 @@ fn ensure_gpu(n: &Native, monitor: HMONITOR) -> windows::core::Result<(IDirect3D
     *gpu = None;
     let mut g = Gpu::new(n.hwnd, n.lost, n.done)?;
     let _ = g.draw(&params);
+    schedule(n, &g);
     let device = g.winrt_device.clone();
     *gpu = Some(g);
     Ok((device, true))
@@ -2852,8 +3696,9 @@ fn on_frame(
     last_size: &Mutex<SizeInt32>,
 ) -> windows::core::Result<()> {
     let frame = pool.TryGetNextFrame()?;
+    let frame = Held(frame);
+    let frame = &frame.0;
     if n.epoch.load(Ordering::Acquire) != epoch {
-        let _ = frame.Close();
         return Ok(());
     }
     let size = frame.ContentSize()?;
@@ -2875,16 +3720,17 @@ fn on_frame(
             .GetInterface()?
     };
 
-    let changed = if dirty { changed_parts(&frame) } else { None };
+    let changed = if dirty { changed_parts(frame) } else { None };
     let shown = Frame {
         picture: &tex,
+        size: (size.Width, size.Height),
         origin: mon_origin,
         time: frame.SystemRelativeTime().map(|t| t.Duration).unwrap_or(0),
         refresh,
+        tells_own: dirty,
     };
-    show_frame(n, epoch, shown, changed.as_deref(), || {
-        let _ = frame.Close();
-    })
+    // `Held` gives the frame back once the glass is on its way.
+    show_frame(n, epoch, shown, changed.as_deref(), || ())
 }
 
 /// Where the frame differs from the one before; None if it cannot be told.
@@ -2906,11 +3752,15 @@ fn changed_parts(frame: &Direct3D11CaptureFrame) -> Option<Vec<RECT>> {
 /// A picture of the screen, or of a part of it.
 struct Frame<'a> {
     picture: &'a ID3D11Texture2D,
+    size: (i32, i32),
     /// Where it is on the screen.
     origin: (i32, i32),
     /// When it was made, and the refresh period of the monitor (100 ns).
     time: i64,
     refresh: i64,
+    /// Our own updates coming back are told from what is new behind the
+    /// window (`Gpu::ingest`'s `dirty`).
+    tells_own: bool,
 }
 
 /// Draws the glass with a new picture of what is behind it, if that changed.
@@ -2930,59 +3780,76 @@ fn show_frame(
     };
     // A stop that ran while we waited for the lock wins; a frame that
     // changes nothing the glass shows is skipped.
-    if n.epoch.load(Ordering::Acquire) != epoch || !gpu.changes_near(changed, frame.origin) {
+    if n.epoch.load(Ordering::Acquire) != epoch
+        || !gpu.changes_near(changed, frame.origin, frame.size)
+    {
         release();
         return Ok(());
     }
-    let changed = gpu.ingest(frame.picture, frame.origin, frame.time, frame.refresh);
+    let changed = gpu.ingest(
+        frame.picture,
+        frame.origin,
+        frame.time,
+        frame.refresh,
+        frame.tells_own,
+    );
     release();
     if changed? {
         gpu.draw(&params)?;
-        if gpu.predicted.is_some() || gpu.fading() {
-            if let Some(t) = SETTLE.get() {
-                t.unpark();
-            }
-        }
+        schedule(n, gpu);
     }
     Ok(())
 }
 
-/// The thread that takes the prediction back once what is behind stops, and
-/// draws the fade-in steps that no new frame brought.
-static SETTLE: OnceLock<std::thread::Thread> = OnceLock::new();
+/// A capture frame, handed back to its pool when dropped: only once the glass
+/// is on its way to the screen, since that alone takes about 0.1 ms.
+struct Held(Direct3D11CaptureFrame);
 
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = self.0.Close();
+    }
+}
+
+/// Set the settle thread's timer to the glass's next deadline, if there is
+/// one. While frames keep coming, each one moves it on before it goes off.
+fn schedule(n: &Native, gpu: &Gpu) {
+    let Some(due) = gpu.next_due() else {
+        return;
+    };
+    let left = due.saturating_duration_since(std::time::Instant::now());
+    // Relative times are negative, in units of 100 ns.
+    let ticks = -(left.as_nanos() as i64 / 100).max(1);
+    unsafe {
+        let _ = SetWaitableTimer(n.timer, &ticks, 0, None, None, false);
+    }
+}
+
+/// The thread that draws the glass again when its rim is to show something
+/// else before a new frame comes (`Timing::due`), and the fade-in steps that
+/// no new frame brought.
 fn settle_loop(n: &'static Native) {
     loop {
-        std::thread::park();
-        // Sleep until the next deadline (`Gpu::next_due`); a newer frame
-        // moves it. (std's sleep is high resolution.) Back to waiting once
-        // nothing is due, or when a call did not move the deadline on (it
-        // failed, or there was nothing to draw).
-        loop {
-            let due = lock(&n.gpu).as_ref().and_then(|g| g.next_due());
-            let Some(due) = due else {
-                break;
-            };
-            let now = std::time::Instant::now();
-            if now < due {
-                std::thread::sleep(due - now);
-                continue;
+        unsafe {
+            WaitForSingleObject(n.timer, INFINITE);
+        }
+        let params = *lock(&n.params);
+        let mut guard = lock(&n.gpu);
+        let Some(gpu) = guard.as_mut() else {
+            continue;
+        };
+        if let Err(e) = gpu.settle(&params) {
+            eprintln!("[FromZero] Native glass draw failed: {e}");
+            if !gpu.alive() {
+                signal_lost(n);
             }
-            let params = *lock(&n.params);
-            let mut guard = lock(&n.gpu);
-            let Some(gpu) = guard.as_mut() else {
-                break;
-            };
-            if let Err(e) = gpu.settle(&params) {
-                eprintln!("[FromZero] Native glass draw failed: {e}");
-                if !gpu.alive() {
-                    signal_lost(n);
-                }
-                break;
-            }
-            if gpu.next_due().is_some_and(|next| next <= due) {
-                break;
-            }
+            continue;
+        }
+        // A deadline that has passed and still stands (there was nothing to
+        // draw) is left to the next frame.
+        let now = std::time::Instant::now();
+        if gpu.next_due().is_some_and(|due| due > now) {
+            schedule(n, gpu);
         }
     }
 }
@@ -3034,5 +3901,512 @@ pub fn stop() {
     let params = *lock(&n.params);
     if let Some(gpu) = lock(&n.gpu).as_mut() {
         gpu.clear_capture(&params);
+        schedule(n, gpu);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One refresh at 240 Hz (100 ns).
+    const R: i64 = 41_667;
+
+    /// A small random source, the same in every run.
+    struct Rand(u64);
+
+    impl Rand {
+        fn below(&mut self, n: i64) -> i64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((self.0 >> 33) % n.max(1) as u64) as i64
+        }
+
+        fn range(&mut self, lo: i64, hi: i64) -> i64 {
+            lo + self.below(hi - lo)
+        }
+    }
+
+    /// A compositor: the refresh stamped `k * R` shows the last update decided
+    /// on before `k * R + lines[k]`.
+    struct Screen {
+        lines: Vec<i64>,
+    }
+
+    impl Screen {
+        /// Each refresh's line somewhere in lo..hi.
+        fn new(refreshes: usize, lo: i64, hi: i64, rand: &mut Rand) -> Self {
+            let lines = (0..refreshes).map(|_| rand.range(lo, hi)).collect();
+            Screen { lines }
+        }
+
+        /// The refresh (its number) that shows an update decided on at `t`.
+        fn lands(&self, t: i64) -> i64 {
+            let mut k = (t.div_euclid(R) - 2).max(0);
+            while t >= k * R + self.lines[k as usize] {
+                k += 1;
+            }
+            k
+        }
+    }
+
+    #[test]
+    fn landing_tells_the_refreshes() {
+        let l = Landing::new();
+        assert_eq!(l.lands(-20_000, R), (0, 0));
+        assert_eq!(l.lands(-15_000, R), (0, 1));
+        assert_eq!(l.lands(0, R), (0, 1));
+        assert_eq!(l.lands(5_000, R), (1, 1));
+        assert_eq!(l.lands(R + 10_000, R), (2, 2));
+        assert_eq!(l.lands(-3 * R, R), (0, 0));
+    }
+
+    /// Updates decided on at phases `from..to` after the time stamp of a
+    /// refresh, against lines in `lo..hi`: how many landed before the band
+    /// said they could, and how many after.
+    fn learn(lo: i64, hi: i64, from: i64, to: i64) -> (usize, usize, Landing) {
+        let mut rand = Rand(1);
+        let n = 4000;
+        let screen = Screen::new(n + 20, lo, hi, &mut rand);
+        let mut landing = Landing::new();
+        let (mut early, mut late) = (0, 0);
+        for i in 0..n as i64 {
+            let frame = (i + 5) * R;
+            let t = frame + rand.range(from, to);
+            let (soonest, latest) = landing.lands(t - frame, R);
+            let k = screen.lands(t);
+            if i >= 500 {
+                early += usize::from(k - (i + 5) < soonest);
+                late += usize::from(k - (i + 5) > latest);
+            }
+            landing.landed(t - k * R, R);
+        }
+        (early, late, landing)
+    }
+
+    #[test]
+    fn landing_learns_the_band() {
+        for (lo, hi, from, to) in [
+            // A sharp line, every update in time.
+            (-8_000, -7_999, -12_000, -9_000),
+            // Every update a refresh late.
+            (-8_000, -7_999, -6_000, -2_000),
+            // Either.
+            (-12_000, -4_000, -9_000, -5_000),
+            // A slow GPU: two or three refreshes late.
+            (-2 * R - 8_000, -2 * R - 7_999, -10_000, -6_000),
+            // Updates at any time.
+            (-12_000, -4_000, -R, R),
+        ] {
+            let (early, late, l) = learn(lo, hi, from, to);
+            println!("lines {lo}..{hi}, updates at {from}..{to}: {early} early, {late} late of 3500, {l:?}");
+            assert!(
+                early <= 35 && late <= 175,
+                "lines {lo}..{hi}, updates at {from}..{to}: {early} early, {late} late, {l:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cadence_tells_the_next_changes() {
+        let mut c = Cadence::new();
+        for _ in 0..12 {
+            c.moved(2);
+        }
+        assert_eq!(c.changes().take(3).collect::<Vec<_>>(), [2, 4, 6]);
+        for s in [1, 2, 1, 2, 1, 2, 1, 2, 1, 2] {
+            c.moved(s);
+        }
+        assert_eq!(c.changes().take(4).collect::<Vec<_>>(), [1, 3, 4, 6]);
+        c.moved(20);
+        assert_eq!(c.changes().next(), None);
+    }
+
+    /// What a run of the glass against a simulated screen showed.
+    #[derive(Debug)]
+    struct Run {
+        /// Refreshes (after the first quarter) whose rim showed what is behind
+        /// half a refresh or more later than the live face, or earlier.
+        ahead: usize,
+        behind: usize,
+        refreshes: usize,
+        /// Updates drawn per frame.
+        draws: f64,
+        /// Mean time between the content the rim shows and the live face's
+        /// (ms), as the probe measures it.
+        error_ms: f64,
+        /// Refreshes whose rim was 30 ms or more ahead of the live face.
+        far_ahead: usize,
+    }
+
+    /// How the content behind moves and is captured.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Content {
+        /// It moves at every step and every move is captured (the steps in
+        /// turn).
+        Steps,
+        /// The same, the steps drawn at random from the ones given.
+        Random,
+        /// It moves at every refresh, but only the frames at random steps are
+        /// captured (a 240 fps page while the capture gets every 2nd or 3rd
+        /// composition); the glass draws it ahead by the time.
+        Timed,
+        /// The same, but the page is uneven (see `uneven`): a pair of frames
+        /// can show several times the motion of its time. `limit`: the rim's
+        /// lead is held to the recent motion (MOTION_SHADER's PSPick,
+        /// SHADER's speedLimit), as it is; else drawn on from the last pair
+        /// alone.
+        Uneven { limit: bool },
+    }
+
+    /// The decay of the recent motion, as the shader has it.
+    fn decay() -> f64 {
+        MOTION_SHADER
+            .split("static const float DECAY = ")
+            .nth(1)
+            .and_then(|s| s.split(';').next())
+            .and_then(|s| s.trim().parse().ok())
+            .expect("DECAY in MOTION_SHADER")
+    }
+
+    /// The time what the page shows at each refresh is of (100 ns), for a
+    /// page drawn on one GPU and shown by another (as recorded on a laptop):
+    /// `newer` refreshes in 100 show a frame three refreshes newer than the
+    /// usual ones, `older` in 100 one a refresh older, and what was shown
+    /// stays until the page's time passes it. A frame can then come in with
+    /// five refreshes of motion after two, and the next one with none.
+    fn uneven(refreshes: usize, newer: i64, older: i64, rand: &mut Rand) -> Vec<i64> {
+        let mut shows = vec![0; refreshes];
+        for v in 1..refreshes {
+            let r = rand.below(100);
+            let off = match r < newer {
+                true => 3 * R,
+                false if r < newer + older => -R,
+                false => 0,
+            };
+            shows[v] = shows[v - 1].max(v as i64 * R + off);
+        }
+        shows
+    }
+
+    /// `Timing` against `screen`, for content that moves as `content` says,
+    /// at `steps` refreshes, its frames coming in `arrive` after their time
+    /// stamps, the settle thread waking up `slack` after it is due. Every
+    /// update shows the content it plans for (the motion search is right).
+    /// `off` frames in 1000 are stamped a refresh early or late.
+    fn run(
+        screen: &Screen,
+        steps: &[i64],
+        arrive: (i64, i64),
+        slack: i64,
+        frames: usize,
+        content: Content,
+        off: i64,
+    ) -> Run {
+        let mut rand = Rand(2);
+        let mut pick = Rand(4);
+        let mut timing = Timing::new(Some(Landing::new()));
+        timing.refresh = R;
+        let mut k = 10;
+        let stamps: Vec<i64> = (0..frames)
+            .map(|j| {
+                k += match content {
+                    Content::Steps => steps[j % steps.len()],
+                    _ => steps[pick.below(steps.len() as i64) as usize],
+                };
+                k * R
+            })
+            .collect();
+        // The time what the page shows at each refresh is of. A frame that
+        // shows nothing new still comes in as new while the content keeps
+        // changing (the glass does not wait to compare it then).
+        let page = match content {
+            Content::Uneven { .. } => uneven(k as usize + 1, 8, 24, &mut Rand(6)),
+            _ => (0..=k).map(|v| v * R).collect(),
+        };
+        let shows = |s: i64| page[(s / R) as usize];
+        // The time stamps as the capture tells them (the frames still show
+        // their own time).
+        let mut told: Vec<i64> = Vec::with_capacity(frames);
+        for &s in &stamps {
+            let e = match pick.below(1000) < off {
+                true => [-R, R][pick.below(2) as usize],
+                false => 0,
+            };
+            let before = told.last().copied().unwrap_or(i64::MIN);
+            told.push(if s + e > before { s + e } else { s });
+        }
+        let arrivals: Vec<i64> = stamps
+            .iter()
+            .map(|s| s + rand.range(arrive.0, arrive.1))
+            .collect();
+        // Updates: when decided on, the refresh that shows them, the time the
+        // content they show is of.
+        let mut shown: Vec<(i64, i64, i64)> = Vec::new();
+        let mut untold: Vec<(i64, i64)> = Vec::new();
+        let (mut next, mut cur, mut last) = (0, 0, i64::MIN);
+        // The recent motion (the shader's texel 1: time moved, refreshes),
+        // whether the last pair moved, and how much of the last pair's speed
+        // the rim takes.
+        let (decay, mut moved, mut took, mut limit) = (decay(), 0.0, 0.0, 1.0);
+        let mut moving = false;
+        loop {
+            let arrival = arrivals.get(next).copied();
+            let wake = timing.due().map(|at| at + slack);
+            let (now, new) = match (arrival, wake) {
+                (Some(a), Some(w)) if w < a => (w, false),
+                (Some(a), _) => (a, true),
+                (None, Some(w)) => (w, false),
+                (None, None) => break,
+            };
+            assert!(now > last, "no progress at {now}");
+            last = now;
+            // What DWM has told by now.
+            untold.retain(|&(decided, stamp)| {
+                let told = stamp <= now;
+                if told {
+                    timing.landed(decided, stamp);
+                }
+                !told
+            });
+            if new {
+                timing.frame(told[next], true);
+                cur = next;
+                next += 1;
+                if cur > 0 {
+                    // As PSPick: a shift found counts, and so does a step that
+                    // shows nothing new right after one that moved.
+                    let d = (shows(stamps[cur]) - shows(stamps[cur - 1])) as f64;
+                    let step = timing.step as f64;
+                    moved *= decay;
+                    took *= decay;
+                    if d != 0.0 || moving {
+                        moved += d;
+                        took += step;
+                    }
+                    moving = d != 0.0;
+                    limit = match content {
+                        Content::Uneven { limit: false } => 1.0,
+                        _ if d != 0.0 => (moved / took / (d / step)).clamp(0.0, 1.0),
+                        _ => 1.0,
+                    };
+                }
+            }
+            let plan = timing.plan(now);
+            let k = screen.lands(now);
+            let of = match content {
+                // The shader moves the motion found on by `ahead` over the
+                // step it was found over, as told, held to the recent motion.
+                Content::Timed | Content::Uneven { .. } if cur > 0 => {
+                    let d = shows(stamps[cur]) - shows(stamps[cur - 1]);
+                    let lead = d as f64 * plan.ahead as f64 / timing.step as f64 * limit;
+                    shows(stamps[cur]) + lead.round() as i64
+                }
+                Content::Timed | Content::Uneven { .. } => shows(stamps[cur]),
+                _ => stamps[(cur + plan.changes as usize).min(frames - 1)],
+            };
+            shown.push((now, k, of));
+            if timing.moving {
+                untold.push((now, k * R));
+            }
+            timing.drawn(now, new);
+        }
+        let (from, to) = (stamps[frames / 4] / R, stamps[frames - 1] / R);
+        let mut on_screen = None;
+        let mut u = 0;
+        let mut r = Run {
+            ahead: 0,
+            behind: 0,
+            refreshes: (to - from) as usize,
+            draws: shown.len() as f64 / frames as f64,
+            error_ms: 0.0,
+            far_ahead: 0,
+        };
+        let mut error = 0;
+        for v in 0..to {
+            while u < shown.len() && shown[u].1 <= v {
+                on_screen = Some(shown[u].2);
+                u += 1;
+            }
+            let live = match content {
+                Content::Timed | Content::Uneven { .. } => shows(v * R),
+                _ => match stamps.partition_point(|&s| s <= v * R) {
+                    0 => continue,
+                    n => stamps[n - 1],
+                },
+            };
+            match on_screen {
+                Some(c) if v >= from => {
+                    error += (c - live).abs();
+                    if c - live >= 300_000 {
+                        r.far_ahead += 1;
+                    }
+                    if c - live >= R / 2 {
+                        r.ahead += 1;
+                    } else if live - c >= R / 2 {
+                        r.behind += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        r.error_ms = error as f64 / r.refreshes as f64 / 10_000.0;
+        r
+    }
+
+    #[test]
+    fn rim_shows_what_is_behind_at_its_refresh() {
+        let mut rand = Rand(3);
+        let frames = 3000;
+        for (name, steps, lo, hi, from, to) in [
+            (
+                "240 fps, in time",
+                &[1][..],
+                -8_000,
+                -7_999,
+                -15_000,
+                -10_000,
+            ),
+            ("240 fps, a refresh late", &[1], -8_000, -7_999, -5_000, 0),
+            ("240 fps, either", &[1], -10_000, -4_000, -8_000, -6_000),
+            (
+                "240 fps, slow GPU",
+                &[1],
+                -2 * R - 8_000,
+                -2 * R - 7_999,
+                -10_000,
+                -6_000,
+            ),
+            ("120 fps, in time", &[2], -8_000, -7_999, -15_000, -10_000),
+            ("120 fps, a refresh late", &[2], -8_000, -7_999, -5_000, 0),
+            ("120 fps, either", &[2], -10_000, -4_000, -8_000, -6_000),
+            ("60 fps, either", &[4], -10_000, -4_000, -8_000, -6_000),
+            ("60 fps, a refresh late", &[4], -8_000, -7_999, -5_000, 0),
+            (
+                "steps 2 2 1, either",
+                &[2, 2, 1],
+                -10_000,
+                -4_000,
+                -8_000,
+                -6_000,
+            ),
+        ] {
+            let refreshes = frames * steps.iter().sum::<i64>() as usize + 100;
+            let screen = Screen::new(refreshes, lo, hi, &mut rand);
+            let r = run(&screen, steps, (from, to), 3_000, frames, Content::Steps, 0);
+            println!("{name}: {r:?}");
+            assert!(
+                r.ahead == 0 && r.behind * 200 <= r.refreshes && r.draws < 3.0,
+                "{name}: {r:?}"
+            );
+        }
+    }
+
+    /// A capture that gets every 2nd or 3rd composition, at random, as the
+    /// glass got it on the GPU that does not drive the panel (12-23, display
+    /// on, iGPU scan-out: about 100 frames a second at 240 Hz), its frames
+    /// coming in in time or up to 9 ms late, some stamped a refresh off.
+    #[test]
+    fn rim_follows_an_uneven_capture() {
+        let mut rand = Rand(5);
+        let frames = 3000;
+        // Content, lines, arrival, frames in 1000 stamped a refresh off; at
+        // most that many refreshes in 100 a frame off, and that error (ms).
+        for (content, lo, hi, from, to, off, wrong, error_ms) in [
+            (Content::Random, -10_000, -4_000, -8_000, -6_000, 0, 18, 2.2),
+            (Content::Random, -4 * R, -3 * R, 20_000, 90_000, 0, 48, 5.5),
+            (
+                Content::Random,
+                -4 * R,
+                -3 * R,
+                20_000,
+                90_000,
+                100,
+                50,
+                6.5,
+            ),
+            // What moves at every refresh: the rim shows it as of the last
+            // change of the capture before it lands (up to two refreshes
+            // behind), never ahead of it.
+            (Content::Timed, -10_000, -4_000, -8_000, -6_000, 0, 65, 3.6),
+            (Content::Timed, -4 * R, -3 * R, 20_000, 90_000, 0, 68, 4.6),
+            (Content::Timed, -4 * R, -3 * R, 20_000, 90_000, 100, 72, 7.0),
+        ] {
+            let screen = Screen::new(frames * 3 + 100, lo, hi, &mut rand);
+            let r = run(&screen, &[2, 3], (from, to), 3_000, frames, content, off);
+            println!(
+                "{content:?}, lines {lo}..{hi}, frames {from}..{to} late, {off}/1000 off: {r:?}"
+            );
+            assert!(
+                (r.ahead + r.behind) * 100 <= r.refreshes * wrong
+                    && r.error_ms <= error_ms
+                    && r.draws < 3.0,
+                "{content:?}, lines {lo}..{hi}, frames {from}..{to} late, {off}/1000 off: {r:?}"
+            );
+            if content == Content::Timed && off == 0 {
+                assert!(r.ahead * 100 <= r.refreshes, "{r:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn rim_is_not_thrown_ahead_by_an_uneven_page() {
+        let mut rand = Rand(7);
+        let frames = 3000;
+        let screen = Screen::new(frames * 3 + 100, -4 * R, -3 * R, &mut rand);
+        let with = |limit| {
+            let content = Content::Uneven { limit };
+            run(
+                &screen,
+                &[2, 3],
+                (20_000, 90_000),
+                3_000,
+                frames,
+                content,
+                0,
+            )
+        };
+        let (last_pair, held) = (with(false), with(true));
+        println!("drawn on from the last pair alone: {last_pair:?}");
+        println!("held to the recent motion: {held:?}");
+        // As recorded (the page drawn on another GPU than the one showing
+        // it): drawn on from the last pair alone, the rim was 30 ms or more
+        // ahead of the live face now and then; held to the recent motion,
+        // hardly ever, and not further off on the whole.
+        assert!(
+            last_pair.far_ahead * 100 >= last_pair.refreshes,
+            "{last_pair:?}"
+        );
+        assert!(held.far_ahead * 1000 <= held.refreshes, "{held:?}");
+        assert!(held.error_ms <= last_pair.error_ms + 0.5, "{held:?}");
+        assert!(held.draws < 3.0, "{held:?}");
+    }
+
+    #[test]
+    fn rim_is_drawn_as_it_is_once_what_is_behind_stops() {
+        let mut timing = Timing::new(Some(Landing::new()));
+        timing.refresh = R;
+        let mut now = 0;
+        for k in 10..400 {
+            timing.frame(k * R, true);
+            now = k * R - 7_000;
+            timing.plan(now);
+            timing.drawn(now, true);
+            while let Some(at) = timing.due().filter(|&at| at < (k + 1) * R - 7_000) {
+                now = at;
+                timing.plan(now);
+            }
+        }
+        // No new frame: what is still due ends with the frame as it is.
+        let mut last = Plan::default();
+        while let Some(at) = timing.due() {
+            assert!(at > now);
+            now = at;
+            last = timing.plan(now);
+        }
+        assert_eq!(last, Plan::default());
+        assert!(now < 400 * R + 4 * R, "{now}");
     }
 }

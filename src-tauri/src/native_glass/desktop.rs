@@ -152,6 +152,10 @@ impl Feed {
                 self.show(
                     &picture.cast()?,
                     (screen.area.left, screen.area.top),
+                    (
+                        screen.area.right - screen.area.left,
+                        screen.area.bottom - screen.area.top,
+                    ),
                     (in_100_ns(info.LastPresentTime), screen.refresh),
                     known.then_some(rects.as_slice()),
                     || {
@@ -203,7 +207,7 @@ impl Feed {
                         None => return Ok(()),
                     }
                     let time = (in_100_ns(now), screen.refresh);
-                    self.show(&reader.texture, origin, time, None, || ())?;
+                    self.show(&reader.texture, origin, size, time, None, || ())?;
                 }
             }
             next_refresh(&mut round);
@@ -216,15 +220,19 @@ impl Feed {
         &self,
         picture: &ID3D11Texture2D,
         origin: (i32, i32),
+        size: (i32, i32),
         (time, refresh): (i64, i64),
         changed: Option<&[RECT]>,
         release: impl FnOnce(),
     ) -> windows::core::Result<()> {
         let frame = Frame {
             picture,
+            size,
             origin,
             time,
             refresh,
+            // Not known here: every picture is compared with the one before.
+            tells_own: false,
         };
         show_frame(self.n, self.epoch, frame, changed, release)
     }
@@ -483,7 +491,9 @@ mod tests {
         Ok(pixel)
     }
 
-    /// Windows 11 runs this test, too: both ways of Windows 10 work there.
+    /// Windows 11 runs this test, too: both ways of Windows 10 work there,
+    /// except Desktop Duplication on a laptop whose screen is driven by the
+    /// other GPU (DXGI_ERROR_UNSUPPORTED). GDI alone is checked there.
     #[test]
     fn both_ways_show_what_is_behind_the_launcher_and_not_the_launcher() {
         use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTOPRIMARY};
@@ -497,15 +507,20 @@ mod tests {
         let factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }.unwrap();
         let adapter = unsafe { adapter_for_monitor(&factory, monitor) };
         let (device, context) = create_device(adapter.as_ref()).unwrap();
-        let duplication = unsafe {
-            let output = output_of(&device, monitor).unwrap();
-            output.DuplicateOutput(&device).unwrap()
+        let output = unsafe { output_of(&device, monitor) }.unwrap();
+        let duplication = match unsafe { output.DuplicateOutput(&device) } {
+            Ok(duplication) => Some(duplication),
+            Err(e) if e.code() == DXGI_ERROR_UNSUPPORTED => None,
+            Err(e) => panic!("Desktop Duplication: {e}"),
         };
         let gdi = GdiReader::new(&device, (20, 20)).unwrap();
         // It changes, and both follow: 0xBBGGRR here, blue first there.
         for (colour, wanted) in [(0x00a000, [0, 0xa0, 0]), (0xb04020, [0xb0, 0x40, 0x20])] {
             let deadline = Instant::now() + Duration::from_secs(10);
             let (mut one, mut other) = ([0; 3], [0; 3]);
+            if duplication.is_none() {
+                one = wanted;
+            }
             while (one, other) != (wanted, wanted) {
                 assert!(
                     Instant::now() < deadline,
@@ -513,8 +528,10 @@ mod tests {
                 );
                 behind.fill(colour);
                 launcher.fill(RED);
-                let pixel = unsafe { duplicated(&duplication, &device, &context, (300, 250)) };
-                one = pixel.unwrap_or(one);
+                if let Some(duplication) = duplication.as_ref() {
+                    let pixel = unsafe { duplicated(duplication, &device, &context, (300, 250)) };
+                    one = pixel.unwrap_or(one);
+                }
                 other.copy_from_slice(&gdi.read((290, 240)).unwrap()[..3]);
             }
         }
