@@ -239,6 +239,9 @@ function flyIn(img) {
   animation.onfinish = land;
 }
 
+// Its place has moved: see makeRoom.
+window.addEventListener("resize", () => flight?.());
+
 /** The backend marks each entry with a folder or file emoji, and ends a file in
  *  an archive with its size. Other lines, such as how many more there are, have
  *  no mark. */
@@ -478,6 +481,7 @@ async function showPreview(item) {
   cancelPdfFetch();
   activePreviewPath = null;
   const requestId = ++previewRequestId;
+  makeRoom(true);
   previewPanel.classList.add("active");
   previewHeader.textContent = item.data.name || "";
 
@@ -534,6 +538,18 @@ async function showPreview(item) {
 export function holdPreview() {
   clearTimeout(previewDebounceTimeout);
   pausePreview();
+}
+
+let hasRoom = false;
+
+/** The window is wider while there is a preview. It stays so until the search
+ *  is over, or it would jump at every app between two files. */
+export function makeRoom(wide) {
+  if (wide === hasRoom) return;
+  hasRoom = wide;
+  invoke("set_preview_room", { wide }).catch((e) =>
+    console.warn("[FromZero] The window keeps its width:", e),
+  );
 }
 
 export function hidePreview() {

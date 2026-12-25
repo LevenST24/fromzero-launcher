@@ -294,6 +294,8 @@ pub fn run() {
             commands::request_shared_frame_buffer,
             commands::glass_backend,
             commands::set_native_glass_params,
+            #[cfg(target_os = "windows")]
+            text_size::set_preview_room,
         ])
         .setup(|app| {
             let Some(window) = app.get_webview_window("main") else {
