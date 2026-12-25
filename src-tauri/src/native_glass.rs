@@ -1697,7 +1697,9 @@ impl Gpu {
         let tone_prev = small_target(&device, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM)?;
         // No levels measured yet: black as the brightest, white as the darkest
         // (neither theme then dims or lifts more than its base amount).
-        unsafe { context.ClearRenderTargetView(&tone_prev.rtv, &[0.0, 1.0, 128.0 / 255.0, 128.0 / 255.0]) };
+        unsafe {
+            context.ClearRenderTargetView(&tone_prev.rtv, &[0.0, 1.0, 128.0 / 255.0, 128.0 / 255.0])
+        };
 
         // DirectComposition visual below the window's child windows (the
         // WebView2). Its surfaces are allocated on our device.
