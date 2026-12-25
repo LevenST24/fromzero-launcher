@@ -1525,9 +1525,10 @@ input:checked + .slider:before {
    halo: letters or the sun of the picture behind can lie right under them. */
 .launcher-container.liquid-glass-active :is(.welcome-title, .recent-name) {
     text-shadow:
-        0 0 3px rgba(0, 6, 24, 0.5),
-        0 0 6px rgba(0, 6, 24, 0.5),
-        0 0 11px rgba(0, 6, 24, 0.5);
+        0 0 3px rgba(0, 6, 24, 0.6),
+        0 0 6px rgba(0, 6, 24, 0.6),
+        0 0 9px rgba(0, 6, 24, 0.6),
+        0 0 13px rgba(0, 6, 24, 0.5);
 }
 
 [data-theme="light"] .launcher-container.liquid-glass-active :is(.welcome-title, .recent-name) {
@@ -1556,8 +1557,8 @@ input:checked + .slider:before {
 [data-theme="light"] .launcher-container.native-slab .search-bar {
     background: linear-gradient(
         170deg,
-        rgba(255, 255, 255, 0.36),
-        rgba(255, 255, 255, 0.24)
+        rgba(255, 255, 255, 0.44),
+        rgba(255, 255, 255, 0.32)
     );
     border-color: rgba(255, 255, 255, 0.3);
     box-shadow: 0 5px 11px -6px rgba(20, 40, 86, 0.3);
@@ -1569,6 +1570,10 @@ input:checked + .slider:before {
 
 [data-theme="light"] .launcher-container.native-slab .search-input::placeholder {
     color: rgba(11, 26, 74, 0.92);
+    text-shadow:
+        0 0 3px rgba(255, 255, 255, 0.7),
+        0 0 6px rgba(255, 255, 255, 0.8),
+        0 0 9px rgba(255, 255, 255, 0.8);
 }
 
 .launcher-container.native-slab .search-bar:focus-within {
