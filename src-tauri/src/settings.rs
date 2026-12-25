@@ -37,15 +37,26 @@ pub struct GlassSettings {
 }
 
 /// Bump when the shader changes enough that old visual parameters no longer
-/// make sense; `migrate_style` then resets them to the new defaults while
-/// keeping layout preferences.
-pub const GLASS_STYLE_VERSION: u32 = 2;
+/// make sense, or a default changes; `migrate_style` then brings settings
+/// saved for an older look up to date.
+pub const GLASS_STYLE_VERSION: u32 = 3;
+/// The corner curve that came with style 2; style 3 rounds the corners more.
+const STYLE_2_SQUIRCLE_N: f64 = 4.5;
 
 impl GlassSettings {
-    /// Reset the optical parameters of settings tuned for an older shader.
-    /// Layout (search bar, results height, corner radius) and FPS are kept.
+    /// Bring settings saved for an older look up to date. From before style 2
+    /// (another shader) the optical parameters are reset; layout (search bar,
+    /// results height, corner radius) and FPS are kept. From style 2 only the
+    /// corner curve follows the new default, unless the user had changed it.
     pub fn migrate_style(&mut self) {
         if self.style_version >= GLASS_STYLE_VERSION {
+            return;
+        }
+        if self.style_version == 2 {
+            if self.squircle_n == STYLE_2_SQUIRCLE_N {
+                self.squircle_n = Self::default().squircle_n;
+            }
+            self.style_version = GLASS_STYLE_VERSION;
             return;
         }
         *self = Self {
@@ -66,7 +77,7 @@ impl Default for GlassSettings {
             glass_fps: 60,
             strength: 28,
             chroma: 0.12,
-            squircle_n: 4.5,
+            squircle_n: 2.5,
             search_height: 46,
             search_offset: 10,
             results_height: 280,
@@ -542,6 +553,26 @@ mod tests {
         assert_eq!(g.edge_hl, GlassSettings::default().edge_hl);
         assert_eq!(g.search_height, 52);
         assert_eq!(g.corner_radius, 24.0);
+    }
+
+    #[test]
+    fn test_glass_style_2_only_gets_the_new_corner_curve() {
+        let style_2 = |squircle_n| GlassSettings {
+            z_radius: 80.0,
+            squircle_n,
+            style_version: 2,
+            ..GlassSettings::default()
+        };
+        let mut g = style_2(STYLE_2_SQUIRCLE_N);
+        g.migrate_style();
+        assert_eq!(g.style_version, GLASS_STYLE_VERSION);
+        assert_eq!(g.squircle_n, GlassSettings::default().squircle_n);
+        assert_eq!(g.z_radius, 80.0);
+
+        // One the user picked stays.
+        let mut g = style_2(6.0);
+        g.migrate_style();
+        assert_eq!(g.squircle_n, 6.0);
     }
 
     #[test]
