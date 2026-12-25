@@ -183,6 +183,62 @@ function sheetTable(text) {
   return table;
 }
 
+let flight = null;
+
+/** The picture flies from the icon of its row to its place in the preview. */
+function flyIn(img) {
+  if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  const list = document.getElementById("results-left-col");
+  const icon = list?.querySelector(".result-item.selected .result-icon");
+  const layer = document.getElementById("results-area");
+  if (!icon || !layer) return;
+  img.style.animation = "none"; // This is its way in, instead of the fade.
+  const from = icon.getBoundingClientRect();
+  const to = img.getBoundingClientRect();
+  const view = list.getBoundingClientRect();
+  if (!to.width || !to.height) return;
+  if (from.top < view.top || from.bottom > view.bottom) return;
+
+  // A copy, since the preview cuts off what leaves it.
+  const copy = img.cloneNode();
+  copy.className = "flying-picture";
+  copy.alt = "";
+  copy.decoding = "sync";
+  const origin = layer.getBoundingClientRect();
+  copy.style.left = `${to.left - origin.left}px`;
+  copy.style.top = `${to.top - origin.top}px`;
+  copy.style.width = `${to.width}px`;
+  copy.style.height = `${to.height}px`;
+  // It starts as the square in the middle of the picture, as large as the icon.
+  const side = Math.min(to.width, to.height);
+  const scale = from.width / side;
+  const x = from.left + from.width / 2 - (to.left + to.width / 2);
+  const y = from.top + from.height / 2 - (to.top + to.height / 2);
+  const cut = `${(to.height - side) / 2}px ${(to.width - side) / 2}px`;
+  layer.appendChild(copy);
+  img.style.visibility = "hidden";
+  const animation = copy.animate(
+    [
+      {
+        transform: `translate(${x}px, ${y}px) scale(${scale})`,
+        clipPath: `inset(${cut} round ${6 / scale}px)`,
+        opacity: 0.4,
+      },
+      { opacity: 1, offset: 0.3 },
+      { transform: "none", clipPath: "inset(0px 0px round 10px)" },
+    ],
+    { duration: 260, easing: "cubic-bezier(0.2, 0.8, 0.2, 1)" },
+  );
+  const land = () => {
+    animation.onfinish = null;
+    copy.remove();
+    img.style.visibility = "";
+    if (flight === land) flight = null;
+  };
+  flight = land;
+  animation.onfinish = land;
+}
+
 /** The backend marks each entry with a folder or file emoji, and ends a file in
  *  an archive with its size. Other lines, such as how many more there are, have
  *  no mark. */
@@ -228,8 +284,10 @@ const PREVIEW_RENDERERS = {
     img.loading = "lazy";
     img.decoding = "async";
     img.onload = () => {
+      if (!el.contains(img)) return;
+      flyIn(img);
       const meta = document.getElementById("preview-meta");
-      if (!meta || !el.contains(img)) return;
+      if (!meta) return;
       // The size takes the place of "图片", which anyone can see. A drawing
       // (SVG) has none of its own.
       if (item.data.extension?.toLowerCase() === "svg") return;
@@ -371,6 +429,7 @@ const PREVIEW_RENDERERS = {
 };
 
 function renderPreviewBody(previewContent, item, preview) {
+  flight?.();
   clearChildren(previewContent);
   // Filled again at once, it would stay where the last file was scrolled to.
   previewContent.scrollTop = 0;
@@ -450,6 +509,7 @@ async function showPreview(item) {
     return;
   }
 
+  flight?.();
   previewMeta.textContent = "加载中…";
   clearChildren(previewContent);
 
@@ -479,6 +539,7 @@ export function holdPreview() {
 export function hidePreview() {
   clearTimeout(previewDebounceTimeout);
   cancelPdfFetch();
+  flight?.();
   previewRequestId++; // cancel in-flight showPreview
   activePreviewPath = null;
   const previewPanel = document.getElementById("preview-panel");
