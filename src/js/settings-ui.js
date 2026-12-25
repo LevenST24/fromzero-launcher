@@ -153,14 +153,30 @@ function syncSlidersToConfig(config) {
 const systemLight = window.matchMedia("(prefers-color-scheme: light)");
 let currentTheme = "dark";
 
+// What lay behind the launcher when it was last summoned. The next summon
+// starts from it: the screen can only be read once the launcher is on it.
+const BACKDROP_KEY = "backdrop-theme";
+const backdropTheme = () =>
+  localStorage.getItem(BACKDROP_KEY) === "light" ? "light" : "dark";
+
 export function applyTheme(theme) {
   currentTheme = theme;
-  const system = systemLight.matches ? "light" : "dark";
-  document.documentElement.setAttribute(
-    "data-theme",
-    theme === "system" ? system : theme,
-  );
+  if (theme === "system") theme = systemLight.matches ? "light" : "dark";
+  if (theme === "backdrop") theme = backdropTheme();
+  document.documentElement.setAttribute("data-theme", theme);
   requestGlassRedraw();
+}
+
+/** Remembers whether the desktop behind is dark, and fades to the theme that
+    suits it if the user lets the theme follow. */
+function followBackdrop(dark) {
+  const before = backdropTheme();
+  localStorage.setItem(BACKDROP_KEY, dark ? "dark" : "light");
+  if (currentTheme !== "backdrop" || backdropTheme() === before) return;
+  const root = document.documentElement;
+  root.classList.add("theme-fade");
+  setTimeout(() => root.classList.remove("theme-fade"), 200);
+  applyTheme(currentTheme);
 }
 
 systemLight.addEventListener("change", () => {
@@ -479,6 +495,9 @@ export function initSettingsUI() {
   themeSelect?.addEventListener("change", () => applyTheme(chosenTheme()));
 
   if (recordBtn) recordBtn.addEventListener("click", toggleRecordingShortcut);
+  listen("glass-backdrop", ({ payload }) => followBackdrop(payload.dark)).catch(
+    (e) => console.error("[FromZero] No backdrop events:", e),
+  );
   // The hotkey in use, which never arrives as a key event.
   listen("shortcut-pressed", ({ payload }) => {
     if (!isRecording) return;
