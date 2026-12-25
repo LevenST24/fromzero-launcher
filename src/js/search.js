@@ -43,7 +43,7 @@ function commandResults(matches) {
 
 // Helper: generate engine display name from prefix
 export function getEngineName(prefix) {
-  const knownNames = { g: "Google", b: "百度", bi: "Bing", gh: "GitHub" };
+  const knownNames = { g: "Google", b: "必应", bi: "必应", gpt: "ChatGPT", gh: "GitHub" };
   if (knownNames[prefix]) return knownNames[prefix];
   return prefix.charAt(0).toUpperCase() + prefix.slice(1);
 }
@@ -345,19 +345,27 @@ const LOCAL =
 // "【标题】 https://b23.tv/abc", "https://pan.baidu.com/s/1a 提取码: abcd".
 const LINK = /https?:\/\/[^\s<>"“”‘’，。；：、！？（）【】《》]*[^\s<>"“”‘’，。；：、！？（）【】《》.,;!?']/i;
 
+// ChatGPT answers this address right away, also without an account.
+const FALLBACK_ENGINES = [
+  ["必应", "https://www.bing.com/search?q="],
+  [" ChatGPT ", "https://chatgpt.com/?hints=search&q="],
+];
+
 function appendFallback(query) {
   if (state.filteredItems.length >= APP_LIMIT) return;
   const address = query.trim();
   if (DOMAIN.test(address) || LOCAL.test(address)) state.filteredItems.push(webPage(address));
-  const url = "https://baidu.com/s?wd=" + encodeURIComponent(query);
-  state.filteredItems.push({
-    type: "web",
-    title: `在百度搜索“${query}”`,
-    subtitle: url,
-    icon: iconRef("web"),
-    badge: "搜索",
-    data: url,
-  });
+  for (const [name, address] of FALLBACK_ENGINES) {
+    const url = address + encodeURIComponent(query);
+    state.filteredItems.push({
+      type: "web",
+      title: `在${name}搜索“${query}”`,
+      subtitle: url,
+      icon: iconRef("web"),
+      badge: "搜索",
+      data: url,
+    });
+  }
 }
 
 async function loadFiles(search) {

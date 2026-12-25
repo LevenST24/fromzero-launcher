@@ -9,7 +9,7 @@ use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-const DAMAGED: &str = "压缩包可能已损坏";
+const DAMAGED: &str = "压缩包不完整，或已损坏";
 
 /// How many member paths to show in the panel (not a size limit on the archive).
 const MAX_ENTRIES_LIST: usize = 60;

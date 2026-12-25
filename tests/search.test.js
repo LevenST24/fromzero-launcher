@@ -13,6 +13,8 @@ before(async () => {
 });
 after(async () => browser?.close());
 
+const webSearch = (query) => [`在必应搜索“${query}”`, `在 ChatGPT 搜索“${query}”`];
+
 // Serve the actual UI without a network server. All OS actions and disk reads
 // are intercepted so these tests never launch an app or inspect user files.
 async function launcher(t, { delayScan = false, shortcut = {}, status = /共 \d+ 个应用/ } = {}) {
@@ -222,11 +224,25 @@ test("pasted paths and addresses are understood", async (t) => {
   await input.fill("github.com/tauri");
   await page.clock.runFor(180);
   await resolve([]);
-  assert.deepEqual(await titles(), ["打开 github.com/tauri", "在百度搜索“github.com/tauri”"]);
+  assert.deepEqual(await titles(), ["打开 github.com/tauri", ...webSearch("github.com/tauri")]);
   await input.fill("notes.md");
   await page.clock.runFor(180);
   await resolve([]);
-  assert.deepEqual(await titles(), ["在百度搜索“notes.md”"]);
+  assert.deepEqual(await titles(), webSearch("notes.md"));
+});
+
+test("the web search can also go to ChatGPT", async (t) => {
+  const { page, input, titles, calls, resolve } = await launcher(t);
+  await input.fill("未找到 & more");
+  await page.clock.runFor(180);
+  await resolve([]);
+  assert.deepEqual(await titles(), webSearch("未找到 & more"));
+  await input.press("ArrowDown");
+  await input.press("Enter");
+  assert.equal(
+    (await calls("open_search")).at(-1).url,
+    "https://chatgpt.com/?hints=search&q=" + encodeURIComponent("未找到 & more"),
+  );
 });
 
 test("the address of a router or a local server opens, without https", async (t) => {
@@ -243,7 +259,7 @@ test("the address of a router or a local server opens, without https", async (t)
     assert.equal((await calls("open_search")).at(-1).url, `http://${address}`);
   }
   for (const other of ["1.2.3", "1.2.3.4.5", "300.1.1.1", "localhosts"]) {
-    assert.equal(await typed(other), `在百度搜索“${other}”`);
+    assert.equal(await typed(other), `在必应搜索“${other}”`);
   }
 });
 
@@ -256,7 +272,7 @@ test("the link in a copied text opens, and the text can be searched for", async 
     ["看这里 https://example.org/a.html。", "https://example.org/a.html"],
   ]) {
     await input.fill(text);
-    assert.deepEqual(await titles(), [`打开 ${link}`, `在百度搜索“${text}”`]);
+    assert.deepEqual(await titles(), [`打开 ${link}`, ...webSearch(text)]);
     await input.press("Enter");
     assert.equal((await calls("open_search")).at(-1).url, link);
   }
@@ -426,7 +442,7 @@ test("the shortcut file of a listed app is not listed again", async (t) => {
   await page.clock.runFor(180);
   // The app's path in the mock is only the file name.
   await resolve([shortcut("微信.LNK"), shortcut("D:\\old\\微信.lnk"), file("wx.txt")]);
-  assert.deepEqual(await titles(), ["微信", "微信助手", "微信.lnk", "wx.txt", "在百度搜索“wx”"]);
+  assert.deepEqual(await titles(), ["微信", "微信助手", "微信.lnk", "wx.txt", ...webSearch("wx")]);
   // An app that is not listed keeps its file.
   await input.fill("f 微信");
   await page.clock.runFor(180);
@@ -948,7 +964,7 @@ test("Enter before the first app list waits for the app instead of searching the
     await resolve([]); // No app is known yet,
     await page.waitForFunction(() => pending.length === 1);
     await resolve([]); // and no file has the name.
-    await page.locator(".result-title", { hasText: "在百度搜索" }).waitFor();
+    await page.locator(".result-title", { hasText: "在必应搜索" }).waitFor();
   };
   // Left and opened again, the launcher no longer acts on it.
   await enter();
@@ -1078,7 +1094,7 @@ test("files from deeper folders join the list until the user chooses", async (t)
   });
   await resolve({ files: [file("report.txt"), file("old report.txt")], complete: true });
   await page.locator(".result-title", { hasText: /^report.txt$/ }).waitFor();
-  assert.deepEqual(await titles(), ["report.txt", "old report.txt", "在百度搜索“report”"]);
+  assert.deepEqual(await titles(), ["report.txt", "old report.txt", ...webSearch("report")]);
   assert.equal(await input.getAttribute("aria-activedescendant"), "result-option-0");
 
   // The web search that Enter was going to open stays selected.
@@ -1166,7 +1182,7 @@ test("web fallback runs only after a completed inline search with no hits", asyn
   await resolve([]);
   assert.deepEqual(await calls("open_search"), [{
     cmd: "open_search",
-    url: "https://baidu.com/s?wd=" + encodeURIComponent("未找到 & more"),
+    url: "https://www.bing.com/search?q=" + encodeURIComponent("未找到 & more"),
   }]);
 });
 
@@ -1188,7 +1204,7 @@ test("Shift+Enter shows where an app's program is; a store app just opens", asyn
 test("typing patches the rows in place instead of rebuilding the list", async (t) => {
   const { page, input, titles, resolve } = await launcher(t);
   await input.fill("w");
-  assert.deepEqual(await titles(), ["微信", "微信助手", "WPS", '在百度搜索“w”']);
+  assert.deepEqual(await titles(), ["微信", "微信助手", "WPS", ...webSearch("w")]);
   await page.evaluate(() => {
     window.rows = [...document.querySelectorAll(".result-item")];
     window.icon = document.querySelector(".result-icon");
@@ -1210,12 +1226,12 @@ test("typing patches the rows in place instead of rebuilding the list", async (t
   ]), [true, true, false, true, 0]);
   await page.clock.runFor(180);
   await resolve([file("wx.txt")]);
-  assert.deepEqual(await titles(), ["微信", "微信助手", "wx.txt", '在百度搜索“wx”']);
-  // Only the file row and the web fallback are new, and they do not slide in
+  assert.deepEqual(await titles(), ["微信", "微信助手", "wx.txt", ...webSearch("wx")]);
+  // Only the file row and the two web searches are new, and they do not slide in
   // under rows that are already on screen.
-  assert.equal(await page.evaluate(() => added), 2);
+  assert.equal(await page.evaluate(() => added), 3);
   assert.deepEqual(await page.locator(".result-item").evaluateAll((rows) =>
-    rows.map((row) => getComputedStyle(row).animationName)), ["itemSlide", "itemSlide", "none", "none"]);
+    rows.map((row) => getComputedStyle(row).animationName)), ["itemSlide", "itemSlide", "none", "none", "none"]);
 });
 
 test("refining a path keeps the rows until the new listing patches them", async (t) => {
@@ -1332,7 +1348,7 @@ test("hiding before the files arrive stops the scan and focus reruns the query",
   assert.equal((await calls("search_apps")).length, 2);
   await page.clock.runFor(180);
   await resolve([file("wx.txt")]);
-  assert.deepEqual(await titles(), ["微信", "微信助手", "wx.txt", '在百度搜索“wx”']);
+  assert.deepEqual(await titles(), ["微信", "微信助手", "wx.txt", ...webSearch("wx")]);
 });
 
 test("a screen reader hears each row once and no closed preview", async (t) => {
