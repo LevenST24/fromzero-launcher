@@ -18,7 +18,7 @@ import {
   createIconTile,
   createLineIcon,
 } from "./icons.js";
-import { getFileIcon, triggerPreview, holdPreview, hidePreview } from "./preview.js";
+import { getFileIcon, triggerPreview, holdPreview, hidePreview, makeRoom } from "./preview.js";
 
 // System commands. `words` are what people call them; the exact word also finds
 // the command without the ">".
@@ -549,6 +549,7 @@ export function handleSearch({ deferFiles = false, keys = {} } = {}) {
   setIndicator("search");
   if (empty) {
     hidePreview();
+    makeRoom(false);
     if (resultsList) clearChildren(resultsList);
     lastRenderedSelectedIndex = -1;
     placeLens();
