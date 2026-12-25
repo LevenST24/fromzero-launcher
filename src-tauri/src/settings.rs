@@ -119,11 +119,16 @@ fn default_shortcut() -> String {
     "Ctrl+Alt+Space".to_string()
 }
 
+/// What `b` was up to 0.4.0.
+const BAIDU: &str = "https://baidu.com/s?wd={}";
+const BING: &str = "https://www.bing.com/search?q={}";
+const CHATGPT: &str = "https://chatgpt.com/?hints=search&q={}";
+
 fn default_web_engines() -> HashMap<String, String> {
     [
         ("g", "https://google.com/search?q={}"),
-        ("b", "https://baidu.com/s?wd={}"),
-        ("bi", "https://bing.com/search?q={}"),
+        ("b", BING),
+        ("gpt", CHATGPT),
         ("gh", "https://github.com/search?q={}"),
     ]
     .map(|(prefix, url)| (prefix.to_string(), url.to_string()))
@@ -145,6 +150,18 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// Files up to 0.4.0 hold the search engines of that time. `b` now means
+    /// Bing, and ChatGPT comes with it. `bi` stays for those used to it, and so
+    /// does whatever the user wrote.
+    fn replace_baidu(&mut self) {
+        if self.web_engines.get("b").is_some_and(|url| url == BAIDU) {
+            self.web_engines.insert("b".into(), BING.into());
+            self.web_engines
+                .entry("gpt".into())
+                .or_insert_with(|| CHATGPT.into());
+        }
+    }
+
     /// Before saving what the settings window sends: the search engines can
     /// only be changed in the file, and the window's copy of them is as old as
     /// the launcher's start.
@@ -224,7 +241,8 @@ fn parse_settings(content: &str) -> (Settings, bool) {
 /// None unless the file can be read as a whole.
 pub fn load_intact(app_handle: &AppHandle) -> Option<Settings> {
     let content = fs::read(get_settings_path(app_handle)?).ok()?;
-    let (settings, complete) = parse_settings(&String::from_utf8_lossy(&content));
+    let (mut settings, complete) = parse_settings(&String::from_utf8_lossy(&content));
+    settings.replace_baidu();
     complete.then_some(settings)
 }
 
@@ -244,6 +262,7 @@ pub fn load_settings(app_handle: &AppHandle) -> Settings {
     }
     settings.glass_settings.glass_fps = settings.glass_settings.glass_fps.clamp(15, 60);
     settings.glass_settings.migrate_style();
+    settings.replace_baidu();
     if settings.shortcut == "Shift+Q" {
         settings.shortcut = default_shortcut();
     }
@@ -507,6 +526,29 @@ mod tests {
         // Texts stay as they are, whatever is in them.
         let odd = r#"{"a": "x\\", "b": "say \"hi\" ，：,}"}"#;
         assert_eq!(mend_commas(odd), odd);
+    }
+
+    #[test]
+    fn baidu_from_an_older_version_becomes_bing() {
+        let engines = |json: &str| {
+            let (mut settings, _) = parse_settings(&format!(r#"{{"web_engines": {json}}}"#));
+            settings.replace_baidu();
+            settings.web_engines
+        };
+        let old = engines(
+            r#"{"b": "https://baidu.com/s?wd={}", "bi": "https://bing.com/search?q={}",
+                "z": "https://zhihu.com/search?q={}"}"#,
+        );
+        assert_eq!(old["b"], BING);
+        assert_eq!(old["gpt"], CHATGPT);
+        assert_eq!(old["bi"], "https://bing.com/search?q={}");
+        assert_eq!(old["z"], "https://zhihu.com/search?q={}");
+        // The user's own `b` and `gpt` stay, and nothing removed comes back.
+        let own = engines(r#"{"b": "https://bilibili.com/?q={}"}"#);
+        assert_eq!(own["b"], "https://bilibili.com/?q={}");
+        assert_eq!(own.len(), 1);
+        let own = engines(r#"{"b": "https://baidu.com/s?wd={}", "gpt": "https://x.com/{}"}"#);
+        assert_eq!(own["gpt"], "https://x.com/{}");
     }
 
     #[test]
