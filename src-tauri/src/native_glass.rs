@@ -704,6 +704,14 @@ void over(inout float3 P, inout float A, float3 c, float a)
 
 // Coverage of a tinted sheet that covers a seen through all of it, seen
 // through the fraction t of its thickness instead (Beer and Lambert).
+// How much of a colour may stay for its linear light (what the contrast of
+// text is reckoned with) to be `light` at most.
+float dimTo(float3 c, float light)
+{
+    float l = luma(pow(clamp(c, 1e-3, 1.0), float3(2.2, 2.2, 2.2)));
+    return min(1.0, pow(light / max(l, 1e-3), 1.0 / 2.2));
+}
+
 float thinned(float a, float t)
 {
     return 1.0 - pow(max(1.0 - a, 1e-6), t);
@@ -962,17 +970,22 @@ float4 PSMain(VSOut i) : SV_Target
         float3 hue = float3(rb.x, -(0.2126 * rb.x + 0.0722 * rb.y) / 0.7152, rb.y);
         float low = min(hue.r, min(hue.g, hue.b));
         float high = max(hue.r, max(hue.g, hue.b));
-        float chroma = high - low;
         if (gDark > 0.5)
         {
-            // How bright the bright parts may stay: what a black layer would
-            // leave of them, a little less over strong colours, whose light
-            // counts for more against white text than their luma says.
-            // Over white and pale content a step lower still: the small,
-            // dimmer text needs it there.
-            float goal = gToneDark - 0.07 * smoothstep(0.7, 0.95, lv.x);
-            float black = max(dimA, saturate(1.0 - goal / max(lv.x, 1e-3)) * gAdapt);
-            float most = lv.x * (1.0 - black) * (1.0 - 0.05 * chroma);
+            // How bright the bright parts may stay: no more than gToneDark,
+            // a step less over white and pale content.
+            float goal = gToneDark - 0.09 * smoothstep(0.7, 0.95, lv.x);
+            float keep = min(1.0 - dimA, lerp(1.0, goal / max(lv.x, 1e-3), gAdapt));
+            // And the light that counts against white text is the linear one:
+            // greens and cyans give more of it than their luma says, blues
+            // less. The middle between the levels stands for the backdrop.
+            keep = min(keep, lerp(1.0, dimTo(0.5 * (lv.x + lv.y) + hue, 0.135), gAdapt));
+            // The footer's small text: a little less at the bottom, going by
+            // the bright parts, fading upwards.
+            float up = halfSize.y - (px.y - gCenter.y);
+            float strip = (1.0 - smoothstep(28.0 * gPx, 112.0 * gPx, up)) * step(200.0 * gPx, gSize.y);
+            keep = min(keep, lerp(keep, dimTo(lv.x + hue, 0.16), strip * gAdapt));
+            float most = lv.x * keep;
             // The hue at its purest, dark: a pure yellow or cyan would
             // itself be brighter than that.
             dimC = saturate((hue - low) * 0.8);
