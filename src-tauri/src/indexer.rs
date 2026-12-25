@@ -437,7 +437,8 @@ fn without_version(path: &str) -> String {
 /// The path of the app that was listed as `old` before, if it has another one
 /// now: a shortcut or a game's link has taken the place of the program itself,
 /// or a new version is in a folder or has a shortcut of its own, as "Blender
-/// 4.5.lnk" after "Blender 4.2.lnk".
+/// 4.5.lnk" after "Blender 4.2.lnk", or another program of the same folder is
+/// taken for its main one now.
 pub fn moved_to<'a>(old: &str, apps: &'a [AppItem]) -> Option<&'a str> {
     if apps.iter().any(|app| app.path == old) {
         return None;
@@ -450,7 +451,24 @@ pub fn moved_to<'a>(old: &str, apps: &'a [AppItem]) -> Option<&'a str> {
     }
     // The numbers of a link or a packaged app are no version.
     let is_file = |path: &str| path.get(1..3) == Some(":\\");
-    if !is_file(old) || on_network(old) || Path::new(old).exists() {
+    if !is_file(old) || on_network(old) {
+        return None;
+    }
+    let folder = |path: &str| {
+        let (folder, name) = path.rsplit_once('\\')?;
+        name.to_lowercase()
+            .ends_with(".exe")
+            .then(|| folder.to_lowercase())
+    };
+    if let Some(home) = folder(old) {
+        let mut beside = apps
+            .iter()
+            .filter(|app| stands_for(app) && folder(&app.target).as_ref() == Some(&home));
+        if let (Some(app), None) = (beside.next(), beside.next()) {
+            return Some(&app.path);
+        }
+    }
+    if Path::new(old).exists() {
         return None;
     }
     let name = without_version(old);
@@ -570,7 +588,14 @@ fn is_noise_exe(stem_lower: &str) -> bool {
         "service",
         "daemon",
     ];
-    const PREFIX: &[&str] = &["unins", "vcredist", "vc_redist", "dxsetup", "dxwebsetup"];
+    const PREFIX: &[&str] = &[
+        "unins",
+        "vcredist",
+        "vc_redist",
+        "dxsetup",
+        "dxwebsetup",
+        "ueprereq",
+    ];
     // UnityCrashHandler64, CrashReportClient, CrashSender1403.
     const CRASHED: &[&str] = &["crashhandler", "crashreport", "crashsender"];
     if CRASHED.iter().any(|part| stem_lower.contains(part)) {
@@ -1366,6 +1391,9 @@ mod tests {
             (r"D:\Tools\Everything-1.5.0\Everything.exe", ""),
             (r"D:\Tools\Python313\python.exe", ""),
             (r"D:\Tools\Python314\python.exe", ""),
+            (r"D:\Recorder\Recorder.exe", r"D:\Recorder\Recorder.exe"),
+            (r"D:\Tools\a.exe", r"D:\Tools\a.exe"),
+            (r"D:\Tools\b.exe", r"D:\Tools\b.exe"),
             ("steam://rungameid/620", r"D:\Steam\Portal 2\portal2.exe"),
             ("steam://rungameid/400", r"D:\Steam\Portal\hl2.exe"),
         ]
@@ -1381,7 +1409,10 @@ mod tests {
                 Some(&apps[1].path),
             ),
             // The program itself was listed; now the store's link is.
-            (r"d:\steam\portal 2\Portal2.exe", Some(&apps[4].path)),
+            (r"d:\steam\portal 2\Portal2.exe", Some(&apps[7].path)),
+            // Another program of the folder is the main one now.
+            (r"D:\recorder\ffmpeg.exe", Some(&apps[4].path)),
+            (r"D:\Tools\c.exe", None),
             // Still there, one of two, another drive, and another game.
             (r"D:\Tools\Python313\python.exe", None),
             (r"D:\Tools\Python312\python.exe", None),
@@ -2063,6 +2094,7 @@ mod tests {
         assert!(is_noise_exe("crashreporter"));
         assert!(is_noise_exe("config"));
         assert!(is_noise_exe("game_uninstall"));
+        assert!(is_noise_exe("ueprereqsetup_x64"));
     }
 
     #[test]
