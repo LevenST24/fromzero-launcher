@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 use tauri::Manager;
@@ -233,11 +233,40 @@ fn url_shortcut(file: &Path) -> Option<Shortcut> {
     }
     let path = file.to_string_lossy().into_owned();
     Some(Shortcut {
-        name: file.file_stem()?.to_string_lossy().into_owned(),
+        name: without_shortcut_words(&file.file_stem()?.to_string_lossy()).to_string(),
         target: path.clone(),
         path,
         arguments: url,
     })
+}
+
+/// What Windows calls a new shortcut on the desktop, "tool.exe - 快捷方式", is
+/// not how the program is called.
+fn without_shortcut_words(stem: &str) -> &str {
+    const WORDS: &[&str] = &[" - 快捷方式", " - Shortcut"];
+    // "tool - 快捷方式 (2)"
+    let first = stem.strip_suffix(')').and_then(|rest| {
+        let (first, number) = rest.rsplit_once(" (")?;
+        number.bytes().all(|b| b.is_ascii_digit()).then_some(first)
+    });
+    let strip = |name: &'_ str| {
+        WORDS
+            .iter()
+            .find_map(|word| name.strip_suffix(word).map(str::len))
+    };
+    let Some(length) = strip(stem).or_else(|| first.and_then(strip)) else {
+        return stem;
+    };
+    let name = &stem[..length];
+    let program = Path::new(name)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+    let name = if program { &name[..length - 4] } else { name };
+    if name.trim().is_empty() {
+        stem
+    } else {
+        name
+    }
 }
 
 /// The file whose icon stands for `target`.
@@ -275,7 +304,7 @@ fn read_shortcuts(files: &[PathBuf]) -> Result<Vec<Shortcut>, String> {
             Some(Shortcut {
                 name: shown.unwrap_or_else(|| {
                     let stem = file.file_stem().unwrap_or_default();
-                    stem.to_string_lossy().into_owned()
+                    without_shortcut_words(&stem.to_string_lossy()).to_string()
                 }),
                 target: if target.is_empty() {
                     path.clone()
@@ -647,10 +676,16 @@ struct Consoles {
     known: HashMap<String, (ExeVersion, bool)>,
     /// Those of `known` that are still there, and the new ones.
     seen: HashMap<String, (ExeVersion, bool)>,
+    /// Those that are still being opened.
+    late: Vec<(String, ExeVersion, mpsc::Receiver<Option<bool>>)>,
     /// For opening programs. Once it is used up, the others count as programs
     /// with a window until a later scan gets to them.
     time_left: Duration,
 }
+
+/// Enough for a program that no virus scanner holds up. The answer about one
+/// that takes longer is for the next scan.
+const OPENING: Duration = Duration::from_millis(500);
 
 type ExeVersion = (u64, Option<u64>);
 
@@ -664,6 +699,7 @@ impl Consoles {
                 .and_then(|text| serde_json::from_slice(&text).ok())
                 .unwrap_or_default(),
             seen: HashMap::new(),
+            late: Vec::new(),
             time_left: Duration::from_secs(10),
         }
     }
@@ -675,6 +711,35 @@ impl Consoles {
                 self.seen.entry(path.clone()).or_insert(*entry);
             }
         }
+        if !self.late.is_empty() {
+            let cache_dir = cache_dir.to_path_buf();
+            thread::spawn(move || {
+                if let Err(error) = self.save_late(&cache_dir) {
+                    eprintln!("[FromZero] Failed to save console programs: {error}");
+                }
+            });
+            return Ok(());
+        }
+        self.write(cache_dir)
+    }
+
+    /// What is known by now, and once more when the last program has been opened.
+    fn save_late(mut self, cache_dir: &Path) -> Result<(), String> {
+        self.write(cache_dir)?;
+        let until = Instant::now() + Duration::from_secs(120);
+        for (path, version, answer) in std::mem::take(&mut self.late) {
+            let left = until.saturating_duration_since(Instant::now());
+            if let Ok(Some(console)) = answer.recv_timeout(left) {
+                self.seen.insert(path, (version, console));
+            }
+        }
+        self.write(cache_dir)
+    }
+
+    fn write(&self, cache_dir: &Path) -> Result<(), String> {
+        // A later scan may be saving its own.
+        static WRITING: Mutex<()> = Mutex::new(());
+        let _guard = WRITING.lock().unwrap_or_else(|e| e.into_inner());
         if self.seen == self.known {
             return Ok(());
         }
@@ -692,13 +757,28 @@ impl Consoles {
         if self.time_left.is_zero() {
             return false;
         }
-        let started = Instant::now();
-        let console = is_console_program(&exe.path);
-        self.time_left = self.time_left.saturating_sub(started.elapsed());
-        if let Some(console) = console {
-            self.seen.insert(path, (version, console));
+        if self.late.iter().any(|(late, ..)| *late == path) {
+            return false;
         }
-        console.unwrap_or(false)
+        let started = Instant::now();
+        let (sender, answer) = mpsc::channel();
+        let file = exe.path.clone();
+        thread::spawn(move || {
+            let _ = sender.send(is_console_program(&file));
+        });
+        let console = answer.recv_timeout(OPENING);
+        self.time_left = self.time_left.saturating_sub(started.elapsed());
+        match console {
+            Ok(Some(console)) => {
+                self.seen.insert(path, (version, console));
+                console
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.late.push((path, version, answer));
+                false
+            }
+            _ => false,
+        }
     }
 }
 
@@ -2035,6 +2115,45 @@ mod tests {
         Consoles::load(&dir).save(&dir, true).unwrap();
         assert!(Consoles::load(&dir).known.is_empty());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_program_that_is_slow_to_open_is_known_the_next_time() {
+        let dir = std::env::temp_dir().join(format!("fz-late-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let slow = ExeCandidate {
+            stem: "slow".into(),
+            size: 1,
+            modified: None,
+            path: dir.join("slow.exe"),
+        };
+        let mut consoles = Consoles::load(&dir);
+        let (sender, answer) = mpsc::channel();
+        let path = slow.path.to_string_lossy().into_owned();
+        consoles.late.push((path, (1, None), answer));
+        // Not opened a second time meanwhile.
+        assert!(!consoles.contains(&slow));
+        assert_eq!(consoles.late.len(), 1);
+        sender.send(Some(true)).unwrap();
+        consoles.save_late(&dir).unwrap();
+        assert!(Consoles::load(&dir).contains(&slow));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_shortcut_is_called_what_its_program_is() {
+        for (stem, name) in [
+            ("tool.exe - 快捷方式", "tool"),
+            ("tool.EXE - Shortcut", "tool"),
+            ("画图 - 快捷方式 (2)", "画图"),
+            ("Half-Life (2)", "Half-Life (2)"),
+            ("a.b - 快捷方式", "a.b"),
+            ("快捷方式", "快捷方式"),
+            (" - 快捷方式", " - 快捷方式"),
+            (".exe - Shortcut", ".exe"),
+        ] {
+            assert_eq!(without_shortcut_words(stem), name);
+        }
     }
 
     #[test]

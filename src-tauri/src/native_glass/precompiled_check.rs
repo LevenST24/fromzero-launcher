@@ -80,6 +80,7 @@ impl Drop for Host {
 /// The driver takes the code build.rs compiled.
 #[test]
 fn the_driver_takes_the_precompiled_shaders() {
+    let _alone = lock(&crate::shell::SYSTEM_FOLDERS);
     let host = Host::new();
     let pre = PRECOMPILED.as_ref().expect("precompiled");
     let refused = std::cell::Cell::new(false);
@@ -92,6 +93,7 @@ fn the_driver_takes_the_precompiled_shaders() {
 /// here, and keeps them.
 #[test]
 fn refused_shaders_fall_back_to_a_compile_here() {
+    let _alone = lock(&crate::shell::SYSTEM_FOLDERS);
     let host = Host::new();
     const BAD: &[u8] = &[0; 64];
     let bad = Code {
