@@ -1494,7 +1494,11 @@ input:checked + .slider:before {
    vanishes where the content behind already contrasts with the text and
    keeps the text readable where it does not. */
 .launcher-container.liquid-glass-active {
-    --text-halo: 0 0 1px rgba(0, 0, 0, 0.3), 0 0 6px rgba(0, 0, 0, 0.45);
+    --text-halo: 0 0 2px rgba(0, 0, 0, 0.35), 0 0 7px rgba(0, 0, 0, 0.5);
+    /* Over a bright part of the desktop the glass is no darker than mid-grey. */
+    --text-primary: rgba(255, 255, 255, 0.97);
+    --text-secondary: rgba(255, 255, 255, 0.92);
+    --text-dim: rgba(255, 255, 255, 0.88);
     text-shadow: var(--text-halo);
 }
 
@@ -1502,6 +1506,7 @@ input:checked + .slider:before {
     --text-halo: 0 0 2px rgba(255, 255, 255, 0.6), 0 0 7px rgba(255, 255, 255, 0.8);
     /* Over a dark part of the desktop the glass is no brighter than mid-grey,
        where a paler text could not be read. */
+    --text-primary: rgba(11, 26, 74, 0.96);
     --text-secondary: rgba(11, 26, 74, 0.94);
     --text-dim: rgba(11, 26, 74, 0.9);
 }
@@ -1516,8 +1521,15 @@ input:checked + .slider:before {
     text-shadow: none;
 }
 
-/* The names under the app icons stand alone on the glass. Dark ink needs a
-   denser halo there: letters of the page behind can lie right under it. */
+/* The names under the app icons stand alone on the glass. They need a denser
+   halo: letters or the sun of the picture behind can lie right under them. */
+.launcher-container.liquid-glass-active :is(.welcome-title, .recent-name) {
+    text-shadow:
+        0 0 3px rgba(0, 6, 24, 0.5),
+        0 0 6px rgba(0, 6, 24, 0.5),
+        0 0 11px rgba(0, 6, 24, 0.5);
+}
+
 [data-theme="light"] .launcher-container.liquid-glass-active :is(.welcome-title, .recent-name) {
     text-shadow:
         0 0 3px rgba(255, 255, 255, 0.6),
@@ -1552,11 +1564,11 @@ input:checked + .slider:before {
 }
 
 .launcher-container.native-slab .search-input::placeholder {
-    color: rgba(255, 255, 255, 0.76);
+    color: rgba(255, 255, 255, 0.88);
 }
 
 [data-theme="light"] .launcher-container.native-slab .search-input::placeholder {
-    color: rgba(11, 26, 74, 0.82);
+    color: rgba(11, 26, 74, 0.92);
 }
 
 .launcher-container.native-slab .search-bar:focus-within {
