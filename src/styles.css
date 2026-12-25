@@ -5,15 +5,17 @@
 
 /* ── CSS Custom Properties ── */
 :root {
+    --font-latin: "Segoe UI Variable Text", "Segoe UI";
     --font-sans:
-        "Segoe UI", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+        var(--font-latin), "Microsoft YaHei UI", "Microsoft YaHei", system-ui,
+        sans-serif;
     --font-mono: "Cascadia Code", "Fira Code", "Consolas", monospace;
 
     /* Dark theme (default) */
     --text-primary: rgba(255, 255, 255, 0.92);
     --text-secondary: rgba(255, 255, 255, 0.84);
     --text-dim: rgba(255, 255, 255, 0.7);
-    --accent: #6e9eff;
+    --accent: #7fb0ff;
     --accent-glow: rgba(110, 158, 255, 0.25);
     --border-subtle: rgba(255, 255, 255, 0.08);
     --border-light: rgba(255, 255, 255, 0.15);
@@ -21,26 +23,58 @@
     --danger: #ff7b72;
     --track: rgba(255, 255, 255, 0.16);
     --selected-bg: rgba(110, 158, 255, 0.12);
-    --selected-border: rgba(110, 158, 255, 0.3);
     --shadow-color: rgba(0, 0, 0, 0.5);
-    --modal-bg: rgba(8, 8, 13, 0.96);
+    --modal-bg: rgba(13, 18, 38, 0.97);
+    --modal-sheen: linear-gradient(160deg, #1d2747, #121932 45%, #0b1024);
+    --group-bg: rgba(255, 255, 255, 0.055);
+    --segment-bg: rgba(255, 255, 255, 0.18);
+    --lens-fill: linear-gradient(
+        180deg,
+        rgba(255, 255, 255, 0.2),
+        rgba(255, 255, 255, 0.12)
+    );
+    --lens-edge:
+        inset 0 1px 0 rgba(255, 255, 255, 0.36),
+        inset 0 0 0 1px rgba(255, 255, 255, 0.16),
+        0 4px 14px rgba(0, 0, 0, 0.16);
+}
+
+/* Noto Sans SC comes with Windows since 2025 and has a true semibold. Its
+   thin strokes need more pixels than a screen at 100% has. */
+@media (min-resolution: 1.25dppx) {
+    :root {
+        --font-sans:
+            var(--font-latin), "Noto Sans SC", "Microsoft YaHei UI",
+            "Microsoft YaHei", system-ui, sans-serif;
+    }
 }
 
 [data-theme="light"] {
-    --text-primary: rgba(0, 0, 0, 0.88);
-    --text-secondary: rgba(0, 0, 0, 0.76);
-    --text-dim: rgba(0, 0, 0, 0.64);
+    --text-primary: rgba(11, 26, 74, 0.96);
+    --text-secondary: rgba(11, 26, 74, 0.85);
+    --text-dim: rgba(11, 26, 74, 0.74);
     --accent: #2a6aff;
     --accent-glow: rgba(42, 106, 255, 0.2);
-    --border-subtle: rgba(0, 0, 0, 0.06);
-    --border-light: rgba(0, 0, 0, 0.12);
-    --hover-bg: rgba(0, 0, 0, 0.06);
+    --border-subtle: rgba(11, 26, 74, 0.08);
+    --border-light: rgba(11, 26, 74, 0.15);
+    --hover-bg: rgba(11, 26, 74, 0.06);
     --danger: #c22b27;
-    --track: rgba(0, 0, 0, 0.16);
+    --track: rgba(11, 26, 74, 0.18);
     --selected-bg: rgba(42, 106, 255, 0.1);
-    --selected-border: rgba(42, 106, 255, 0.25);
-    --shadow-color: rgba(0, 0, 0, 0.12);
-    --modal-bg: rgba(236, 238, 246, 0.96);
+    --shadow-color: rgba(11, 26, 74, 0.16);
+    --modal-bg: rgba(233, 241, 255, 0.97);
+    --modal-sheen: linear-gradient(160deg, #fff, #e9f1ff 55%, #d3e2ff);
+    --group-bg: rgba(255, 255, 255, 0.6);
+    --segment-bg: #fff;
+    --lens-fill: linear-gradient(
+        180deg,
+        rgba(255, 255, 255, 0.72),
+        rgba(255, 255, 255, 0.46)
+    );
+    --lens-edge:
+        inset 0 1px 0 rgba(255, 255, 255, 0.95),
+        inset 0 0 0 1px rgba(255, 255, 255, 0.6),
+        0 4px 14px rgba(11, 26, 74, 0.12);
 }
 
 /* ── Reset ── */
@@ -299,7 +333,7 @@ body {
 }
 
 [data-theme="light"] .search-input {
-    color: rgba(0, 0, 0, 0.9);
+    color: var(--text-primary);
     text-shadow: none;
 }
 
@@ -310,7 +344,7 @@ body {
 }
 
 [data-theme="light"] .search-input::placeholder {
-    color: rgba(0, 0, 0, 0.6);
+    color: rgba(11, 26, 74, 0.68);
     text-shadow: none;
 }
 
@@ -345,9 +379,11 @@ body {
     position: relative;
     z-index: 10;
     flex: 0 1 auto;
-    height: var(--results-height, 280px);
+    height: var(--results-height, 327px);
     overflow: hidden;
-    margin: 0 16px 12px 16px;
+    /* The scroll bars use the other 12px of the right margin, so rows end
+       where the search bar does. */
+    margin: 0 4px 12px 16px;
     padding: 0;
     display: flex;
     gap: 0;
@@ -356,22 +392,32 @@ body {
 
 /* ── Split Layout: Results + Preview ── */
 .results-left-col {
+    position: relative;
     flex: 1;
     min-width: 0;
+    padding-right: 4px;
     overflow-y: auto;
     overflow-x: hidden;
-    scrollbar-width: thin;
-    scrollbar-color: var(--track) transparent;
+    scrollbar-gutter: stable;
 }
 
-.results-left-col::-webkit-scrollbar {
-    width: 4px;
+/* A slim pill without arrows. `scrollbar-width` would bring those back. */
+:is(.results-left-col, .preview-content, .preview-content pre, .tab-panel)::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
 }
-.results-left-col::-webkit-scrollbar-thumb {
-    background: rgba(255, 255, 255, 0.1);
+
+:is(.results-left-col, .preview-content, .preview-content pre, .tab-panel)::-webkit-scrollbar-thumb {
+    background: var(--track) padding-box;
+    border: 2px solid transparent;
     border-radius: 4px;
 }
-.results-left-col::-webkit-scrollbar-track {
+
+:is(.results-left-col, .preview-content, .preview-content pre, .tab-panel)::-webkit-scrollbar-thumb:hover {
+    background-color: var(--text-dim);
+}
+
+:is(.results-left-col, .preview-content, .preview-content pre, .tab-panel)::-webkit-scrollbar-corner {
     background: transparent;
 }
 
@@ -395,60 +441,68 @@ body {
     opacity: 1;
     visibility: visible;
     border-left: 1px solid var(--border-subtle);
-    margin-left: 10px;
-    padding: 4px 0 4px 14px;
-    overflow-y: auto;
+    margin-left: 4px;
+    padding: 4px 4px 0 16px;
 }
 
 .preview-header {
-    font-size: 13px;
+    font-size: 15px;
+    line-height: 21px;
     font-weight: 600;
     color: var(--text-primary);
-    margin-bottom: 4px;
+    margin: 0 8px 2px 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
 }
 
 .preview-meta {
-    font-size: 11px;
+    flex-shrink: 0;
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
     color: var(--text-dim);
-    margin-bottom: 8px;
-    line-height: 1.5;
+    margin: 0 8px 10px 0;
+    line-height: 18px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 
 .preview-content {
     flex: 1;
+    min-height: 0;
     overflow-y: auto;
     overflow-x: hidden;
-    scrollbar-width: thin;
-    scrollbar-color: rgba(255, 255, 255, 0.1) transparent;
+    scrollbar-gutter: stable;
 }
 
-.preview-content::-webkit-scrollbar {
-    width: 3px;
+.preview-content > * {
+    animation: previewIn 0.18s ease-out;
 }
-.preview-content::-webkit-scrollbar-thumb {
-    background: rgba(255, 255, 255, 0.08);
-    border-radius: 3px;
+
+@keyframes previewIn {
+    from {
+        opacity: 0;
+        transform: scale(0.985);
+    }
 }
 
 .preview-content img {
     max-width: 100%;
-    max-height: 200px;
+    max-height: 100%;
     object-fit: contain;
-    border-radius: 6px;
+    border-radius: 10px;
     display: block;
     margin: 0 auto;
     background: rgba(0, 0, 0, 0.15);
 }
 
 .preview-content .preview-pdf {
+    display: block;
     width: 100%;
-    height: 220px;
-    min-height: 160px;
+    height: 100%;
     border: none;
-    border-radius: 8px;
+    border-radius: 10px;
     background: #fff;
 }
 
@@ -459,35 +513,32 @@ body {
 }
 
 .preview-content .preview-video {
+    display: block;
     width: 100%;
-    max-height: 200px;
-    border-radius: 8px;
+    max-height: 100%;
+    border-radius: 10px;
     background: #000;
-    margin-top: 4px;
 }
 
 .preview-content pre {
     font-family: var(--font-mono);
-    font-size: 10px;
-    line-height: 1.45;
+    font-size: 11px;
+    line-height: 1.55;
     color: var(--text-secondary);
-    background: var(--border-subtle);
-    border-radius: 6px;
-    padding: 8px;
-    overflow-x: auto;
+    background: var(--group-bg);
+    border-radius: 10px;
+    padding: 10px 12px;
     white-space: pre-wrap;
     word-break: break-all;
     margin: 0;
-    max-height: 240px;
 }
 
 /* Office (PPTX/DOCX/XLSX) text extraction preview */
 .preview-content pre.preview-office {
     font-family: var(--font-sans);
-    font-size: 11px;
-    line-height: 1.5;
+    font-size: 12px;
+    line-height: 1.6;
     word-break: break-word;
-    max-height: 260px;
 }
 
 .preview-content:has(.preview-sheet) {
@@ -496,7 +547,7 @@ body {
 
 .preview-content .preview-sheet {
     border-collapse: collapse;
-    font-size: 11px;
+    font-size: 12px;
     line-height: 1.5;
     white-space: nowrap;
 }
@@ -514,15 +565,6 @@ body {
     font-variant-numeric: tabular-nums;
 }
 
-/* Archive listing (7z / zip / tar) */
-.preview-content pre.preview-archive {
-    font-family: var(--font-sans);
-    font-size: 11px;
-    line-height: 1.45;
-    word-break: break-all;
-    max-height: 260px;
-}
-
 .preview-content .folder-list {
     list-style: none;
     padding: 0;
@@ -532,10 +574,19 @@ body {
 .preview-content .folder-list li {
     display: flex;
     align-items: center;
-    gap: 7px;
-    font-size: 12px;
+    gap: 8px;
+    font-size: 12.5px;
+    line-height: 18px;
     color: var(--text-secondary);
     padding: 4px 0;
+}
+
+.preview-content .folder-list .entry-size {
+    flex-shrink: 0;
+    margin-left: auto;
+    font-size: 11.5px;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-dim);
 }
 
 .preview-content .folder-list span {
@@ -546,13 +597,13 @@ body {
 
 .preview-content .folder-list .line-icon {
     flex-shrink: 0;
-    width: 14px;
-    height: 14px;
+    width: 15px;
+    height: 15px;
     opacity: 0.75;
 }
 
 .preview-empty {
-    font-size: 12px;
+    font-size: 12.5px;
     color: var(--text-dim);
     text-align: center;
     padding: 20px 0;
@@ -581,7 +632,7 @@ body {
     display: flex;
     flex-direction: column;
     align-items: center;
-    padding: 14px 8px 12px;
+    padding: 10px 8px;
     border-radius: 14px;
     cursor: pointer;
     transition:
@@ -613,9 +664,9 @@ body {
         0 3px 10px rgba(0, 0, 0, 0.07);
 }
 
-.recent-card.selected {
-    background: var(--selected-bg);
-    box-shadow: inset 0 0 0 1px var(--selected-border);
+.launcher-container .recent-card.selected {
+    background: var(--lens-fill);
+    box-shadow: var(--lens-edge);
 }
 
 .recent-card:active {
@@ -657,7 +708,8 @@ body {
     gap: 10px;
     position: relative;
     flex-shrink: 0;
-    /* Six rows and their gaps fill the default 280px exactly. */
+    /* Seven rows and their gaps fill the default 327px exactly. The lens
+       counts on this height and the gap. */
     height: 45px;
     padding: 0 12px;
     border-radius: 12px;
@@ -676,28 +728,38 @@ body {
 }
 
 .result-item.selected {
-    background: linear-gradient(
-        90deg,
-        rgba(110, 158, 255, 0.18) 0%,
-        rgba(110, 158, 255, 0.08) 100%
-    );
-    box-shadow:
-        inset 0 0 0 1px var(--selected-border),
-        inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    background: none;
 }
 
-[data-theme="light"] .result-item.selected {
-    background: linear-gradient(
-        90deg,
-        rgba(42, 106, 255, 0.14) 0%,
-        rgba(42, 106, 255, 0.05) 100%
-    );
-    box-shadow:
-        inset 0 0 0 1px var(--selected-border);
+/* One plate of clear glass marks the selection and glides to the next row.
+   It lies under the rows, in the part that scrolls with them. */
+.selection-lens {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 4px;
+    height: 45px;
+    border-radius: 12px;
+    pointer-events: none;
+    background: var(--lens-fill);
+    box-shadow: var(--lens-edge);
+    transform: translateY(calc(var(--row, 0) * 47px));
+    transition: transform 0.16s cubic-bezier(0.25, 0.9, 0.3, 1);
+    animation: lensIn 0.16s ease-out;
+}
+
+.selection-lens[hidden] {
+    display: none;
+}
+
+@keyframes lensIn {
+    from {
+        opacity: 0;
+    }
 }
 
 /* Accent mark: a short bar that keeps clear of the rounded corners. */
-.result-item.selected::before {
+.selection-lens::before {
     content: "";
     position: absolute;
     left: 0;
@@ -709,7 +771,7 @@ body {
     background: var(--accent);
 }
 
-.result-item.danger::before {
+.selection-lens.danger::before {
     background: var(--danger);
 }
 
@@ -862,7 +924,7 @@ body {
        The radius is a little LARGER than the one that fits the glass
        (pageCorner in glass.js), so that the fill's corners stay inside the
        shader-rendered shape. */
-    background: var(--modal-bg);
+    background: var(--modal-sheen) var(--modal-bg);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -902,7 +964,8 @@ body {
 }
 
 .modal-overlay.peek .settings-group.peeking {
-    background: var(--modal-bg);
+    background: var(--modal-sheen) var(--modal-bg);
+    border-radius: 12px;
     box-shadow:
         0 0 0 1px var(--border-light),
         0 8px 24px var(--shadow-color);
@@ -972,7 +1035,7 @@ body {
 }
 
 .settings-btn:focus-visible,
-.settings-select:focus-visible,
+.segmented label:has(:focus-visible),
 .recent-card:focus-visible,
 .modal-close:focus-visible,
 .tab-btn:focus-visible,
@@ -993,10 +1056,9 @@ body {
     flex: 1;
     min-height: 0;
     margin-top: 56px;
-    padding: 0 12px 8px;
+    padding: 0 12px 12px 20px;
     overflow-y: auto;
-    scrollbar-width: thin;
-    scrollbar-color: var(--track) transparent;
+    scrollbar-gutter: stable;
 }
 
 .tab-panel.active {
@@ -1035,8 +1097,30 @@ body {
 
 /* One setting: name on the left, control on the right, note underneath. */
 .settings-group {
-    padding: 9px 12px;
-    border-radius: 12px;
+    position: relative;
+    padding: 9px 14px;
+    background: var(--group-bg);
+}
+
+/* Rows that follow each other make one card. */
+.settings-group:first-child,
+.settings-section-title + .settings-group {
+    border-radius: 12px 12px 0 0;
+}
+
+.settings-group:last-child,
+.settings-group:has(+ .settings-section-title) {
+    border-radius: 0 0 12px 12px;
+}
+
+.settings-group + .settings-group::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: 14px;
+    right: 14px;
+    height: 1px;
+    background: var(--border-subtle);
 }
 
 .settings-row {
@@ -1049,7 +1133,7 @@ body {
 
 .settings-row:has(> .settings-slider) {
     grid-template-columns: minmax(0, 1fr) 190px 42px;
-    min-height: 38px;
+    min-height: 42px;
 }
 
 .settings-label {
@@ -1109,9 +1193,8 @@ body {
     }
 }
 
-.settings-select,
 .settings-input {
-    width: 220px;
+    width: 250px;
     padding: 7px 10px;
     border-radius: 8px;
     border: 1px solid var(--border-light);
@@ -1123,19 +1206,46 @@ body {
     transition: border-color 0.15s;
 }
 
-.settings-select {
-    width: 110px;
-    cursor: pointer;
-}
-
-.settings-select:focus,
 .settings-input:focus {
     border-color: var(--accent);
 }
 
-.settings-select option {
-    background: var(--modal-bg);
+.segmented {
+    display: flex;
+    padding: 3px;
+    border-radius: 10px;
+    background: var(--border-subtle);
+}
+
+.segmented label {
+    position: relative;
+    padding: 5px 14px;
+    border-radius: 7px;
+    font-size: 12.5px;
+    color: var(--text-secondary);
+    cursor: pointer;
+    transition:
+        background 0.15s,
+        color 0.15s;
+}
+
+.segmented input {
+    position: absolute;
+    inset: 0;
+    opacity: 0;
+    cursor: pointer;
+}
+
+.segmented label:hover {
     color: var(--text-primary);
+}
+
+.segmented label:has(:checked) {
+    color: var(--text-primary);
+    background: var(--segment-bg);
+    box-shadow:
+        inset 0 1px 0 rgba(255, 255, 255, 0.2),
+        0 1px 4px var(--shadow-color);
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -1208,6 +1318,7 @@ input:checked + .slider:before {
 @media (forced-colors: active) {
     .slider,
     .settings-slider,
+    .segmented label:has(:checked),
     .tab-btn.active {
         forced-color-adjust: none;
         --accent: Highlight;
@@ -1229,7 +1340,7 @@ input:checked + .slider:before {
         background: HighlightText;
     }
 
-    [data-theme] .tab-btn.active {
+    [data-theme] :is(.tab-btn.active, .segmented label:has(:checked)) {
         background: Highlight;
         color: HighlightText;
     }
@@ -1240,7 +1351,7 @@ input:checked + .slider:before {
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 12px 24px 18px 12px;
+    padding: 12px 24px 18px 20px;
     border-top: 1px solid var(--border-subtle);
 }
 
@@ -1399,7 +1510,7 @@ input:checked + .slider:before {
 }
 
 [data-theme="light"] .launcher-container.native-slab .search-input::placeholder {
-    color: rgba(0, 0, 0, 0.6);
+    color: rgba(11, 26, 74, 0.7);
 }
 
 .launcher-container.native-slab .search-bar:focus-within {
@@ -1416,50 +1527,9 @@ input:checked + .slider:before {
         0 8px 22px rgba(0, 0, 0, 0.1);
 }
 
-/* The selected result is a thin plate of glass over the list: a lit top
-   edge, a soft shade along its bottom and a slight lift, with the accent
-   bar kept. */
-.launcher-container.liquid-glass-active .result-item.selected {
-    background:
-        linear-gradient(
-            180deg,
-            rgba(255, 255, 255, 0.09) 0%,
-            rgba(255, 255, 255, 0.02) 100%
-        ),
-        linear-gradient(
-            90deg,
-            rgba(110, 158, 255, 0.2) 0%,
-            rgba(110, 158, 255, 0.07) 100%
-        );
-    box-shadow:
-        inset 0 1px 0 rgba(255, 255, 255, 0.16),
-        inset 0 -1px 0 rgba(0, 0, 0, 0.18),
-        inset 0 0 0 1px var(--selected-border),
-        0 2px 8px rgba(0, 0, 0, 0.14);
-}
-
-[data-theme="light"] .launcher-container.liquid-glass-active .result-item.selected {
-    background:
-        linear-gradient(
-            180deg,
-            rgba(255, 255, 255, 0.55) 0%,
-            rgba(255, 255, 255, 0.2) 100%
-        ),
-        linear-gradient(
-            90deg,
-            rgba(42, 106, 255, 0.14) 0%,
-            rgba(42, 106, 255, 0.05) 100%
-        );
-    box-shadow:
-        inset 0 1px 0 rgba(255, 255, 255, 0.9),
-        inset 0 -1px 0 rgba(0, 0, 0, 0.06),
-        inset 0 0 0 1px var(--selected-border),
-        0 2px 8px rgba(0, 0, 0, 0.06);
-}
-
 /* ── Settings Grouping and Descriptions ── */
 .settings-section-title {
-    margin: 16px 0 4px 12px;
+    margin: 18px 0 7px 14px;
     font-size: 12px;
     font-weight: 600;
     color: var(--text-dim);
@@ -1487,6 +1557,10 @@ input:checked + .slider:before {
 /* The contrast themes of Windows drop gradients and shadows, which are all
    that marks the selected result and app card. */
 @media (forced-colors: active) {
+    .selection-lens {
+        display: none;
+    }
+
     .result-item.selected,
     .recent-card.selected {
         outline: 3px solid Highlight;

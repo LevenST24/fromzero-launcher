@@ -13,7 +13,7 @@ export const DEFAULT_GLASS_SETTINGS = {
   strength: 28,
   searchHeight: 46,
   searchOffset: 10,
-  resultsHeight: 280,
+  resultsHeight: 327,
   edgeHl: 0.6,
   specular: 0.6,
   fresnel: 1.0,

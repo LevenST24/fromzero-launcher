@@ -15,7 +15,7 @@ after(async () => browser?.close());
 
 // Serve the actual UI without a network server. All OS actions and disk reads
 // are intercepted so these tests never launch an app or inspect user files.
-async function launcher(t, { delayScan = false, shortcut = {}, status = "已成功加载" } = {}) {
+async function launcher(t, { delayScan = false, shortcut = {}, status = /共 \d+ 个应用/ } = {}) {
   const page = await browser.newPage({ viewport: { width: 640, height: 450 } });
   page.setDefaultTimeout(5000);
   const errors = [];
@@ -106,6 +106,8 @@ async function launcher(t, { delayScan = false, shortcut = {}, status = "已成�
     resolve: (value, index = 0) => page.evaluate(([data, i]) => pending.splice(i, 1)[0](data), [value, index]),
   };
 }
+
+const pickTheme = (page, theme) => page.locator(`#theme-select [value="${theme}"]`).check();
 
 const file = (name) => ({ name, path: "C:\\" + name, extension: name.split(".").pop() });
 
@@ -1423,7 +1425,7 @@ test("letters typed while the launcher starts are searched, and none is replaced
   await page.keyboard.type("w");
   assert.equal(await input.inputValue(), "w");
   await page.evaluate(() => letGo());
-  await page.locator("#footer-status").filter({ hasText: "已成功加载" }).waitFor({ state: "attached" });
+  await page.locator("#footer-status").filter({ hasText: /共 \d+ 个应用/ }).waitFor({ state: "attached" });
   assert.deepEqual((await titles()).slice(0, 2), ["微信", "微信助手"]);
   await page.keyboard.type("x");
   assert.equal(await input.inputValue(), "wx");
@@ -1645,7 +1647,7 @@ test("the coloured texts of the settings can be read in both themes", async (t) 
   await page.locator("#settings-toggle").click();
   await page.locator("#record-btn").evaluate((button) => button.classList.add("recording"));
   for (const theme of ["dark", "light"]) {
-    await page.locator("#theme-select").selectOption(theme);
+    await pickTheme(page, theme);
     for (const selector of [".tab-btn.active", "#record-btn", "#settings-error", "#settings-save"]) {
       const ratio = await contrast(page, selector);
       assert.ok(ratio >= 4.5, `${theme} ${selector}: ${ratio.toFixed(2)}`);
@@ -1668,7 +1670,7 @@ test("switches, sliders and the open tab show in a Windows contrast theme", asyn
   assert.notEqual(on[0], on[1]);
   assert.notEqual(on[0], off[0]);
   assert.notEqual(await colour("#tab-btn-general"), await colour("#tab-btn-glass"));
-  await page.locator("#theme-select").selectOption("light");
+  await pickTheme(page, "light");
   assert.notEqual(
     await page.locator("#tab-btn-general").evaluate((el) => getComputedStyle(el).color),
     "rgb(34, 85, 204)",
@@ -1711,7 +1713,7 @@ test("the theme previews at once and cancelling restores it", async (t) => {
   const { page } = await launcher(t);
   const theme = () => page.locator("html").getAttribute("data-theme");
   await page.locator("#settings-toggle").click();
-  await page.locator("#theme-select").selectOption("light");
+  await pickTheme(page, "light");
   assert.equal(await theme(), "light");
   await page.locator("#settings-cancel").click();
   assert.equal(await theme(), "dark");
@@ -1766,15 +1768,15 @@ test("the system theme follows Windows until another one is chosen", async (t) =
   await page.emulateMedia({ colorScheme: "light" });
   assert.equal(await theme(), "dark");
   await page.locator("#settings-toggle").click();
-  await page.locator("#theme-select").selectOption("system");
+  await pickTheme(page, "system");
   assert.equal(await theme(), "light");
   await page.locator("#settings-save").click();
   assert.equal((await calls("update_settings"))[0].settings.theme, "system");
   await page.emulateMedia({ colorScheme: "dark" });
   await page.waitForFunction(() => document.documentElement.dataset.theme === "dark");
   await page.locator("#settings-toggle").click();
-  assert.equal(await page.locator("#theme-select").inputValue(), "system");
-  await page.locator("#theme-select").selectOption("light");
+  assert.equal(await page.locator("#theme-select :checked").inputValue(), "system");
+  await pickTheme(page, "light");
   await page.emulateMedia({ colorScheme: "light" });
   await page.emulateMedia({ colorScheme: "dark" });
   assert.equal(await theme(), "light");
@@ -1841,7 +1843,7 @@ test("the defaults come back for the open page only", async (t) => {
   const value = (id) => page.locator(`#slider-${id}`).inputValue();
   const reset = page.locator("#settings-reset");
   await page.locator("#settings-toggle").click();
-  await page.locator("#theme-select").selectOption("light");
+  await pickTheme(page, "light");
   await page.locator("#tab-btn-glass").click();
   const brightness = await value("brightness");
   await page.locator("#slider-brightness").press("ArrowRight");
@@ -1905,4 +1907,57 @@ test("a taken hotkey is named in the footer and in settings until it works", asy
   await page.locator("#footer-status").filter({ hasText: "设置已保存" }).waitFor({ state: "attached" });
   await page.locator("#settings-toggle").click();
   assert.equal(await page.locator("#shortcut-notice").isVisible(), false);
+});
+
+test("the glass plate lies under the selected row and goes with the list", async (t) => {
+  const { page, input } = await launcher(t);
+  const lens = page.locator("#selection-lens");
+  await page.addStyleTag({ content: "* { transition: none !important; animation: none !important; }" });
+  assert.equal(await lens.isVisible(), false);
+  await input.fill("wx");
+  await input.press("ArrowDown");
+  const { x, y, height } = await lens.boundingBox();
+  const row = await page.locator(".result-item.selected").boundingBox();
+  assert.deepEqual([x, y, height], [row.x, row.y, row.height]);
+  await input.fill("");
+  assert.equal(await lens.isVisible(), false);
+});
+
+test("the home page shows as many rows of apps as fit", async (t) => {
+  const { page } = await launcher(t);
+  const cards = () => page.locator(".recent-card").count();
+  await appList(page, 20);
+  assert.equal(await cards(), 12);
+  assert.ok(await page.locator("#results-left-col").evaluate((e) => e.scrollHeight <= e.clientHeight));
+  await page.locator("#settings-toggle").click();
+  await page.locator("#tab-btn-layout").click();
+  await page.locator("#slider-results-height").fill("280");
+  assert.equal(await cards(), 8);
+});
+
+test("previews tell the size of a picture and list an archive with icons", async (t) => {
+  const { page, input, resolve } = await launcher(t);
+  await page.evaluate(() => {
+    window.previews = {
+      "C:\\a.png": { file_type: "image", content: "asset", size: 2048, modified: 0 },
+      "C:\\b.zip": {
+        file_type: "archive", size: 2048, modified: 0,
+        content: "📦 ZIP 压缩包 · 共 3 项 · 大小 2.0 KB\n\n📁 图/\n📄 a (1).txt  (1.5 KB)\n\n… 另有 1 项未显示",
+      },
+    };
+    const canvas = Object.assign(document.createElement("canvas"), { width: 30, height: 20 });
+    window.iconFiles = { "C:\\a.png": canvas.toDataURL() };
+  });
+  await input.fill("f x");
+  await page.clock.runFor(180);
+  await resolve([file("a.png"), file("b.zip")]);
+  await page.clock.runFor(80);
+  await page.locator("#preview-meta", { hasText: /^30 × 20 · 2\.0 KB$/ }).waitFor();
+  await input.press("ArrowDown");
+  await page.clock.runFor(80);
+  const entries = page.locator("#preview-content li");
+  await entries.first().waitFor();
+  assert.deepEqual(await entries.evaluateAll((all) => all.map((entry) =>
+    [!!entry.querySelector("svg"), ...[...entry.querySelectorAll("span")].map((s) => s.textContent)])),
+    [[false, "ZIP 压缩包 · 共 3 项"], [true, "图/"], [true, "a (1).txt", "1.5 KB"], [false, "… 另有 1 项未显示"]]);
 });
