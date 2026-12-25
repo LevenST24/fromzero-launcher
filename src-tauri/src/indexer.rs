@@ -301,11 +301,12 @@ fn read_shortcuts(files: &[PathBuf]) -> Result<Vec<Shortcut>, String> {
                 .exists()
                 .then(|| reader.shown_name(file).ok())
                 .flatten();
+            let name = shown.unwrap_or_else(|| {
+                let stem = file.file_stem().unwrap_or_default();
+                stem.to_string_lossy().into_owned()
+            });
             Some(Shortcut {
-                name: shown.unwrap_or_else(|| {
-                    let stem = file.file_stem().unwrap_or_default();
-                    without_shortcut_words(&stem.to_string_lossy()).to_string()
-                }),
+                name: without_shortcut_words(&name).to_string(),
                 target: if target.is_empty() {
                     path.clone()
                 } else {
