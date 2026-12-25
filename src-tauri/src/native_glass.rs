@@ -1063,7 +1063,7 @@ float4 PSMain(VSOut i) : SV_Target
     // wall refracts and reflects the darker surroundings. A faint dark line
     // there keeps the panel's outline, where a light line would vanish.
     float onBright = smoothstep(0.55, 0.95, edgeLum);
-    over(P, A, float3(0, 0, 0), 0.26 * onBright * exp(-d / (1.1 * gPx)));
+    over(P, A, float3(0, 0, 0), lerp(0.14, 0.26, gDark) * onBright * exp(-d / (1.1 * gPx)));
 
     // Additive light (premultiplied: added without coverage).
     // A crisp polished edge plus a short falloff; no broad haze, which would
@@ -1079,7 +1079,7 @@ float4 PSMain(VSOut i) : SV_Target
         float under = (d - 2.3 * gPx) / (0.8 * gPx);
         float echo = (d - 5.0 * gPx) / gPx;
         over(P, A, float3(0, 0, 0),
-             saturate(0.22 * exp(-under * under) * (1.0 - 0.5 * max(facing, 0.0)) * gEdgeHL));
+             saturate(lerp(0.12, 0.22, gDark) * exp(-under * under) * (1.0 - 0.5 * max(facing, 0.0)) * gEdgeHL));
         line_ = exp(-d / (1.1 * gPx)) * (1.0 - 0.6 * onBright);
         glow = 0.45 * exp(-d / (3.0 * gPx)) + 0.55 * exp(-echo * echo);
     }
