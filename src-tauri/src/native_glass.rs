@@ -1027,7 +1027,10 @@ float4 PSMain(VSOut i) : SV_Target
     float F = 0.04 + 0.96 * pow(1.0 - cosT, 5.0);
     float3 R = reflect(float3(0.0, 0.0, -1.0), N);
     float sky = saturate(0.5 - R.y * 0.8);
-    float3 env = lerp(float3(0.10, 0.11, 0.13), float3(0.95, 0.97, 1.0), sky);
+    // (In the light theme the ground is light too: a dark one soiled the
+    // lower edge over pale colours.)
+    float3 ground = lerp(float3(0.62, 0.66, 0.72), float3(0.24, 0.27, 0.34), gDark);
+    float3 env = lerp(ground, float3(0.95, 0.97, 1.0), sky);
     over(P, A, env, min(F * gFresnel * 0.9, 0.85));
 
     // The shading below ends 36 px past the rim; the face beyond skips it.
@@ -1067,8 +1070,8 @@ float4 PSMain(VSOut i) : SV_Target
     // Over a bright backdrop a glass edge looks dark, not bright: its steep
     // wall refracts and reflects the darker surroundings. A faint dark line
     // there keeps the panel's outline, where a light line would vanish.
-    float onBright = smoothstep(0.55, 0.95, edgeLum);
-    over(P, A, float3(0, 0, 0), lerp(0.14, 0.26, gDark) * onBright * exp(-d / (1.1 * gPx)));
+    float onBright = smoothstep(lerp(0.88, 0.55, gDark), lerp(0.99, 0.95, gDark), edgeLum);
+    over(P, A, float3(0, 0, 0), lerp(0.16, 0.26, gDark) * onBright * exp(-d / (1.1 * gPx)));
 
     // The lines of light on the edge. They are mixed in as white, not added:
     // light added to a strong colour clips and shifts its hue (yellow lines
@@ -1088,7 +1091,7 @@ float4 PSMain(VSOut i) : SV_Target
         float u = d / gPx;
         float under = (u - 1.9) / 0.9;
         over(P, A, float3(0, 0, 0),
-             saturate(lerp(0.09, 0.18, gDark) * exp(-under * under) * (0.55 + 0.25 * toward) * gEdgeHL / 0.6));
+             saturate(lerp(0.06, 0.18, gDark) * exp(-under * under) * (0.55 + 0.25 * toward) * gEdgeHL / 0.6));
         float lip = (u - 0.55) / 0.75;
         float second = (u - 2.6) / 0.8;
         float echo = (u - 5.4) / 1.8;
@@ -1115,7 +1118,7 @@ float4 PSMain(VSOut i) : SV_Target
 
     // On a white page the light theme's glass is nearly white itself: more
     // white would wash out the dark lines that draw its outline there.
-    float faint = 1.0 - 0.8 * smoothstep(0.8, 0.98, edgeLum) * (1.0 - gDark)
+    float faint = 1.0 - 0.8 * smoothstep(0.9, 0.99, edgeLum) * (1.0 - gDark)
                             * (1.0 - smoothstep(4.0 * gPx, 24.0 * gPx, d));
     light *= faint;
     over(P, A, 1.0.xxx, min(white_ * faint, 0.97));
