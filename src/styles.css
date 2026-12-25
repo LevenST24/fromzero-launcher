@@ -1497,8 +1497,8 @@ input:checked + .slider:before {
     --text-halo: 0 0 2px rgba(0, 0, 0, 0.35), 0 0 7px rgba(0, 0, 0, 0.5);
     /* Over a bright part of the desktop the glass is no darker than mid-grey. */
     --text-primary: rgba(255, 255, 255, 0.97);
-    --text-secondary: rgba(255, 255, 255, 0.92);
-    --text-dim: rgba(255, 255, 255, 0.88);
+    --text-secondary: rgba(255, 255, 255, 0.94);
+    --text-dim: rgba(255, 255, 255, 0.92);
     text-shadow: var(--text-halo);
 }
 
@@ -1565,7 +1565,7 @@ input:checked + .slider:before {
 }
 
 .launcher-container.native-slab .search-input::placeholder {
-    color: rgba(255, 255, 255, 0.88);
+    color: rgba(255, 255, 255, 0.95);
 }
 
 [data-theme="light"] .launcher-container.native-slab .search-input::placeholder {
