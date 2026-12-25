@@ -497,11 +497,6 @@ html:not(.pt) .sc[data-s="4"]{top:50%;transform:translateY(-50%);width:min(47%,5
  *,*::before,*::after{transition:none!important;animation:none!important}
  .sc .acts a:hover,.sc .acts a:active{transform:none}
 }
-/* the version and size of the download, under the buttons */
-.sc p.note{font-size:14px;line-height:1.7;margin-top:22px;color:var(--mut2)}
-.pt .sc p.note{font-size:calc(13px * var(--k));margin-top:calc(18px * var(--k))}
-.land .sc p.note{font-size:12px;line-height:1.6;margin-top:10px}
-@media(max-height:330px){.land .sc p.note{display:none}}
 </style>
 </head>
 <body>
@@ -614,8 +609,7 @@ html:not(.pt) .sc[data-s="4"]{top:50%;transform:translateY(-50%);width:min(47%,5
       <div class="sc c dk" data-s="3"><h2 class="big ttl"><span class="nw">选中文件<span class="pc">，</span></span><br class="pb"><span class="nw">直接预览</span></h2><p class="sub"><span class="nw">图片、PDF、表格、</span><br class="smallbreak"><span class="nw">视频和压缩包，</span><br class="pbn"><span class="nw">无需打开。</span></p></div>
       <div class="sc c dk" data-s="4" id="download"><h2 class="big ttl name"><span class="lat">FromZero</span><br class="pb"><span class="lat">Launcher</span></h2><p class="sub"><span class="nw">免费开源，</span><br class="pb"><span class="nw">适用于 <span class="lat">Windows 10</span> 和 <span class="lat">Windows 11</span>。</span></p>
         <div class="acts"><a class="btn" id="dlPortable" href="https://github.com/LevenST24/fromzero-launcher/releases/download/v0.4.0/fromzero-launcher-v0.4.0-portable.exe">下载便携版</a></div>
-        <div class="more"><a id="dlSetup" href="https://github.com/LevenST24/fromzero-launcher/releases/download/v0.4.0/fromzero-launcher_0.4.0_x64-setup.exe">安装版</a><a href="https://github.com/LevenST24/fromzero-launcher" target="_blank" rel="noopener">GitHub</a></div>
-        <p class="note"><span id="ver">v0.4.0</span> · 约 6 MB</p></div>
+        <div class="more"><a id="dlSetup" href="https://github.com/LevenST24/fromzero-launcher/releases/download/v0.4.0/fromzero-launcher_0.4.0_x64-setup.exe">安装版</a><a href="https://github.com/LevenST24/fromzero-launcher" target="_blank" rel="noopener">GitHub</a></div></div>
     </div>
   </div>
 </section>
@@ -916,7 +910,7 @@ const HINTS = {
 /* ---------- launcher ---------- */
 const lw = $('lw'), q = $('q'), list = $('list'), wel = $('wel'), pv = $('pv'), mi = $('mi'), fh = $('fh');
 let items = [], sel = -1, shown = true, showT = -1e9, ind = 'search', hintKind = '';
-const setVersion = v => { $('fst').textContent = `${v} · 共 ${apps.length} 个应用`; $('ver').textContent = v; };
+const setVersion = v => { $('fst').textContent = `${v} · 共 ${apps.length} 个应用`; };
 setVersion('v0.4.0');   // as the launcher writes it: its version and the number of apps it found
 function prepareGrid(){
   const grid=$('grid');if(grid.childElementCount)return;
