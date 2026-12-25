@@ -2,7 +2,7 @@
 //! open, nearest first, by a thread of their own; every search looks through
 //! what has been read so far, so typing on does not start over.
 
-use crate::commands::{clean_path_str, is_link, visible_entry, IGNORED_DIRS};
+use crate::commands::{clean_path_str, is_folder, is_link, visible_entry, IGNORED_DIRS};
 use crate::matching::FileQuery;
 use std::collections::{HashSet, VecDeque};
 use std::fs::Metadata;
@@ -20,13 +20,36 @@ const PATIENCE: Duration = Duration::from_secs(1);
 /// With no file at all until then: longer, as the page would go on to offer a
 /// search on the web, and Enter would take that.
 const PATIENCE_WITHOUT: Duration = Duration::from_secs(3);
+/// The near folders have been read and hold no such file: hardly any search
+/// finds one further down, and the web is what is left to offer.
+const PATIENCE_FOR_FAR: Duration = Duration::from_millis(300);
 /// Enough for the user's own files; keeps the memory in bounds on a drive with
 /// millions of files.
 const MOST_ENTRIES: usize = 300_000;
+/// The near folders may hold more than that, but not without end either.
+const MOST_NEAR_ENTRIES: usize = 1_000_000;
+
+/// What is kept of a file's metadata: all of it would take most of the memory.
+#[derive(Clone, Copy)]
+pub struct Facts {
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified: Option<SystemTime>,
+}
+
+impl From<&Metadata> for Facts {
+    fn from(metadata: &Metadata) -> Self {
+        Self {
+            is_dir: is_folder(metadata.file_type()),
+            size: metadata.len(),
+            modified: metadata.modified().ok(),
+        }
+    }
+}
 
 struct Entry {
     name: Box<str>,
-    metadata: Metadata,
+    facts: Facts,
 }
 
 struct Folder {
@@ -77,14 +100,14 @@ impl Folder {
 /// Under the name that Windows shows: 下载 for "Downloads".
 fn folder_itself(path: &Path) -> Option<Entry> {
     let name = path.file_name()?.to_string_lossy().into_owned();
-    let metadata = path.metadata().ok()?;
+    let facts = Facts::from(&path.metadata().ok()?);
     #[cfg(target_os = "windows")]
     let name = crate::shell::ShortcutReader::new()
         .and_then(|reader| reader.shown_name(path))
         .unwrap_or(name);
     Some(Entry {
         name: name.into(),
-        metadata,
+        facts,
     })
 }
 
@@ -97,7 +120,7 @@ struct Read {
 pub struct Found {
     pub name: String,
     pub path: PathBuf,
-    pub metadata: Metadata,
+    pub facts: Facts,
 }
 
 /// The same for every way to write a path; Windows ignores the case.
@@ -119,7 +142,7 @@ impl Shared {
 
     fn walk(&self, roots: Vec<PathBuf>, time: Duration) {
         let started = Instant::now();
-        let mut left = MOST_ENTRIES;
+        let mut count = 0;
         // Many people have moved Documents or Downloads to another drive, which
         // is searched as well: each file is to be found once. Also if a
         // junction leads there.
@@ -138,11 +161,11 @@ impl Shared {
             }
         }
         while let Some((path, depth)) = queue.pop_front() {
-            if self.stop.load(Ordering::Relaxed) {
+            if self.stop.load(Ordering::Relaxed) || count >= MOST_NEAR_ENTRIES {
                 break;
             }
             if depth > NEAR {
-                if started.elapsed() > time || left == 0 {
+                if started.elapsed() > time || count >= MOST_ENTRIES {
                     break;
                 }
                 if !self.read().progress.near_done {
@@ -154,7 +177,7 @@ impl Shared {
                 continue;
             };
             let mut entries = Vec::new();
-            for entry in dir.flatten() {
+            for entry in dir.flatten().take(MOST_NEAR_ENTRIES - count) {
                 if self.stop.load(Ordering::Relaxed) {
                     return;
                 }
@@ -176,10 +199,12 @@ impl Shared {
                 }
                 entries.push(Entry {
                     name: name.into(),
-                    metadata,
+                    facts: Facts::from(&metadata),
                 });
             }
-            left = left.saturating_sub(entries.len());
+            // Many a folder is small, and there are a lot of them.
+            entries.shrink_to_fit();
+            count += entries.len();
             let itself = (depth == 0).then(|| folder_itself(&path)).flatten();
             self.read().folders.push(Arc::new(Folder {
                 path,
@@ -239,7 +264,8 @@ impl Walk {
                 // The first file to turn up may not be the best.
                 Stage::Near if after == Some(Stage::Nothing) => PATIENCE,
                 Stage::Near => Duration::ZERO,
-                Stage::Nothing if !progress.near_done => PATIENCE_WITHOUT,
+                Stage::Nothing if progress.near_done => PATIENCE_FOR_FAR,
+                Stage::Nothing => PATIENCE_WITHOUT,
                 _ => PATIENCE,
             };
             after.map_or(true, |after| stage > after) && started.elapsed() >= patience
@@ -276,7 +302,7 @@ impl Walk {
                     let Some(entry) = folder.entry(i) else {
                         continue;
                     };
-                    let is_dir = entry.metadata.is_dir();
+                    let is_dir = entry.facts.is_dir;
                     let mut rank = query.rank(&entry.name, is_dir);
                     if i == folder.entries.len() {
                         // Its name on the disk is right as well.
@@ -285,7 +311,7 @@ impl Walk {
                         rank = rank.into_iter().chain(other).min();
                     }
                     if let Some(rank) = rank {
-                        let changed = Reverse(entry.metadata.modified().ok());
+                        let changed = Reverse(entry.facts.modified);
                         hits.push((rank, !is_dir, changed, entry.name.to_lowercase(), at, i));
                     }
                 }
@@ -309,7 +335,7 @@ impl Walk {
                     Some(_) => folder.path.join(&*entry.name),
                     None => folder.path.clone(),
                 },
-                metadata: entry.metadata.clone(),
+                facts: entry.facts,
             })
         });
         (found.collect(), reached)
@@ -419,7 +445,7 @@ mod tests {
         shared.read().folders.push(Arc::new(Folder {
             itself: Some(Entry {
                 name: "下载".into(),
-                metadata: downloads.metadata().unwrap(),
+                facts: Facts::from(&downloads.metadata().unwrap()),
             }),
             path: downloads.clone(),
             entries: Vec::new(),
@@ -518,7 +544,7 @@ mod tests {
             let entries = entries
                 .map(|entry| Entry {
                     name: entry.file_name().to_string_lossy().into(),
-                    metadata: entry.metadata().unwrap(),
+                    facts: Facts::from(&entry.metadata().unwrap()),
                 })
                 .collect();
             shared.read().folders.push(Arc::new(Folder {
@@ -538,6 +564,12 @@ mod tests {
             (names, stage)
         };
         read("Desktop");
+        // Not there, and little hope for the folders further down.
+        shared.read().progress.near_done = true;
+        let started = Instant::now();
+        assert_eq!(search(None), (vec![], Stage::Nothing));
+        assert!(started.elapsed() < PATIENCE);
+        shared.read().progress.near_done = false;
         // Nothing yet, but the page can offer to search the web.
         assert_eq!(search(None), (vec![], Stage::Nothing));
         std::thread::scope(|scope| {

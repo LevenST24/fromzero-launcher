@@ -3,7 +3,7 @@ use crate::matching::{AppKeys, Query};
 use crate::order::Name;
 use crate::settings::{self, Settings};
 use crate::usage::{self, Usage};
-use crate::walk::{Stage, Walk};
+use crate::walk::{Facts, Stage, Walk};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -77,9 +77,9 @@ pub struct AppState {
     pub refresh_lock: Mutex<()>,
     pub scanned: Mutex<Option<LastScan>>,
     pub search_epoch: Arc<AtomicU64>,
-    /// What file searches have read since the launcher was opened: with the
-    /// other drives, and without them.
-    pub walks: Mutex<[Option<Arc<Walk>>; 2]>,
+    /// What file searches have read since the launcher was opened, and whether
+    /// that is for the search without the other drives.
+    pub walk: Mutex<Option<(bool, Arc<Walk>)>>,
     pub settings_lock: Mutex<()>,
     pub shortcut: Mutex<ShortcutStatus>,
     pub tray: Mutex<Option<tauri::tray::TrayIcon>>,
@@ -1109,13 +1109,9 @@ pub fn is_folder(kind: std::fs::FileType) -> bool {
     kind.is_dir() || link
 }
 
-fn file_item_from_meta(
-    name: String,
-    path: std::path::PathBuf,
-    metadata: &std::fs::Metadata,
-) -> FileItem {
-    let is_dir = is_folder(metadata.file_type());
-    let size = if is_dir { 0 } else { metadata.len() };
+fn file_item(name: String, path: std::path::PathBuf, facts: Facts) -> FileItem {
+    let is_dir = facts.is_dir;
+    let size = if is_dir { 0 } else { facts.size };
     let extension = if is_dir {
         String::new()
     } else {
@@ -1123,9 +1119,8 @@ fn file_item_from_meta(
             .map(|e| e.to_string_lossy().to_lowercase())
             .unwrap_or_default()
     };
-    let modified = metadata
-        .modified()
-        .ok()
+    let modified = facts
+        .modified
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_secs())
         .unwrap_or(0);
@@ -1300,7 +1295,7 @@ fn list_directory_sync(
             }
             page.pop_last();
         }
-        page.insert(key, file_item_from_meta(name, entry.path(), &metadata));
+        page.insert(key, file_item(name, entry.path(), Facts::from(&metadata)));
     }
     items.extend(page.into_values());
     Ok(Listing { files: items, more })
@@ -1335,22 +1330,26 @@ pub async fn search_files(
     tokio::task::spawn_blocking(move || {
         let walk = {
             let state = app.state::<AppState>();
-            let mut walks = state.walks.lock().unwrap_or_else(|e| e.into_inner());
-            let walk = walks[usize::from(is_inline)].get_or_insert_with(|| {
-                let mut roots = user_folders(&app);
-                if !is_inline {
-                    let drives = indexer::secondary_drives(true);
-                    roots.extend(drives.into_iter().map(Into::into));
-                }
-                let time = Duration::from_secs(if is_inline { 5 } else { 30 });
-                Walk::start(roots, time)
-            });
+            let mut kept = state.walk.lock().unwrap_or_else(|e| e.into_inner());
+            // One kind at a time: the other would read the same folders beside it.
+            let (_, walk) = match kept.take() {
+                Some(walk) if walk.0 == is_inline => kept.insert(walk),
+                _ => kept.insert((is_inline, {
+                    let mut roots = user_folders(&app);
+                    if !is_inline {
+                        let drives = indexer::secondary_drives(true);
+                        roots.extend(drives.into_iter().map(Into::into));
+                    }
+                    let time = Duration::from_secs(if is_inline { 5 } else { 30 });
+                    Walk::start(roots, time)
+                })),
+            };
             Arc::clone(walk)
         };
         let (found, stage) = walk.search(&query, MAX_FILE_RESULTS, after, || token.cancelled());
         let files = found
             .into_iter()
-            .map(|file| file_item_from_meta(file.name, file.path, &file.metadata))
+            .map(|file| file_item(file.name, file.path, file.facts))
             .collect();
         Ok(FoundFiles {
             files,
@@ -1366,8 +1365,7 @@ pub async fn search_files(
 /// launcher was away. Also gives the memory back.
 pub fn forget_files(app: &AppHandle) {
     let state = app.state::<AppState>();
-    let mut walks = state.walks.lock().unwrap_or_else(|e| e.into_inner());
-    *walks = Default::default();
+    *state.walk.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// Desktop, Documents, Downloads, Pictures, Music and Videos, where Windows has
