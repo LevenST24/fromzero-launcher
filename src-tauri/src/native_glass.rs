@@ -2443,8 +2443,10 @@ impl Gpu {
             }
             (None, _) => 0.0,
         };
-        let sweep = match self.first_drawn {
-            Some(at) if self.animate => sweep_at(now - at),
+        // Without captured pixels nothing redraws the glass at each refresh
+        // (`fading`), and a light would stop halfway.
+        let sweep = match (&self.src, self.first_drawn) {
+            (Some(_), Some(at)) if self.animate => sweep_at(now - at),
             _ => 0.0,
         };
         let (src_origin, src_size, has_frame, top_mip) = match &self.src {
