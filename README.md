@@ -8,7 +8,7 @@ Windows 上的启动器：按 <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Space</kbd> �
 ![Windows 10/11](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D4?style=flat-square)
 [![MIT](https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF-MIT-brightgreen?style=flat-square)](LICENSE)
 
-[下载](#下载) · [功能](#功能) · [按键](#按键) · [设置](#设置) · [隐私](#隐私) · [常见问题](#常见问题) · [自己编译](#自己编译)
+[官网](https://levenst.tech/demos/fromzero/) · [下载](#下载) · [功能](#功能) · [按键](#按键) · [设置](#设置) · [隐私](#隐私) · [常见问题](#常见问题) · [自己编译](#自己编译)
 
 <img src="docs/images/glass.webp" width="720" alt="启动器窗口的玻璃边缘随后面的画面实时折射">
 
