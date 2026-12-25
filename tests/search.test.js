@@ -1961,3 +1961,48 @@ test("previews tell the size of a picture and list an archive with icons", async
     [!!entry.querySelector("svg"), ...[...entry.querySelectorAll("span")].map((s) => s.textContent)])),
     [[false, "ZIP 压缩包 · 共 3 项"], [true, "图/"], [true, "a (1).txt", "1.5 KB"], [false, "… 另有 1 项未显示"]]);
 });
+
+test("a picture that lands in the preview leaves nothing behind", async (t) => {
+  const { page, input, resolve } = await launcher(t);
+  await page.evaluate(() => {
+    window.previews = { "C:\\a.png": { file_type: "image", content: "asset", size: 1, modified: 0 } };
+    const canvas = Object.assign(document.createElement("canvas"), { width: 300, height: 200 });
+    window.iconFiles = { "C:\\a.png": canvas.toDataURL() };
+    window.flights = 0;
+    const animate = Element.prototype.animate;
+    // Held in the air, until the test lets it land.
+    Element.prototype.animate = function (...args) {
+      flights++;
+      const animation = animate.apply(this, args);
+      animation.pause();
+      return (window.flying = animation);
+    };
+  });
+  await page.addStyleTag({ content: ".result-item { animation: none !important; }" });
+  const picture = page.locator("#preview-content img");
+  const copy = page.locator(".flying-picture");
+  await input.fill("f x");
+  await page.clock.runFor(180);
+  await resolve([file("a.png"), file("b.txt")]);
+  await page.clock.runFor(80);
+  await copy.waitFor();
+  // It starts on the icon of its row.
+  const icon = await page.locator(".result-item.selected .result-icon").boundingBox();
+  const start = await copy.boundingBox();
+  assert.ok(Math.abs(start.y + start.height / 2 - icon.y - icon.height / 2) < 1);
+  await page.evaluate(() => flying.finish());
+  await copy.waitFor({ state: "detached" });
+  assert.equal(await picture.isVisible(), true);
+  // Another file ends a flight at once.
+  await input.press("ArrowDown");
+  await page.clock.runFor(80);
+  await page.locator(".preview-text").waitFor();
+  await input.press("ArrowUp");
+  await page.clock.runFor(80);
+  await copy.waitFor();
+  await input.press("ArrowDown");
+  await page.clock.runFor(80);
+  await page.locator(".preview-text").waitFor();
+  assert.equal(await copy.count(), 0);
+  assert.equal(await page.evaluate(() => flights), 2);
+});
