@@ -96,6 +96,15 @@
         0 5px 12px -8px rgba(7, 29, 80, 0.2);
 }
 
+/* The theme changes while the launcher is open (followBackdrop). */
+.theme-fade * {
+    transition:
+        color 0.15s,
+        background-color 0.15s,
+        border-color 0.15s,
+        text-shadow 0.15s !important;
+}
+
 /* ── Reset ── */
 *,
 *::before,

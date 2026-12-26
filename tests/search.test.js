@@ -1824,6 +1824,24 @@ test("the system theme follows Windows until another one is chosen", async (t) =
   assert.equal(await theme(), "light");
 });
 
+test("the theme can follow what is behind the launcher", async (t) => {
+  const { page, calls } = await launcher(t);
+  const theme = () => page.locator("html").getAttribute("data-theme");
+  const behind = (dark) =>
+    page.evaluate((dark) => listeners["glass-backdrop"]({ payload: { dark } }), dark);
+  await behind(false);
+  assert.equal(await theme(), "dark", "only when chosen");
+  await page.locator("#settings-toggle").click();
+  await pickTheme(page, "backdrop");
+  assert.equal(await theme(), "light", "what was seen last");
+  await page.locator("#settings-save").click();
+  assert.equal((await calls("update_settings"))[0].settings.theme, "backdrop");
+  await behind(true);
+  assert.equal(await theme(), "dark");
+  await behind(false);
+  assert.equal(await theme(), "light");
+});
+
 test("settings that cannot be applied stay open and say why", async (t) => {
   const { page, calls } = await launcher(t);
   await page.evaluate(() => { window.failures = { update_settings: "无法更改开机自启动：拒绝访问" }; });
