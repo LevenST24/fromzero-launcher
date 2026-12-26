@@ -86,7 +86,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIDevice, IDXGIDevice3, IDXGIFactory1,
+    CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1,
 };
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromWindow, DEVMODEW,
@@ -3945,35 +3945,6 @@ fn close_session(s: Session) {
     let _ = s.session.Close();
     let _ = s.pool.Close();
     drop(s.item);
-}
-
-/// The launcher has been hidden for a while. Keep the layer on screen
-/// and its shaders, but release returned buffers and capture-only scratch
-/// textures. A concurrent start or draw always takes priority over trimming.
-pub fn trim() {
-    let Some(n) = NATIVE.get() else { return };
-    let Ok(session) = n.session.try_lock() else {
-        return;
-    };
-    if session.is_some() {
-        return;
-    }
-    let Ok(mut guard) = n.gpu.try_lock() else {
-        return;
-    };
-    let Some(gpu) = guard.as_mut() else { return };
-    if gpu.src.is_some() || gpu.owed > 0 {
-        return;
-    }
-    if let Some(Layer::Buffers(b)) = gpu.layer.as_mut() {
-        b.list
-            .retain(|(_, buffer)| !unsafe { buffer.IsAvailable() }.is_ok_and(|free| free != 0));
-    }
-    gpu.cmp_rt = None;
-    gpu.motion.gate = None;
-    if let Ok(device) = gpu.device.cast::<IDXGIDevice3>() {
-        unsafe { device.Trim() };
-    }
 }
 
 /// Stop capturing (window hidden or unfocused). The captured pixels are

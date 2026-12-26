@@ -450,7 +450,8 @@ async function loadFiles(search) {
     search.waitingForFile = !complete && !apps.length && !others.length;
     showSearchStatus(search.waitingForFile ? "正在搜索…" :
       [search.warning, capped].filter(Boolean).join(" · "));
-    search.defaultIndex = search.warning && !apps.length && !others.length ? -1 : 0;
+    // With many files every search is cut short: Enter must still reach the web.
+    search.defaultIndex = stage === "failed" && !apps.length && !others.length ? -1 : 0;
     if (more) {
       state.filteredItems.push({
         type: "folder",
