@@ -69,7 +69,6 @@ pub fn rest(window: &WebviewWindow) {
     state.timer = Some(tauri::async_runtime::spawn(async move {
         tokio::time::sleep(DELAY).await;
         if idle().generation == generation && !window.is_visible().unwrap_or(true) {
-            crate::native_glass::trim();
             set_level(&window, Some(generation));
         }
     }));
