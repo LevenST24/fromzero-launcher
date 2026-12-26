@@ -108,6 +108,9 @@ pub struct Settings {
     pub shortcut: String,
     pub theme: String,
     pub web_engines: HashMap<String, String>,
+    pub web_fallback: bool,
+    /// A chosen keyword and the display name of an indexed app.
+    pub app_aliases: HashMap<String, String>,
     pub recent_apps: Vec<String>,
     pub autostart: bool,
     /// Extra directories scanned for portable apps / games (.exe), e.g. E:\galgame
@@ -141,6 +144,8 @@ impl Default for Settings {
             shortcut: default_shortcut(),
             theme: "dark".to_string(),
             web_engines: default_web_engines(),
+            web_fallback: true,
+            app_aliases: HashMap::new(),
             recent_apps: Vec::new(),
             autostart: false,
             custom_app_dirs: Vec::new(),
@@ -569,13 +574,19 @@ mod tests {
 
     #[test]
     fn test_settings_serialization_roundtrip() {
-        let settings = Settings::default();
+        let settings = Settings {
+            web_fallback: false,
+            app_aliases: HashMap::from([("ps".into(), "Adobe Photoshop 2025".into())]),
+            ..Settings::default()
+        };
         let json = serde_json::to_string(&settings).unwrap();
         let deserialized: Settings = serde_json::from_str(&json).unwrap();
         assert_eq!(settings.shortcut, deserialized.shortcut);
         assert_eq!(settings.theme, deserialized.theme);
         assert_eq!(settings.autostart, deserialized.autostart);
         assert_eq!(settings.web_engines, deserialized.web_engines);
+        assert!(!deserialized.web_fallback);
+        assert_eq!(settings.app_aliases, deserialized.app_aliases);
     }
 
     #[test]
@@ -585,6 +596,8 @@ mod tests {
         let settings: Settings = serde_json::from_str(json).unwrap();
         assert_eq!(settings.shortcut, "Ctrl+Alt+Space");
         assert_eq!(settings.theme, "dark");
+        assert!(settings.web_fallback);
+        assert!(settings.app_aliases.is_empty());
         assert!(!settings.autostart);
     }
 

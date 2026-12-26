@@ -243,6 +243,14 @@ const APP_LIMIT = 7;
 const SLIDING_ROWS = 20; // More than fit in the window.
 const FILE_DELAY_MS = 180;
 const SLOW_SCAN_MS = 600;
+const searchStatus = document.getElementById("search-status");
+
+function showSearchStatus(text = "") {
+  searchStatus.hidden = !text;
+  searchStatus.textContent = text;
+  searchStatus.title = text;
+}
+
 let activeSearch = null;
 let pendingCancellation = null;
 
@@ -258,6 +266,7 @@ export function cancelSearch() {
   const previous = activeSearch;
   activeSearch = null;
   if (!previous) return;
+  showSearchStatus();
   clearTimeout(previous.timer);
   state.filteredItems = [];
   state.currentDirPath = null;
@@ -290,7 +299,7 @@ export function resumeSearch() {
     handleSearch();
   } else if (activeSearch?.left) {
     activeSearch.left = false;
-    if (activeSearch.showFiles) void refreshFiles(activeSearch);
+    if (activeSearch.showFiles) activeSearch.remaining = refreshFiles(activeSearch);
   }
 }
 
@@ -359,6 +368,7 @@ export function searchWeb(key) {
   const prefixed = text.match(/^([a-zA-Z]+)\s+(.+)$/);
   const prefix = prefixed?.[1].toLowerCase();
   const known = ["f", "find"].includes(prefix) || (prefix && state.settings.web_engines?.[prefix]);
+  if (activeSearch) activeSearch.keys = {}; // Cancel a plain Enter still waiting on disk.
   const address = FALLBACK_ENGINES.find((engine) => engine[2] === key)[1];
   return executeItemAction({
     type: "web",
@@ -370,6 +380,7 @@ function appendFallback(query) {
   if (state.filteredItems.length >= APP_LIMIT) return;
   const address = query.trim();
   if (DOMAIN.test(address) || LOCAL.test(address)) state.filteredItems.push(webPage(address));
+  if (state.settings.web_fallback === false) return;
   for (const [name, address, key] of FALLBACK_ENGINES) {
     const url = address + encodeURIComponent(query);
     state.filteredItems.push({
@@ -400,6 +411,7 @@ async function loadFiles(search) {
   } catch (error) {
     if (activeSearch !== search) return;
     console.warn("[FromZero] File search failed:", error);
+    stage = "failed";
     if (command === "list_directory") {
       // Not the query: that can be in quotes or start with a variable.
       const path = args.path + args.searchTerm;
@@ -425,12 +437,20 @@ async function loadFiles(search) {
   // rows are new. Without app rows this is the query's first render.
   const apps = state.filteredItems.slice();
   const limit = includeApps ? 15 : command === "search_files" ? 20 : Infinity;
-  const showFiles = (files, more = 0) => {
+  const showFiles = ({ files, more = 0, stage, complete = true }) => {
+    search.remaining = null;
     // The shortcut of an app that is listed already is the same thing again.
     const listed = new Set(apps.map((app) => app.data.path?.toLowerCase()));
     const others = files.filter((file) => !listed.has(file.path.toLowerCase()));
     state.filteredItems = [...apps, ...others.slice(0, limit).map(fileResult)];
     if (includeApps) appendFallback(query);
+    search.warning = stage === "limited" ? "部分目录未搜完" :
+      stage === "failed" ? "文件搜索失败" : "";
+    const capped = others.length > limit ? "仅显示前 " + limit + " 项" : "";
+    search.waitingForFile = !complete && !apps.length && !others.length;
+    showSearchStatus(search.waitingForFile ? "正在搜索…" :
+      [search.warning, capped].filter(Boolean).join(" · "));
+    search.defaultIndex = search.warning && !apps.length && !others.length ? -1 : 0;
     if (more) {
       state.filteredItems.push({
         type: "folder",
@@ -442,12 +462,13 @@ async function loadFiles(search) {
       });
     }
   };
-  showFiles(files, more);
+  showFiles({ files, more, stage, complete });
+  if (!apps.length) state.selectedIndex = search.defaultIndex;
   search.done = true;
-  renderResults({ reveal: !apps.length, empty: complete ? undefined : "正在搜索…" });
+  renderResults({ reveal: !apps.length, empty: complete ? search.warning || undefined : "正在搜索…" });
   if (!apps.length && files.length) triggerPreview(state.filteredItems[0]);
   search.showFiles = showFiles;
-  if (!complete) void loadRemainingFiles(search, stage);
+  if (!complete) search.remaining = loadRemainingFiles(search, stage);
 }
 
 // Null if it failed, or was stopped because the user left or typed on.
@@ -460,6 +481,14 @@ async function scanAgain(search, args) {
     return search.scanning === scan && activeSearch === search ? found : null;
   } catch (error) {
     console.warn("[FromZero] File search failed:", error);
+    if (activeSearch === search && search.scanning === scan) {
+      search.remaining = null;
+      showSearchStatus("文件搜索失败");
+      if (!search.userSelected && !state.filteredItems.some((item) => item.type !== "web")) {
+        state.selectedIndex = -1;
+        renderResults({ empty: "文件搜索失败" });
+      }
+    }
     return null;
   } finally {
     if (search.scanning === scan) search.scanning = null;
@@ -472,17 +501,21 @@ async function scanAgain(search, args) {
 async function loadRemainingFiles(search, stage) {
   const next = ["nothing", "early"].includes(stage) ? { after: stage } : { wait: true };
   const found = await scanAgain(search, { ...search.args, ...next });
-  if (!found || search.userSelected) return;
+  if (!found) return;
+  if (search.userSelected) {
+    if (search.waitingForFile) showSearchStatus();
+    return;
+  }
   const before = state.filteredItems[state.selectedIndex];
   if (before?.confirmed) return;
-  search.showFiles(found.files);
-  // Enter may already be on its way to the web search that was selected.
-  const kept = state.filteredItems.findIndex((item) => item.data === before?.data);
-  state.selectedIndex = Math.max(kept, 0);
-  renderResults();
+  search.showFiles(found);
+  // No deliberate selection above. A provisional web row must yield to
+  // the first file, even if the same web address still appears further down.
+  state.selectedIndex = search.defaultIndex;
+  renderResults({ empty: search.warning || undefined });
   const selected = state.filteredItems[state.selectedIndex];
   if (["file", "dir"].includes(selected?.type)) triggerPreview(selected);
-  if (found.complete === false) void loadRemainingFiles(search, found.stage);
+  if (found.complete === false) search.remaining = loadRemainingFiles(search, found.stage);
 }
 
 const pathOf = (item) => item?.data?.path ?? item?.data;
@@ -499,14 +532,17 @@ async function refreshFiles(search) {
   const before = state.filteredItems;
   const selected = before[start];
   if (selected?.confirmed) return;
-  search.showFiles(found.files, found.more);
+  search.showFiles(found);
   const now = state.filteredItems;
   const same = now.length === before.length &&
     now.every((item, i) => pathOf(item) === pathOf(before[i]));
-  const kept = now.findIndex((item) => pathOf(item) === pathOf(selected));
-  state.selectedIndex = Math.max(kept, 0);
+  const kept = !chosen && selected?.type === "web" ? -1 :
+    now.findIndex((item) => pathOf(item) === pathOf(selected));
+  state.selectedIndex = kept < 0 ? search.defaultIndex : kept;
   // An empty list may still say that the search goes on.
-  if (!same || !now.length) renderResults();
+  if (!same || !now.length || start !== state.selectedIndex) {
+    renderResults({ empty: search.warning || undefined });
+  }
   const next = now[state.selectedIndex];
   if (kept >= 0 && next?.data?.modified === selected?.data?.modified) return;
   hidePreview();
@@ -557,6 +593,15 @@ export async function prepareSelection(key) {
       search.navigation = search.runFiles();
     }
     if (search.navigation) await search.navigation;
+    const selected = state.filteredItems[state.selectedIndex];
+    if (key === "Enter" && search.remaining && !search.userSelected &&
+        (!selected || selected.type === "web" && !selected.address)) {
+      // Wait for the first local hit. A later explicit choice or a different
+      // query must not inherit this key, even if it also happens to be a file.
+      await search.remaining;
+      if (search.userSelected || activeSearch !== search || keys !== search.keys) return false;
+      if (state.filteredItems[state.selectedIndex]?.type === "web") return false;
+    }
     // Right after the first start the apps are not known yet. An Enter pressed
     // before there was a row to see means the app, not a search on the web.
     if (blind && search.includeApps && !state.appsLoaded && state.filteredItems[0]?.type !== "app") {
@@ -748,7 +793,13 @@ async function startSearch(search, deferFiles) {
   try {
     const apps = await invoke("search_apps", { query, limit: APP_LIMIT });
     if (activeSearch !== search) return;
-    state.filteredItems = apps.map(appResult);
+    // Only promote an indexed app. A binding cannot launch an arbitrary path.
+    const key = query.trim().normalize("NFKC").toLowerCase();
+    const aliases = state.settings.app_aliases;
+    const name = aliases && Object.hasOwn(aliases, key) && aliases[key].toLowerCase();
+    const pinned = name && state.appItems.find((app) => app.name.toLowerCase() === name);
+    const ordered = pinned ? [pinned, ...apps.filter((app) => app.path !== pinned.path)] : apps;
+    state.filteredItems = ordered.slice(0, APP_LIMIT).map(appResult);
   } catch (error) {
     if (activeSearch !== search) return;
     console.error("[FromZero] App search failed:", error);
@@ -919,7 +970,10 @@ function renderResults({ reveal = false, empty = "无搜索匹配项" } = {}) {
   lastRenderedSelectedIndex = state.selectedIndex;
   placeLens();
   const selectedEl = rows[state.selectedIndex];
-  if (!selectedEl) return;
+  if (!selectedEl) {
+    searchInput?.removeAttribute("aria-activedescendant");
+    return;
+  }
   if (reveal) selectedEl.scrollIntoView({ block: "nearest" });
   searchInput?.setAttribute("aria-activedescendant", selectedEl.id);
 }
@@ -989,6 +1043,7 @@ let problem = null;
 function showProblem(text) {
   if (!footerStatus) return;
   clearProblem();
+  showSearchStatus();
   problem = { text, covered: footerStatus.textContent };
   footerStatus.textContent = text;
   footerStatus.title = text;
