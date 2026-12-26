@@ -1334,6 +1334,14 @@ pub async fn search_files(
         let walk = {
             let state = app.state::<AppState>();
             let mut kept = state.walk.lock().unwrap_or_else(|e| e.into_inner());
+            // The user has just left: what is read now would be old the next time.
+            if token.cancelled() {
+                return Ok(FoundFiles {
+                    files: Vec::new(),
+                    complete: true,
+                    stage: Stage::Done,
+                });
+            }
             // One kind at a time: the other would read the same folders beside it.
             let (_, walk) = match kept.take() {
                 Some(walk) if walk.0 == is_inline => kept.insert(walk),
@@ -1368,7 +1376,10 @@ pub async fn search_files(
 /// launcher was away. Also gives the memory back.
 pub fn forget_files(app: &AppHandle) {
     let state = app.state::<AppState>();
-    *state.walk.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let mut kept = state.walk.lock().unwrap_or_else(|e| e.into_inner());
+    // A search that has not begun to read must not begin after this.
+    state.search_epoch.fetch_add(1, Ordering::Relaxed);
+    *kept = None;
 }
 
 /// Desktop, Documents, Downloads, Pictures, Music and Videos, where Windows has

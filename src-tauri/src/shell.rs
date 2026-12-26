@@ -529,6 +529,11 @@ pub fn sleep(window: isize) -> Result<()> {
     }
 }
 
+/// Held by tests that list system folders or make a GPU device: at the same time
+/// the two can wait for each other for ever (see `Gpu::create`).
+#[cfg(test)]
+pub static SYSTEM_FOLDERS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -573,6 +578,7 @@ mod tests {
 
     #[test]
     fn packaged_apps_have_names_ids_and_icons() {
+        let _alone = SYSTEM_FOLDERS.lock().unwrap_or_else(|e| e.into_inner());
         // Every desktop Windows has some, Settings at least.
         let started = std::time::Instant::now();
         let apps = packaged_apps().unwrap();
@@ -596,6 +602,7 @@ mod tests {
 
     #[test]
     fn shortcut_round_trip_and_icon() {
+        let _alone = SYSTEM_FOLDERS.lock().unwrap_or_else(|e| e.into_inner());
         use windows::core::HSTRING;
         use windows::Win32::UI::Shell::SHSetLocalizedName;
         let dir = std::env::temp_dir().join(format!("fz-shell-{}", std::process::id()));

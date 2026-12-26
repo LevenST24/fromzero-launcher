@@ -3,7 +3,7 @@
 // (ES module live bindings can't be reassigned from importers).
 
 // NOTE: Keep in sync with version in Cargo.toml, tauri.conf.json, and package.json
-export const APP_VERSION = "v0.5.0";
+export const APP_VERSION = "v0.5.1";
 
 export const state = {
   appItems: [],
