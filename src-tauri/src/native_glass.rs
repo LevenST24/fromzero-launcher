@@ -34,7 +34,7 @@
 //! Present (RivaTuner/Afterburner) do not paint themselves onto the launcher.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use serde::Deserialize;
@@ -2022,6 +2022,9 @@ struct Native {
     /// None only while lost GPU objects are being replaced (see `recover`).
     gpu: Mutex<Option<Gpu>>,
     session: Mutex<Option<Session>>,
+    /// Let the first activation finish before doing any WGC setup. Competing
+    /// for the graphics stack on that show can delay WebView2 input focus.
+    captured_once: AtomicBool,
     /// The capture item of the monitor last captured, kept for the next
     /// session (see `capture_item`).
     item: Mutex<Option<KeptItem>>,
@@ -2085,6 +2088,7 @@ fn init_inner(hwnd: HWND, params: GlassParams) -> windows::core::Result<()> {
         hwnd,
         gpu: Mutex::new(Some(gpu)),
         session: Mutex::new(None),
+        captured_once: AtomicBool::new(false),
         item: Mutex::new(None),
         params: Mutex::new(params),
         epoch: AtomicU64::new(1),
@@ -3655,7 +3659,7 @@ fn monitor_bounds(monitor: HMONITOR) -> ((i32, i32), (i32, i32)) {
 /// device loss, an expired item or a failed speculative allocation.
 pub fn prepare_capture() -> Option<Capture> {
     let n = NATIVE.get()?;
-    if !desktop::frame_can_be_hidden() || n.session.try_lock().ok()?.is_some() {
+    if !n.captured_once.load(Ordering::Relaxed) || n.session.try_lock().ok()?.is_some() {
         return None;
     }
     let monitor = unsafe { MonitorFromWindow(n.hwnd, MONITOR_DEFAULTTONEAREST) };
@@ -3717,6 +3721,7 @@ fn try_session(
     }))?;
     capture.token = Some(token);
     session.StartCapture()?;
+    n.captured_once.store(true, Ordering::Relaxed);
     Ok(Session {
         monitor,
         capture: Some(capture),
