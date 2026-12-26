@@ -86,7 +86,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1,
+    CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIDevice, IDXGIDevice3, IDXGIFactory1,
 };
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromWindow, DEVMODEW,
@@ -1316,6 +1316,44 @@ impl Buffers {
                 right: w as i32,
                 bottom: h as i32,
             })?;
+            let content = dcomp.CreateSurfaceFromHandle(*handle)?;
+            let lost = Owned::new(manager.GetLostEvent()?);
+            Ok(Buffers {
+                manager,
+                surface,
+                list: Vec::with_capacity(BUFFERS),
+                content: Some(content),
+                frame_stats,
+                sent: VecDeque::new(),
+                lost,
+                _handle: handle,
+            })
+        }
+    }
+
+    /// Reuse a returned buffer first. Grow up to the same high-refresh
+    /// limit only when DWM still owns every buffer we already have.
+    fn free(
+        &mut self,
+        device: &ID3D11Device,
+        w: u32,
+        h: u32,
+    ) -> windows::core::Result<Option<&(ID3D11RenderTargetView, IPresentationBuffer)>> {
+        if let Some(i) = self
+            .list
+            .iter()
+            .position(|(_, b)| unsafe { b.IsAvailable().is_ok_and(|free| free != 0) })
+        {
+            return Ok(self.list.get(i));
+        }
+        if unsafe { WaitForSingleObject(*self.lost, 0) } == WAIT_OBJECT_0 {
+            return Err(PRESENTATION_ERROR_LOST.into());
+        }
+        if self.list.len() == BUFFERS {
+            return Ok(None);
+        }
+        let fail = || windows::core::Error::from(windows::Win32::Foundation::E_FAIL);
+        unsafe {
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: w,
                 Height: h,
@@ -1332,43 +1370,17 @@ impl Buffers {
                 MiscFlags: (D3D11_RESOURCE_MISC_SHARED.0 | D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0)
                     as u32,
             };
-            let mut list = Vec::with_capacity(BUFFERS);
-            for _ in 0..BUFFERS {
-                let mut tex = None;
-                let mut rtv = None;
-                device.CreateTexture2D(&desc, None, Some(&mut tex))?;
-                let tex = tex.ok_or_else(fail)?;
-                device.CreateRenderTargetView(&tex, None, Some(&mut rtv))?;
-                list.push((rtv.ok_or_else(fail)?, manager.AddBufferFromResource(&tex)?));
-            }
-            let content = dcomp.CreateSurfaceFromHandle(*handle)?;
-            let lost = Owned::new(manager.GetLostEvent()?);
-            Ok(Buffers {
-                manager,
-                surface,
-                list,
-                content: Some(content),
-                frame_stats,
-                sent: VecDeque::new(),
-                lost,
-                _handle: handle,
-            })
+            let mut tex = None;
+            let mut rtv = None;
+            device.CreateTexture2D(&desc, None, Some(&mut tex))?;
+            let tex = tex.ok_or_else(fail)?;
+            device.CreateRenderTargetView(&tex, None, Some(&mut rtv))?;
+            self.list.push((
+                rtv.ok_or_else(fail)?,
+                self.manager.AddBufferFromResource(&tex)?,
+            ));
         }
-    }
-
-    /// A buffer that DWM is done with, if there is one. An error once the
-    /// manager is lost, since none is ever handed back then.
-    fn free(
-        &self,
-    ) -> windows::core::Result<Option<&(ID3D11RenderTargetView, IPresentationBuffer)>> {
-        let free = self
-            .list
-            .iter()
-            .find(|(_, b)| unsafe { b.IsAvailable() }.is_ok_and(|free| free != 0));
-        if free.is_none() && unsafe { WaitForSingleObject(*self.lost, 0) } == WAIT_OBJECT_0 {
-            return Err(PRESENTATION_ERROR_LOST.into());
-        }
-        Ok(free)
+        Ok(self.list.last())
     }
 
     /// Keep an update handed to DWM until it is told which refresh showed it.
@@ -1840,7 +1852,7 @@ struct Gpu {
     src: Option<SrcCopy>,
     spare: Option<SrcCopy>,
     /// The window's client rect (screen px) when `src` was copied.
-    src_window: Option<(i32, i32, u32, u32)>,
+    src_window: Option<ClientRect>,
     cmp_ps: ID3D11PixelShader,
     cmp_rt: Option<(u32, u32, ID3D11RenderTargetView)>,
     query: ID3D11Query,
@@ -1857,6 +1869,9 @@ struct Gpu {
     tone_ps: ID3D11PixelShader,
     tone: Target,
     tone_prev: Target,
+    /// PSTone reads only the current source pixels and this window rectangle.
+    /// Fading and motion prediction change the glass, not the measured tone.
+    tone_window: Option<ClientRect>,
     /// When the first frame of this capture was drawn: the captured layer
     /// (the rim's refraction, the tone, the glow) fades in from then on, over
     /// FADE_IN. The fade drawn last, and when the last draw was made.
@@ -2396,6 +2411,7 @@ impl Gpu {
             tone_ps,
             tone,
             tone_prev,
+            tone_window: None,
             first_drawn: None,
             drawn_fade: 0.0,
             last_draw: std::time::Instant::now(),
@@ -2569,7 +2585,9 @@ unsafe fn blob_bytes(blob: &ID3DBlob) -> Vec<u8> {
 // Rendering
 // =============================================
 
-fn client_rect_screen(hwnd: HWND) -> Option<(i32, i32, u32, u32)> {
+type ClientRect = (i32, i32, u32, u32);
+
+fn client_rect_screen(hwnd: HWND) -> Option<ClientRect> {
     let mut rc = RECT::default();
     let mut pt = POINT { x: 0, y: 0 };
     unsafe {
@@ -2606,15 +2624,14 @@ impl Gpu {
     fn ingest(
         &mut self,
         frame: &ID3D11Texture2D,
+        window: ClientRect,
         mon_origin: (i32, i32),
         time: i64,
         refresh: i64,
         dirty: bool,
     ) -> windows::core::Result<bool> {
         self.timing.refresh = refresh;
-        let Some((cx, cy, cw, ch)) = client_rect_screen(self.hwnd) else {
-            return Ok(false);
-        };
+        let (cx, cy, cw, ch) = window;
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { frame.GetDesc(&mut desc) };
         let (fw, fh) = (desc.Width as i32, desc.Height as i32);
@@ -2678,7 +2695,8 @@ impl Gpu {
         }
         unsafe { self.context.GenerateMips(&next.srv) };
         let prev = self.src.replace(next);
-        self.src_window = Some((cx, cy, cw, ch));
+        self.src_window = Some(window);
+        self.tone_window = None;
         // Predict only from two frames of the same place.
         let same_place = matches!((&prev, &self.src),
             (Some(p), Some(s)) if p.w == s.w && p.h == s.h && p.origin == s.origin);
@@ -2698,12 +2716,10 @@ impl Gpu {
     fn changes_near(
         &self,
         changed: Option<&[RECT]>,
+        win: ClientRect,
         mon_origin: (i32, i32),
         size: (i32, i32),
     ) -> bool {
-        let Some(win) = client_rect_screen(self.hwnd) else {
-            return true;
-        };
         if self.src.is_none() || Some(win) != self.src_window {
             return true;
         }
@@ -3066,11 +3082,13 @@ impl Gpu {
             self.layer_size = (w, h);
         }
         match self.layer.as_mut() {
-            Some(Layer::Buffers(b)) => Ok(b.free()?.map(|(rtv, buffer)| Canvas {
-                rtv: rtv.clone(),
-                at: POINT::default(),
-                buffer: Some(buffer.clone()),
-            })),
+            Some(Layer::Buffers(b)) => {
+                Ok(b.free(&self.device, w, h)?.map(|(rtv, buffer)| Canvas {
+                    rtv: rtv.clone(),
+                    at: POINT::default(),
+                    buffer: Some(buffer.clone()),
+                }))
+            }
             // The whole surface is redrawn every time. DComp hands out a
             // texture (possibly an atlas) and where our rectangle lies in it.
             Some(Layer::Surface(surface, known)) => {
@@ -3269,7 +3287,8 @@ impl Gpu {
             ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
             ctx.PSSetConstantBuffers(0, Some(&[Some(self.cbuf.clone())]));
             // Tone levels of what is behind: one pixel, a few hundred reads.
-            if srv.is_some() {
+            let window = (cx, cy, cw, ch);
+            if srv.is_some() && self.tone_window != Some(window) {
                 let one = D3D11_VIEWPORT {
                     TopLeftX: 0.0,
                     TopLeftY: 0.0,
@@ -3283,6 +3302,7 @@ impl Gpu {
                 ctx.PSSetShader(&self.tone_ps, None);
                 ctx.PSSetShaderResources(0, Some(&[srv.clone(), None]));
                 ctx.Draw(3, 0);
+                self.tone_window = Some(window);
             }
         }
         // Motion of what is behind, for a rim drawn ahead (about 0.15 ms of GPU
@@ -3371,6 +3391,11 @@ impl Gpu {
     /// stale desktop, and keep its tone levels for the next one (what is
     /// behind is often the same again). The glass is redrawn without them.
     fn clear_capture(&mut self, p: &GlassParams) {
+        // Both the native window and the page report a blur. The first
+        // clear already replaced the desktop with the untextured glass.
+        if self.src.is_none() && self.first_drawn.is_none() && self.owed == 0 {
+            return;
+        }
         if self.src.is_some() && self.first_drawn.is_some() {
             if let (Ok(to), Ok(from)) = (unsafe { self.tone_prev.rtv.GetResource() }, unsafe {
                 self.tone.rtv.GetResource()
@@ -3576,6 +3601,36 @@ fn open_session(
     }
 }
 
+/// At tray boot, resolve only the monitor handle Windows needs for the
+/// first summon. No frame pool or capture session exists until focus.
+pub fn prepare_monitor() {
+    let Some(n) = NATIVE.get() else { return };
+    if !desktop::frame_can_be_hidden() {
+        return;
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let monitor = unsafe { MonitorFromWindow(n.hwnd, MONITOR_DEFAULTTONEAREST) };
+        let (_, size) = monitor_bounds(monitor);
+        let _ = capture_item(n, monitor, size);
+    });
+}
+
+fn monitor_bounds(monitor: HMONITOR) -> ((i32, i32), (i32, i32)) {
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        let _ = GetMonitorInfoW(monitor, &mut mi);
+    }
+    let mon_origin = (mi.rcMonitor.left, mi.rcMonitor.top);
+    let mon_size = (
+        mi.rcMonitor.right - mi.rcMonitor.left,
+        mi.rcMonitor.bottom - mi.rcMonitor.top,
+    );
+    (mon_origin, mon_size)
+}
+
 fn try_session(
     n: &'static Native,
     device: &IDirect3DDevice,
@@ -3593,18 +3648,7 @@ fn try_session(
         });
     }
 
-    let mut mi = MONITORINFO {
-        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    unsafe {
-        let _ = GetMonitorInfoW(monitor, &mut mi);
-    }
-    let mon_origin = (mi.rcMonitor.left, mi.rcMonitor.top);
-    let mon_size = (
-        mi.rcMonitor.right - mi.rcMonitor.left,
-        mi.rcMonitor.bottom - mi.rcMonitor.top,
-    );
+    let (mon_origin, mon_size) = monitor_bounds(monitor);
     let refresh = refresh_period(monitor);
 
     let (item, size) = capture_item(n, monitor, mon_size)?;
@@ -3788,14 +3832,19 @@ fn show_frame(
     };
     // A stop that ran while we waited for the lock wins; a frame that
     // changes nothing the glass shows is skipped.
+    let Some(window) = client_rect_screen(gpu.hwnd) else {
+        release();
+        return Ok(());
+    };
     if n.epoch.load(Ordering::Acquire) != epoch
-        || !gpu.changes_near(changed, frame.origin, frame.size)
+        || !gpu.changes_near(changed, window, frame.origin, frame.size)
     {
         release();
         return Ok(());
     }
     let changed = gpu.ingest(
         frame.picture,
+        window,
         frame.origin,
         frame.time,
         frame.refresh,
@@ -3892,6 +3941,35 @@ fn close_session(s: Session) {
     let _ = s.session.Close();
     let _ = s.pool.Close();
     drop(s.item);
+}
+
+/// The launcher has been hidden for a while. Keep the layer on screen
+/// and its shaders, but release returned buffers and capture-only scratch
+/// textures. A concurrent start or draw always takes priority over trimming.
+pub fn trim() {
+    let Some(n) = NATIVE.get() else { return };
+    let Ok(session) = n.session.try_lock() else {
+        return;
+    };
+    if session.is_some() {
+        return;
+    }
+    let Ok(mut guard) = n.gpu.try_lock() else {
+        return;
+    };
+    let Some(gpu) = guard.as_mut() else { return };
+    if gpu.src.is_some() || gpu.owed > 0 {
+        return;
+    }
+    if let Some(Layer::Buffers(b)) = gpu.layer.as_mut() {
+        b.list
+            .retain(|(_, buffer)| !unsafe { buffer.IsAvailable() }.is_ok_and(|free| free != 0));
+    }
+    gpu.cmp_rt = None;
+    gpu.motion.gate = None;
+    if let Ok(device) = gpu.device.cast::<IDXGIDevice3>() {
+        unsafe { device.Trim() };
+    }
 }
 
 /// Stop capturing (window hidden or unfocused). The captured pixels are

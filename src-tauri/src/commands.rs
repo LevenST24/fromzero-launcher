@@ -94,42 +94,22 @@ pub struct LastScan {
     libraries: Instant,
 }
 
-/// (Re)start the background capture for the main window using its current
-/// geometry. `capture::start` is idempotent, so this doubles as a restart.
+/// The pre-warm and the page use the same blocking pool and focus checks.
+/// Take the epoch before queueing, so a hide invalidates even a queued start.
+fn start_capture(
+    window: tauri::WebviewWindow,
+) -> tauri::async_runtime::JoinHandle<Result<(), String>> {
+    let epoch = crate::capture::lifecycle_epoch();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::capture::start_for_epoch(epoch, &window).map(|_| ())
+    })
+}
+
 async fn restart_capture_for_window(app_handle: &AppHandle) -> Result<(), String> {
     let window = app_handle
         .get_webview_window("main")
         .ok_or("Main window not found")?;
-    let pos = window.outer_position().map_err(|e| e.to_string())?;
-    let size = window.outer_size().map_err(|e| e.to_string())?;
-    let scale = window.scale_factor().unwrap_or(1.0);
-    let pad_phys = (40.0 * scale).round() as u32; // 40 CSS px padding
-    #[cfg(target_os = "windows")]
-    crate::shared_frame::ensure_for_window(
-        &window,
-        size.width + 2 * pad_phys,
-        size.height + 2 * pad_phys,
-    );
-    let window_for_capture = window.clone();
-    let capture_epoch = crate::capture::lifecycle_epoch();
-    tokio::task::spawn_blocking(move || {
-        if !window_for_capture.is_visible().unwrap_or(false)
-            || !window_for_capture.is_focused().unwrap_or(false)
-        {
-            return Err("安全限制: 窗口不可见时无法启动后台捕获。".to_string());
-        }
-        crate::capture::start_for_epoch(
-            capture_epoch,
-            pos.x,
-            pos.y,
-            size.width,
-            size.height,
-            pad_phys,
-        )
-        .map(|_| ())
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    start_capture(window).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -685,35 +665,7 @@ pub fn show_and_focus_window(window: &tauri::WebviewWindow) {
     // Pre-warm the background capture in parallel with the window fade-in and
     // webview focus event: WGC session creation costs hundreds of ms, and the
     // frontend's own start_bg_capture will hit the already-live session.
-    if let (Ok(pos), Ok(size)) = (window.outer_position(), window.outer_size()) {
-        let scale = window.scale_factor().unwrap_or(1.0);
-        let pad_phys = (40.0 * scale).round() as u32;
-        #[cfg(target_os = "windows")]
-        crate::shared_frame::ensure_for_window(
-            window,
-            size.width + 2 * pad_phys,
-            size.height + 2 * pad_phys,
-        );
-        let window_for_capture = window.clone();
-        let capture_epoch = crate::capture::lifecycle_epoch();
-        std::thread::spawn(move || {
-            if !window_for_capture.is_visible().unwrap_or(false)
-                || !window_for_capture.is_focused().unwrap_or(false)
-            {
-                return;
-            }
-            if let Err(e) = crate::capture::start_for_epoch(
-                capture_epoch,
-                pos.x,
-                pos.y,
-                size.width,
-                size.height,
-                pad_phys,
-            ) {
-                eprintln!("[FromZero] Capture pre-warm failed: {}", e);
-            }
-        });
-    }
+    drop(start_capture(window.clone()));
 }
 
 /// Hides the launcher once another window has taken its place in front. The page
@@ -1563,13 +1515,6 @@ fn is_known_app(state: &AppState, path_clean: &str) -> bool {
 
 #[tauri::command]
 pub async fn start_bg_capture(app: AppHandle) -> Result<(), String> {
-    let window = app
-        .get_webview_window("main")
-        .ok_or("Main window not found")?;
-    let is_visible = window.is_visible().map_err(|e| e.to_string())?;
-    if !is_visible {
-        return Err("安全限制: 窗口不可见时无法启动后台捕获。".to_string());
-    }
     restart_capture_for_window(&app).await
 }
 
