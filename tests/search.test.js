@@ -245,6 +245,32 @@ test("the web search can also go to ChatGPT", async (t) => {
   );
 });
 
+test("Ctrl+Enter asks ChatGPT and Alt+Enter Bing, also when an app is found", async (t) => {
+  const { page, input, calls } = await launcher(t);
+  const chatgpt = "https://chatgpt.com/?hints=search&q=";
+  const bing = "https://www.bing.com/search?q=";
+  const last = async () => (await calls("open_search")).at(-1)?.url;
+  await input.press("Control+Enter"); // Nothing typed, nothing to ask.
+  assert.equal(await last(), undefined);
+  await input.fill("wx");
+  assert.match(await page.locator("#footer-hints").textContent(), /Ctrl\+EnterChatGPT/);
+  await input.press("Control+Enter");
+  assert.equal(await last(), chatgpt + "wx");
+  assert.equal(await input.inputValue(), "");
+  // It does not wait for the files, and a prefix is not part of the question.
+  for (const [typed, key, url] of [
+    ["天气 & more", "Alt+Enter", bing + encodeURIComponent("天气 & more")],
+    ["g 天气", "Control+Enter", chatgpt + encodeURIComponent("天气")],
+    ["f 天气", "Alt+Enter", bing + encodeURIComponent("天气")],
+    ["best film", "Control+Enter", chatgpt + "best%20film"],
+  ]) {
+    await input.fill(typed);
+    await input.press(key);
+    assert.equal(await last(), url);
+  }
+  assert.deepEqual(await calls("launch_app"), []);
+});
+
 test("the address of a router or a local server opens, without https", async (t) => {
   const { page, input, titles, calls, resolve } = await launcher(t);
   const typed = async (query) => {

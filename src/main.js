@@ -21,6 +21,7 @@ import {
   handleSearch,
   cancelSearch,
   prepareSelection,
+  searchWeb,
   refreshAppSearch,
   resumeSearch,
   suspendSearch,
@@ -318,6 +319,11 @@ async function handleGlobalKeys(e) {
       e.preventDefault();
       return;
     }
+  }
+  if (e.key === "Enter" && e.ctrlKey !== e.altKey && !e.shiftKey && !e.metaKey) {
+    e.preventDefault();
+    if (!e.repeat) await searchWeb(e.ctrlKey ? "Ctrl+Enter" : "Alt+Enter");
+    return;
   }
   if (["ArrowDown", "ArrowUp", "Enter"].includes(e.key)) {
     e.preventDefault();

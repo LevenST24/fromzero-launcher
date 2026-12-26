@@ -85,7 +85,7 @@ Windows 上的启动器：按 <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Space</kbd> �
 | `gpt 关键词` | ChatGPT，不登录也能用 |
 | `gh 关键词` | GitHub |
 
-找到的东西不多时，最后两行可以直接去必应搜，或者问 ChatGPT。输入 `github.com` 这样的网址，回车就打开。
+不用记前缀也行：直接打字，按 <kbd>Ctrl</kbd>+<kbd>Enter</kbd> 问 ChatGPT，按 <kbd>Alt</kbd>+<kbd>Enter</kbd> 去必应搜，本机有没有找到东西都可以。找到的东西不多时，最后两行也能去必应和 ChatGPT。输入 `github.com` 这样的网址，回车就打开。
 
 ### 锁屏、睡眠、关机
 
@@ -99,6 +99,8 @@ Windows 上的启动器：按 <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Space</kbd> �
 | <kbd>↑</kbd> <kbd>↓</kbd> | 选择 |
 | <kbd>Enter</kbd> 或双击 | 打开 |
 | <kbd>Shift</kbd>+<kbd>Enter</kbd> | 打开所在的文件夹。应用商店的应用没有，会直接打开 |
+| <kbd>Ctrl</kbd>+<kbd>Enter</kbd> | 用打的字问 ChatGPT |
+| <kbd>Alt</kbd>+<kbd>Enter</kbd> | 用打的字在必应搜索 |
 | <kbd>Backspace</kbd> | 浏览文件夹时回到上一级 |
 | <kbd>Ctrl</kbd>+<kbd>,</kbd> | 设置 |
 | <kbd>Esc</kbd> | 收起 |
