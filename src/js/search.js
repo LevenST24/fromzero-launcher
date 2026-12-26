@@ -170,13 +170,13 @@ export function handleHomeKey(key) {
 // === Footer key hints ===
 const HINTS = {
   home: [["f", "搜文件"], ["C:\\", "浏览目录"], [">", "系统命令"], ["Esc", "隐藏"]],
-  app: [["↑↓", "选择"], ["Enter", "打开"], ["Shift+Enter", "所在文件夹"]],
-  store: [["↑↓", "选择"], ["Enter", "打开"], ["Esc", "隐藏"]],
-  file: [["↑↓", "选择"], ["Enter", "打开"], ["Shift+Enter", "所在文件夹"]],
+  app: [["Enter", "打开"], ["Shift+Enter", "所在文件夹"], ["Ctrl+Enter", "ChatGPT"]],
+  store: [["↑↓", "选择"], ["Enter", "打开"], ["Ctrl+Enter", "ChatGPT"]],
+  file: [["Enter", "打开"], ["Shift+Enter", "所在文件夹"], ["Ctrl+Enter", "ChatGPT"]],
   dir: [["↑↓", "选择"], ["Enter", "进入"], ["Shift+Enter", "所在文件夹"]],
   up: [["↑↓", "选择"], ["Enter", "返回"], ["Shift+Enter", "打开此文件夹"]],
   folder: [["Enter", "打开"], ["Esc", "隐藏"]],
-  web: [["↑↓", "选择"], ["Enter", "搜索"], ["Esc", "隐藏"]],
+  web: [["Enter", "搜索"], ["Alt+Enter", "必应"], ["Ctrl+Enter", "ChatGPT"]],
   address: [["↑↓", "选择"], ["Enter", "打开"], ["Esc", "隐藏"]],
   sys: [["↑↓", "选择"], ["Enter", "执行"], ["Esc", "隐藏"]],
   empty: [["Esc", "隐藏"]],
@@ -347,22 +347,37 @@ const LINK = /https?:\/\/[^\s<>"“”‘’，。；：、！？（）【】《
 
 // ChatGPT answers this address right away, also without an account.
 const FALLBACK_ENGINES = [
-  ["必应", "https://www.bing.com/search?q="],
-  [" ChatGPT ", "https://chatgpt.com/?hints=search&q="],
+  ["必应", "https://www.bing.com/search?q=", "Alt+Enter"],
+  [" ChatGPT ", "https://chatgpt.com/?hints=search&q=", "Ctrl+Enter"],
 ];
+
+/** Ctrl+Enter asks ChatGPT and Alt+Enter Bing, whatever the list shows. A
+ *  prefix in front ("b 天气", "f 报告") is not part of the question. */
+export function searchWeb(key) {
+  const text = searchInput?.value.trim();
+  if (!text) return;
+  const prefixed = text.match(/^([a-zA-Z]+)\s+(.+)$/);
+  const prefix = prefixed?.[1].toLowerCase();
+  const known = ["f", "find"].includes(prefix) || (prefix && state.settings.web_engines?.[prefix]);
+  const address = FALLBACK_ENGINES.find((engine) => engine[2] === key)[1];
+  return executeItemAction({
+    type: "web",
+    data: address + encodeURIComponent(known ? prefixed[2] : text),
+  });
+}
 
 function appendFallback(query) {
   if (state.filteredItems.length >= APP_LIMIT) return;
   const address = query.trim();
   if (DOMAIN.test(address) || LOCAL.test(address)) state.filteredItems.push(webPage(address));
-  for (const [name, address] of FALLBACK_ENGINES) {
+  for (const [name, address, key] of FALLBACK_ENGINES) {
     const url = address + encodeURIComponent(query);
     state.filteredItems.push({
       type: "web",
       title: `在${name}搜索“${query}”`,
       subtitle: url,
       icon: iconRef("web"),
-      badge: "搜索",
+      badge: key,
       data: url,
     });
   }
