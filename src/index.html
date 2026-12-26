@@ -82,6 +82,7 @@
 
                 <!-- 底部状态指示栏 -->
                 <footer class="footer">
+                    <div id="search-status" role="status" hidden></div>
                     <div id="footer-status" role="status" aria-live="polite">
                         v0.5.1 · 正在加载…
                     </div>
@@ -134,6 +135,14 @@
                             <div class="settings-group settings-row" title="D:\、E:\ 等非系统盘上的绿色软件和游戏会自动识别。程序装在其他位置时才需要填。">
                                 <label class="settings-label" for="custom-dirs-input">额外的应用目录</label>
                                 <input type="text" class="settings-input" id="custom-dirs-input" placeholder="一般不用填，多个目录用 ; 分隔" spellcheck="false" />
+                            </div>
+                            <div class="settings-group settings-row" title="输入关键词和列表里的完整应用名。多个用分号分隔，例如 ps=Adobe Photoshop 2025；pw=PowerShell 7。">
+                                <label class="settings-label" for="app-aliases">应用关键词</label>
+                                <input type="text" class="settings-input" id="app-aliases" placeholder="例如 ps=Adobe Photoshop 2025" spellcheck="false" />
+                            </div>
+                            <div class="settings-group settings-row" title="关闭后普通搜索只列出本地结果。网址、搜索前缀、Ctrl+Enter 和 Alt+Enter 仍可使用。">
+                                <label class="settings-label" for="web-fallback">显示网页搜索建议</label>
+                                <label class="switch"><input type="checkbox" id="web-fallback" aria-label="显示网页搜索建议" /><span class="slider"></span></label>
                             </div>
                             <div class="settings-group settings-row" title="先输入前缀和空格，再输入要搜的内容，例如 “b 天气”。">
                                 <span class="settings-label">网页搜索前缀</span>
