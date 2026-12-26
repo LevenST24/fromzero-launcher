@@ -1123,12 +1123,15 @@ test("files from deeper folders join the list until the user chooses", async (t)
   assert.deepEqual(await titles(), ["report.txt", "old report.txt", ...webSearch("report")]);
   assert.equal(await input.getAttribute("aria-activedescendant"), "result-option-0");
 
-  // The web search that Enter was going to open stays selected.
+  // No key or click chose the web. The first local result takes its place.
   await search("budget", []);
   await page.waitForFunction(() => pending.length === 1);
   await resolve({ files: [file("budget.txt")], complete: true });
   await page.locator(".result-title", { hasText: "budget.txt" }).waitFor();
-  assert.equal(await input.getAttribute("aria-activedescendant"), "result-option-1");
+  assert.equal(await input.getAttribute("aria-activedescendant"), "result-option-0");
+  await input.press("Enter");
+  assert.equal((await calls("open_file")).at(-1).path, "C:\\budget.txt");
+  assert.deepEqual(await calls("open_search"), []);
 
   await search("notes", [file("a notes.txt"), file("b notes.txt")]);
   await input.press("ArrowDown");
@@ -1136,6 +1139,74 @@ test("files from deeper folders join the list until the user chooses", async (t)
   await resolve({ files: [file("notes.txt")], complete: true });
   await page.clock.runFor(100);
   assert.deepEqual((await titles()).slice(0, 2), ["a notes.txt", "b notes.txt"]);
+});
+
+test("a queued Enter waits for the first local hit, never a provisional web row", async (t) => {
+  const { page, input, calls, resolve } = await launcher(t);
+  await input.fill("季度预算");
+  await input.press("Enter");
+  await resolve({ files: [], complete: false, stage: "nothing" });
+  await page.waitForFunction(() => pending.length === 1);
+  assert.deepEqual(await calls("open_search"), []);
+  await resolve({ files: [file("季度预算.xlsx")], complete: false, stage: "early" });
+  assert.equal((await calls("open_file")).at(-1).path, "C:\\季度预算.xlsx");
+  assert.deepEqual(await calls("open_search"), []);
+});
+
+test("an explicit web choice can still win while the disk is busy", async (t) => {
+  const { page, input, calls, resolve } = await launcher(t);
+  await input.fill("budget");
+  await page.clock.runFor(180);
+  await resolve({ files: [], complete: false, stage: "nothing" });
+  await page.waitForFunction(() => pending.length === 1);
+  await input.press("ArrowDown");
+  await resolve([file("budget.txt")]);
+  await input.press("Enter");
+  assert.equal((await calls("open_search")).at(-1).url, "https://chatgpt.com/?hints=search&q=budget");
+  assert.deepEqual(await calls("open_file"), []);
+});
+
+test("a search cut short is final but does not hand Enter to the web", async (t) => {
+  const { page, input, calls, resolve } = await launcher(t);
+  await input.fill("budget");
+  await input.press("Enter");
+  await resolve({ files: [], complete: true, stage: "limited" });
+  await page.clock.runFor(200);
+  assert.deepEqual(await calls("open_search"), []);
+  assert.equal((await calls("search_files")).length, 1);
+  assert.match(await page.locator(".footer").innerText(), /未搜完/);
+  await input.press("ArrowDown");
+  await input.press("Enter");
+  assert.equal((await calls("open_search")).at(-1).url, "https://www.bing.com/search?q=budget");
+});
+
+test("a failed follow-up search cannot turn a pending Enter into a browser request", async (t) => {
+  const { page, input, calls, resolve } = await launcher(t);
+  await input.fill("budget");
+  await input.press("Enter");
+  await page.evaluate(() => { window.failures = { search_files: "offline" }; });
+  await resolve({ files: [], complete: false, stage: "nothing" });
+  await page.locator("#search-status", { hasText: "文件搜索失败" }).waitFor();
+  assert.equal(await input.getAttribute("aria-activedescendant"), null);
+  assert.deepEqual(await calls("open_search"), []);
+});
+
+test("file limits are visible without adding a selectable row", async (t) => {
+  const { page, input, titles, resolve } = await launcher(t);
+  const files = Array.from({ length: 30 }, (_, i) => file("report" + i + ".txt"));
+  for (const [query, count] of [["report", 15], ["f report", 20]]) {
+    await input.fill(query);
+    await page.clock.runFor(180);
+    await resolve(files);
+    assert.equal((await titles()).length, count);
+    assert.match(await page.locator(".footer").innerText(), new RegExp("前 " + count + " 项"));
+  }
+  await input.fill("f absent");
+  await page.clock.runFor(180);
+  await resolve({ files: [], complete: true, stage: "limited" });
+  assert.match(await page.locator(".results-empty").innerText(), /未搜完/);
+  await input.fill("");
+  assert.match(await page.locator(".footer").innerText(), /共 \d+ 个应用/);
 });
 
 test("no row moves under the mouse once it is on the first one", async (t) => {
@@ -1846,6 +1917,72 @@ test("extra folders can be pasted as Explorer copies them", async (t) => {
     await page.locator("#settings-save").click();
     assert.deepEqual((await calls("update_settings")).at(-1).settings.custom_app_dirs, folders);
   }
+});
+
+test("keywords promote a known app and do not duplicate a match or open an arbitrary path", async (t) => {
+  const { page, input, titles, calls, resolve } = await launcher(t);
+  await page.evaluate(() => listeners["apps-updated"]({ payload: [
+    { name: "Adobe Photoshop 2025", path: "ps.lnk", target: "Photoshop.exe" },
+    { name: "微信助手", path: "微信助手.lnk", target: "助手.exe" },
+  ] }));
+  await page.locator("#settings-toggle").click();
+  const aliases = page.locator("#app-aliases");
+  await aliases.fill("ps=Photoshop; ＰＳ=PowerShell");
+  await page.locator("#settings-save").click();
+  assert.equal((await calls("update_settings")).length, 0);
+  assert.match(await page.locator("#settings-error").innerText(), /重复/);
+  await aliases.fill("PS＝Adobe Photoshop 2025； wx=微信助手; bad=C:\\other.exe");
+  await page.locator("#settings-save").click();
+  assert.equal((await calls("update_settings"))[0].settings.app_aliases.ps, "Adobe Photoshop 2025");
+  await input.fill("wx");
+  await page.clock.runFor(180);
+  await resolve([]);
+  assert.deepEqual(await titles(), ["微信助手", "微信", ...webSearch("wx")]);
+  await input.fill("bad");
+  await page.clock.runFor(180);
+  await resolve([]);
+  assert.deepEqual(await titles(), webSearch("bad"));
+  await input.fill("ｐｓ");
+  await input.press("Enter");
+  assert.deepEqual((await calls("launch_app")).map((c) => c.path), ["ps.lnk"]);
+});
+
+test("web suggestions can be disabled without disabling explicit searches or URLs", async (t) => {
+  const { page, input, titles, calls, resolve } = await launcher(t);
+  await page.locator("#settings-toggle").click();
+  assert.equal(await page.locator("#web-fallback").isChecked(), true);
+  await page.locator("#web-fallback + .slider").click();
+  await page.locator("#settings-save").click();
+  assert.equal((await calls("update_settings"))[0].settings.web_fallback, false);
+  await input.fill("budget");
+  await input.press("Enter");
+  await resolve([]);
+  assert.deepEqual(await calls("open_search"), []);
+  assert.deepEqual(await titles(), []);
+  await input.fill("github.com");
+  await page.clock.runFor(180);
+  await resolve([]);
+  assert.deepEqual(await titles(), ["打开 github.com"]);
+  await input.fill("budget");
+  await input.press("Alt+Enter");
+  assert.equal((await calls("open_search")).at(-1).url, "https://www.bing.com/search?q=budget");
+  await page.locator("#settings-toggle").click();
+  assert.equal(await page.locator("#web-fallback").isChecked(), false);
+  await page.locator("#settings-reset").click();
+  assert.equal(await page.locator("#web-fallback").isChecked(), true);
+});
+
+test("a pending Enter cannot cross a query change during the deeper scan", async (t) => {
+  const { page, input, calls, resolve } = await launcher(t);
+  await input.fill("budget");
+  await input.press("Enter");
+  await resolve({ files: [], complete: false, stage: "nothing" });
+  await page.waitForFunction(() => pending.length === 1);
+  await input.fill("wx");
+  await resolve([file("budget.txt")]);
+  assert.deepEqual(await calls("open_search"), []);
+  assert.deepEqual(await calls("open_file"), []);
+  assert.deepEqual(await calls("launch_app"), []);
 });
 
 test("Tab never leaves the settings for the launcher behind them", async (t) => {

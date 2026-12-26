@@ -22,7 +22,7 @@ import {
   panelLayout,
 } from "./dom.js";
 import { state, APP_VERSION } from "./state.js";
-import { getEngineName } from "./search.js";
+import { getEngineName, cancelSearch } from "./search.js";
 import {
   glassSettings,
   DEFAULT_GLASS_SETTINGS,
@@ -195,6 +195,22 @@ function switchTab(tab) {
   });
 }
 
+const webFallback = document.getElementById("web-fallback");
+const appAliases = document.getElementById("app-aliases");
+
+function readAliases() {
+  const aliases = Object.create(null);
+  for (const pair of appAliases.value.split(/[;；]/)) {
+    if (!pair.trim()) continue;
+    const match = pair.trim().match(/^([^\s=＝]+)\s*[=＝]\s*(.+)$/);
+    if (!match) throw new Error("请按“关键词=完整应用名”填写，多个用分号分隔");
+    const keyword = match[1].normalize("NFKC").toLowerCase();
+    if (aliases[keyword]) throw new Error("应用关键词重复：" + keyword);
+    aliases[keyword] = match[2];
+  }
+  return aliases;
+}
+
 function customDirsInput() {
   return document.getElementById("custom-dirs-input");
 }
@@ -250,6 +266,9 @@ export function openSettings() {
   if (shortcutDisplay) shortcutDisplay.textContent = shownKeys(currentShortcut);
   if (autostartToggle)
     autostartToggle.checked = state.settings.autostart || false;
+  webFallback.checked = state.settings.web_fallback !== false;
+  appAliases.value = Object.entries(state.settings.app_aliases || {})
+    .map(([key, name]) => key + "=" + name).join("; ");
   fillCustomDirsInput();
   fillEngineList();
   showSettingsError("");
@@ -308,6 +327,8 @@ function resetPage() {
     showTheme("dark");
     applyTheme("dark");
     if (autostartToggle) autostartToggle.checked = false;
+    webFallback.checked = true;
+    appAliases.value = "";
     return;
   }
   const config = readSlidersState();
@@ -325,6 +346,15 @@ async function saveSettingsConfig() {
   nextSettings.shortcut = currentShortcut;
   if (autostartToggle) nextSettings.autostart = autostartToggle.checked;
   nextSettings.custom_app_dirs = parseCustomDirsInput();
+  nextSettings.web_fallback = webFallback.checked;
+  try {
+    nextSettings.app_aliases = readAliases();
+  } catch (error) {
+    switchTab("general");
+    showSettingsError(error.message);
+    appAliases.focus();
+    return;
+  }
 
   const nextGlassSettings = readSlidersState();
   nextSettings.glass_settings = Object.fromEntries(
@@ -339,6 +369,11 @@ async function saveSettingsConfig() {
       settings: nextSettings,
       oldSettings: state.settings,
     });
+    // Rebuild an open query on the next focus with the new preferences.
+    if ((state.settings.web_fallback !== false) !== nextSettings.web_fallback ||
+        JSON.stringify(state.settings.app_aliases || {}) !== JSON.stringify(nextSettings.app_aliases)) {
+      cancelSearch();
+    }
     // Success: commit to global state
     state.settings = { ...nextSettings, ...saved };
     Object.assign(glassSettings, nextGlassSettings);

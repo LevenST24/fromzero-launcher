@@ -916,6 +916,11 @@ body {
     white-space: nowrap;
 }
 
+#search-status:not([hidden]) + #footer-status {
+    display: none;
+}
+
+#search-status,
 #footer-status {
     min-width: 0;
     overflow: hidden;
@@ -1519,6 +1524,16 @@ input:checked + .slider:before {
 
 .launcher-container.liquid-glass-active .modal-overlay :is(button, input, select) {
     text-shadow: none;
+}
+
+/* Paths distinguish otherwise identical matches. Keep their contrast
+   close to the title, especially on the highlighted glass row. */
+.launcher-container.liquid-glass-active .result-subtitle {
+    color: var(--text-secondary);
+}
+
+.launcher-container.liquid-glass-active .selected .result-subtitle {
+    color: var(--text-primary);
 }
 
 /* The smallest text there is, over what may be the brightest part. */

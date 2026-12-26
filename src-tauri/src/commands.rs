@@ -1353,7 +1353,7 @@ pub async fn search_files(
             .collect();
         Ok(FoundFiles {
             files,
-            complete: stage == Stage::Done,
+            complete: matches!(stage, Stage::Done | Stage::Limited),
             stage,
         })
     })
