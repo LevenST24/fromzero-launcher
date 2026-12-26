@@ -106,7 +106,10 @@ use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemIntero
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
+mod backdrop;
 mod desktop;
+
+pub use backdrop::summoned;
 
 /// Told by what its screen capture lacks (`desktop`).
 pub fn is_windows_10() -> bool {
@@ -3805,6 +3808,7 @@ fn show_frame(
     if changed? {
         gpu.draw(&params)?;
         schedule(n, gpu);
+        backdrop::drawn(n, gpu);
     }
     Ok(())
 }
