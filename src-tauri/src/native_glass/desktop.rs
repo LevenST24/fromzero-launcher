@@ -97,6 +97,14 @@ impl Screen {
     }
 }
 
+// DuplicateOutput can succeed yet deliver only timeouts or pointer updates.
+// After the first desktop picture, even hours of silence are normal.
+const FIRST_PICTURE: Duration = Duration::from_millis(250);
+
+fn waiting_too_long(started: Option<Instant>, now: Instant) -> bool {
+    started.is_some_and(|since| now.duration_since(since) >= FIRST_PICTURE)
+}
+
 impl Feed {
     fn over(&self) -> bool {
         self.n.epoch.load(Ordering::Acquire) != self.epoch
@@ -130,9 +138,14 @@ impl Feed {
         // What is on the screen already may only come with its next change:
         // our own layer brings one.
         redraw();
+        let mut waiting = Some(Instant::now());
         let mut rects = Vec::new();
         let mut round = Instant::now();
         while !self.over() {
+            if waiting_too_long(waiting, Instant::now()) {
+                // Return to run() for GDI and a later retry, with no frame held.
+                return Err(DXGI_ERROR_WAIT_TIMEOUT.into());
+            }
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut picture = None;
             // Never wait in there: nothing can be drawn meanwhile, since it
@@ -148,6 +161,7 @@ impl Feed {
             // Zero: only the mouse pointer moved.
             let picture = picture.filter(|_| info.LastPresentTime != 0);
             let shown = picture.map_or(Ok(()), |picture| {
+                waiting = None;
                 let known = unsafe { changed_parts(&duplication, &info, &mut rects) }.is_ok();
                 self.show(
                     &picture.cast()?,
@@ -415,6 +429,14 @@ mod tests {
         CreateWindowExW, DestroyWindow, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
         WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
     };
+
+    #[test]
+    fn only_the_first_desktop_picture_has_a_deadline() {
+        let start = Instant::now();
+        assert!(!waiting_too_long(Some(start), start));
+        assert!(waiting_too_long(Some(start), start + FIRST_PICTURE));
+        assert!(!waiting_too_long(None, start + Duration::from_secs(3600)));
+    }
 
     struct TestWindow(HWND);
 
