@@ -845,7 +845,7 @@ const W = s => s.replace(/\//g, '\\');
 const HOME = 'C:\\Users\\Leven\\';
 // path, size, modified, pinyin, preview body
 const fileDefs = [
-  ['C:/Users/Leven/Documents/年度报告_2025.docx','312 KB','12月20日','niandubaogao','2025 年度报告\n\n一、全年概况\n全年完成课程设计 3 项，参与开源项目 2 个，发布 FromZero Launcher 0.4.0。\n\n二、主要成果\n1. 启动器搜索改为应用先出，按键到出结果约 3.5 ms\n2. 液态玻璃改为原生渲染，玻璃面零延迟\n3. 后台隐藏后内存降到 26 MB\n\n三、明年计划\n继续优化文件搜索和预览。'],
+  ['C:/Users/Leven/Documents/年度报告_2025.docx','312 KB','12月20日','niandubaogao','2025 年度报告\n\n一、全年概况\n全年完成课程设计 3 项，参与开源项目 2 个，发布 FromZero Launcher 0.5.0。\n\n二、主要成果\n1. 启动器搜索改为应用先出，按键到出结果约 3.5 ms\n2. 液态玻璃改为原生渲染，玻璃面零延迟\n3. 后台隐藏后内存降到 26 MB\n\n三、明年计划\n继续优化文件搜索和预览。'],
   ['C:/Users/Leven/Documents/实验报告.docx','186 KB','12月2日','shiyanbaogao','实验报告\n\n一、实验目的\n掌握单链表的建立、插入和删除操作，比较顺序表与链表在不同操作下的时间开销。\n\n二、实验环境\nWindows 11，Visual Studio Code，Rust 1.80\n\n三、实验内容\n1. 用尾插法建立含 10 万个结点的链表\n2. 分别在表头、表中和表尾插入 1000 次\n3. 记录每种情况的平均耗时'],
   ['C:/Users/Leven/Documents/读书笔记.md','6 KB','11月20日','dushubiji','# 读书笔记\n\n## 《代码大全》\n- 先把名字起好，代码就清楚了一半\n- 函数只做一件事\n\n## 《人月神话》\n- 往延期的项目里加人，只会更晚'],
   ['C:/Users/Leven/Downloads/报告_2025_终稿.pdf','2.4 MB','12月18日','baogao zhonggao'],
@@ -889,7 +889,7 @@ files.forEach(f => dirOf(f.p.slice(0, f.p.lastIndexOf('\\') + 1)).kids.push(f));
 dirs.forEach(d => d.kids.sort((a, b) => (b.dir ? 1 : 0) - (a.dir ? 1 : 0) || a.n.localeCompare(b.n, 'zh')));
 const upOf = p => { const parts = p.split('\\'); return parts.length > 2 ? parts.slice(0, -2).join('\\') + '\\' : null; };
 
-const engines = {g:'Google', b:'Bing', bi:'Bing', gpt:'ChatGPT', gh:'GitHub'};
+const engines = {g:'Google', b:'必应', bi:'必应', gpt:'ChatGPT', gh:'GitHub'};
 const sysCmds = [
   {k:'lock', n:'锁定屏幕', w:['锁屏','锁定','lock'], d:'锁定当前的 Windows 会话'},
   {k:'sleep', n:'睡眠', w:['睡眠','休眠','sleep'], d:'使计算机进入低功耗睡眠状态'},
@@ -997,7 +997,7 @@ function search(raw){
       const fh2 = [...v].length >= 2 ? userFiles().filter(f => tokensHit(f.hay, toks)).slice(0, 12).map(fileItem) : [];
       const sh = sysCmds.filter(c => c.w.some(w => w === lo || (lo.length > 1 && w.startsWith(lo)))).map(sysItem);
       items = [...hit, ...sh, ...fh2];
-      if (!items.length) items = ['Bing', 'ChatGPT'].map(e => ({t:'web', title:`在 ${e} 搜索“${v}”`, sub:'用默认浏览器打开', badge:'网页', icon:tileIc('web'), data:v}));
+      if (!items.length) items = ['必应', ' ChatGPT '].map(e => ({t:'web', title:`在${e}搜索“${v}”`, sub:'用默认浏览器打开', badge:'网页', icon:tileIc('web'), data:v}));
     }
   }
   if(items.length&&items[0].t!=='none')sel=(items[0].badge==='返回'&&items.length>1)?1:0;
