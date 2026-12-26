@@ -262,7 +262,11 @@ impl Target {
     }
 }
 
-pub fn start_for_epoch(expected_epoch: u64, window: &tauri::WebviewWindow) -> Result<bool, String> {
+pub fn start_for_epoch(
+    expected_epoch: u64,
+    window: &tauri::WebviewWindow,
+    #[cfg(target_os = "windows")] prepared: Option<crate::native_glass::Capture>,
+) -> Result<bool, String> {
     // Tauri may need the UI thread for these queries. Never wait for it
     // under the lifecycle lock: a blur on that thread takes the same lock.
     let target = Target::for_window(window)?;
@@ -279,7 +283,7 @@ pub fn start_for_epoch(expected_epoch: u64, window: &tauri::WebviewWindow) -> Re
     let (win_x, win_y, win_w, win_h, pad_phys) = match target {
         #[cfg(target_os = "windows")]
         Target::Native => {
-            crate::native_glass::start()?;
+            crate::native_glass::start(prepared)?;
             return Ok(true);
         }
         Target::WebGl { pos, size, pad } => (pos.x, pos.y, size.width, size.height, pad),

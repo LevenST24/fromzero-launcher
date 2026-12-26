@@ -98,10 +98,26 @@ pub struct LastScan {
 /// Take the epoch before queueing, so a hide invalidates even a queued start.
 fn start_capture(
     window: tauri::WebviewWindow,
+    shown: Option<std::sync::mpsc::Receiver<()>>,
 ) -> tauri::async_runtime::JoinHandle<Result<(), String>> {
     let epoch = crate::capture::lifecycle_epoch();
     tauri::async_runtime::spawn_blocking(move || {
-        crate::capture::start_for_epoch(epoch, &window).map(|_| ())
+        #[cfg(target_os = "windows")]
+        let prepared = shown
+            .as_ref()
+            .and_then(|_| crate::native_glass::prepare_capture());
+        // Preparing a pool can finish before show() even starts. Wait on
+        // the worker only, and abandon it if the summon did not finish.
+        if shown.is_some_and(|signal| signal.recv().is_err()) {
+            return Ok(());
+        }
+        crate::capture::start_for_epoch(
+            epoch,
+            &window,
+            #[cfg(target_os = "windows")]
+            prepared,
+        )
+        .map(|_| ())
     })
 }
 
@@ -109,7 +125,9 @@ async fn restart_capture_for_window(app_handle: &AppHandle) -> Result<(), String
     let window = app_handle
         .get_webview_window("main")
         .ok_or("Main window not found")?;
-    start_capture(window).await.map_err(|e| e.to_string())?
+    start_capture(window, None)
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -656,6 +674,10 @@ pub fn show_and_focus_window(window: &tauri::WebviewWindow) {
             crate::native_glass::summoned(window);
         }
     }
+    // Overlap WGC object creation with activation. Never wait for the
+    // graphics device or the worker on the UI thread.
+    let (shown, signal) = std::sync::mpsc::channel();
+    drop(start_capture(window.clone(), Some(signal)));
     let _ = window.show();
     let _ = window.set_focus();
     refresh_on_summon(window.app_handle());
@@ -665,10 +687,7 @@ pub fn show_and_focus_window(window: &tauri::WebviewWindow) {
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd) };
     }
 
-    // Pre-warm the background capture in parallel with the window fade-in and
-    // webview focus event: WGC session creation costs hundreds of ms, and the
-    // frontend's own start_bg_capture will hit the already-live session.
-    drop(start_capture(window.clone()));
+    let _ = shown.send(());
 }
 
 /// Hides the launcher once another window has taken its place in front. The page

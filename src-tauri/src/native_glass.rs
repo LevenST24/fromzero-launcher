@@ -1987,11 +1987,26 @@ struct Session {
     capture: Option<Capture>,
 }
 
-struct Capture {
+/// The pool and session may be made while Windows brings the launcher to
+/// the front. No handler or live capture until the focus and epoch checks.
+pub(crate) struct Capture {
     item: GraphicsCaptureItem,
+    device: IDirect3DDevice,
+    size: SizeInt32,
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
-    token: i64,
+    token: Option<i64>,
+    dirty: bool,
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        if let Some(token) = self.token {
+            let _ = self.pool.RemoveFrameArrived(token);
+        }
+        let _ = self.session.Close();
+        let _ = self.pool.Close();
+    }
 }
 
 struct KeptItem {
@@ -3471,7 +3486,7 @@ pub fn set_params(params: GlassParams) {
 // =============================================
 
 /// Start feeding the rim with live pixels. Idempotent.
-pub fn start() -> Result<(), String> {
+pub fn start(prepared: Option<Capture>) -> Result<(), String> {
     let Some(n) = NATIVE.get() else {
         return Err("native glass not initialised".into());
     };
@@ -3493,7 +3508,7 @@ pub fn start() -> Result<(), String> {
         n.epoch.fetch_add(1, Ordering::AcqRel);
     }
     let epoch = n.epoch.load(Ordering::Acquire);
-    let session = open_session(n, &device, monitor, epoch)
+    let session = open_session(n, &device, monitor, epoch, prepared)
         .map_err(|e| format!("capture start failed: {e}"))?;
     *slot = Some(session);
     Ok(())
@@ -3578,7 +3593,7 @@ fn recover(n: &'static Native) {
         let mut slot = lock(&n.session);
         // Not if the window was hidden meanwhile (a stop bumps the epoch).
         if slot.is_none() && n.epoch.load(Ordering::Acquire) == epoch {
-            match open_session(n, &device, monitor, epoch) {
+            match open_session(n, &device, monitor, epoch, None) {
                 Ok(s) => *slot = Some(s),
                 Err(e) => eprintln!("[FromZero] Native glass capture restart failed: {e}"),
             }
@@ -3593,12 +3608,13 @@ fn open_session(
     device: &IDirect3DDevice,
     monitor: HMONITOR,
     epoch: u64,
+    prepared: Option<Capture>,
 ) -> windows::core::Result<Session> {
     let kept = lock(&n.item).is_some();
-    match try_session(n, device, monitor, epoch) {
+    match try_session(n, device, monitor, epoch, prepared) {
         Err(_) if kept => {
             *lock(&n.item) = None;
-            try_session(n, device, monitor, epoch)
+            try_session(n, device, monitor, epoch, None)
         }
         opened => opened,
     }
@@ -3634,11 +3650,30 @@ fn monitor_bounds(monitor: HMONITOR) -> ((i32, i32), (i32, i32)) {
     (mon_origin, mon_size)
 }
 
+/// Called on the pre-warm worker, in parallel with showing the window.
+/// Only use an already-known monitor. The normal start handles a new screen,
+/// device loss, an expired item or a failed speculative allocation.
+pub fn prepare_capture() -> Option<Capture> {
+    let n = NATIVE.get()?;
+    if !desktop::frame_can_be_hidden() || n.session.try_lock().ok()?.is_some() {
+        return None;
+    }
+    let monitor = unsafe { MonitorFromWindow(n.hwnd, MONITOR_DEFAULTTONEAREST) };
+    let (item, size) = {
+        let kept = n.item.try_lock().ok()?;
+        let k = kept.as_ref().filter(|k| k.monitor == monitor)?;
+        (k.item.clone(), k.size)
+    };
+    let device = n.gpu.try_lock().ok()?.as_ref()?.winrt_device.clone();
+    capture_objects(&device, &item, size).ok()
+}
+
 fn try_session(
     n: &'static Native,
     device: &IDirect3DDevice,
     monitor: HMONITOR,
     epoch: u64,
+    prepared: Option<Capture>,
 ) -> windows::core::Result<Session> {
     if !desktop::frame_can_be_hidden() {
         let Some(own) = lock(&n.gpu).as_ref().map(|g| g.device.clone()) else {
@@ -3655,19 +3690,14 @@ fn try_session(
     let refresh = refresh_period(monitor);
 
     let (item, size) = capture_item(n, monitor, mon_size)?;
-    let (pool, session) = capture_objects(device, &item, size)?;
+    let mut capture = match prepared {
+        Some(c) if c.item == item && c.device == *device && c.size == size => c,
+        _ => capture_objects(device, &item, size)?,
+    };
+    let session = &capture.session;
+    let pool = &capture.pool;
 
-    let _ = session.SetIsCursorCaptureEnabled(false);
-    let _ = session.SetIsBorderRequired(false);
-    // Do not throttle: deliver every composed frame (240 Hz panels included).
-    let _ = session.SetMinUpdateInterval(TimeSpan { Duration: 10_000 });
-    // With each frame, the parts of the screen that changed: a frame that
-    // changes nothing near the window (another window's animation, a clock)
-    // then costs no copy and no comparison. Windows 11 24H2 and later.
-    let dirty = session
-        .SetDirtyRegionMode(GraphicsCaptureDirtyRegionMode::ReportOnly)
-        .is_ok();
-
+    let dirty = capture.dirty;
     let last_size = Mutex::new(size);
     let token = pool.FrameArrived(&TypedEventHandler::<
         Direct3D11CaptureFramePool,
@@ -3685,15 +3715,11 @@ fn try_session(
         }
         Ok(())
     }))?;
+    capture.token = Some(token);
     session.StartCapture()?;
     Ok(Session {
         monitor,
-        capture: Some(Capture {
-            item,
-            pool,
-            session,
-            token,
-        }),
+        capture: Some(capture),
     })
 }
 
@@ -3729,16 +3755,36 @@ fn capture_objects(
     device: &IDirect3DDevice,
     item: &GraphicsCaptureItem,
     size: SizeInt32,
-) -> windows::core::Result<(Direct3D11CaptureFramePool, GraphicsCaptureSession)> {
+) -> windows::core::Result<Capture> {
     let pool =
         Direct3D11CaptureFramePool::CreateFreeThreaded(device, CAPTURE_FORMAT, POOL_BUFFERS, size)?;
-    match pool.CreateCaptureSession(item) {
-        Ok(session) => Ok((pool, session)),
+    let session = match pool.CreateCaptureSession(item) {
+        Ok(session) => session,
         Err(e) => {
             let _ = pool.Close();
-            Err(e)
+            return Err(e);
         }
-    }
+    };
+    let _ = session.SetIsCursorCaptureEnabled(false);
+    let _ = session.SetIsBorderRequired(false);
+    // Do not throttle: deliver every composed frame (240 Hz panels included).
+    let _ = session.SetMinUpdateInterval(TimeSpan { Duration: 10_000 });
+    // With each frame, the parts of the screen that changed: a frame that
+    // changes nothing near the window (another window's animation, a clock)
+    // then costs no copy and no comparison. Windows 11 24H2 and later.
+    let dirty = session
+        .SetDirtyRegionMode(GraphicsCaptureDirtyRegionMode::ReportOnly)
+        .is_ok();
+
+    Ok(Capture {
+        item: item.clone(),
+        device: device.clone(),
+        size,
+        pool,
+        session,
+        token: None,
+        dirty,
+    })
 }
 
 fn on_frame(
@@ -3937,14 +3983,8 @@ fn refresh_period(monitor: HMONITOR) -> i64 {
 }
 
 fn close_session(s: Session) {
-    // Without one, the feeding thread stops with the epoch.
-    let Some(s) = s.capture else {
-        return;
-    };
-    let _ = s.pool.RemoveFrameArrived(s.token);
-    let _ = s.session.Close();
-    let _ = s.pool.Close();
-    drop(s.item);
+    // On Windows 10 the feeding thread stops with the epoch instead.
+    drop(s.capture);
 }
 
 /// Stop capturing (window hidden or unfocused). The captured pixels are
