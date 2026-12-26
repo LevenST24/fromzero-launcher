@@ -1166,16 +1166,16 @@ test("an explicit web choice can still win while the disk is busy", async (t) =>
   assert.deepEqual(await calls("open_file"), []);
 });
 
-test("a search cut short is final but does not hand Enter to the web", async (t) => {
+test("a search cut short says so, and Enter still opens the web search", async (t) => {
   const { page, input, calls, resolve } = await launcher(t);
   await input.fill("budget");
-  await input.press("Enter");
+  await page.clock.runFor(180);
+  await resolve({ files: [], complete: false, stage: "nothing" });
+  await page.waitForFunction(() => pending.length === 1);
   await resolve({ files: [], complete: true, stage: "limited" });
-  await page.clock.runFor(200);
+  await page.locator("#search-status", { hasText: "部分目录未搜完" }).waitFor();
+  assert.equal(await input.getAttribute("aria-activedescendant"), "result-option-0");
   assert.deepEqual(await calls("open_search"), []);
-  assert.equal((await calls("search_files")).length, 1);
-  assert.match(await page.locator(".footer").innerText(), /未搜完/);
-  await input.press("ArrowDown");
   await input.press("Enter");
   assert.equal((await calls("open_search")).at(-1).url, "https://www.bing.com/search?q=budget");
 });
