@@ -415,7 +415,10 @@ pub fn run() {
                     "[FromZero] Booted silently via autostart. Window remains hidden in tray."
                 );
                 #[cfg(target_os = "windows")]
-                idle::rest(&window);
+                {
+                    native_glass::prepare_monitor();
+                    idle::rest(&window);
+                }
             }
 
             eprintln!("[FromZero] ✓ Setup complete");
