@@ -388,6 +388,98 @@ fn part_years(text: &str) -> String {
     parted
 }
 
+/// For a single word like "baogao", match directly against the spellings.
+/// This is the same prefix search as typed_from, but without building Units,
+/// strings and a new vector for each character in hundreds of thousands of names.
+struct LatinWord {
+    positions: [u64; 26],
+    end: u64,
+}
+
+impl LatinWord {
+    fn new(text: &str) -> Option<Self> {
+        if !(2..64).contains(&text.len()) || !text.bytes().all(|c| c.is_ascii_lowercase()) {
+            return None;
+        }
+        let mut positions = [0; 26];
+        for (i, c) in text.bytes().enumerate() {
+            positions[(c - b'a') as usize] |= 1 << i;
+        }
+        Some(Self {
+            positions,
+            end: 1 << text.len(),
+        })
+    }
+
+    // Bit n means n letters have matched. Any nonempty prefix of a spelling
+    // can be used, so both "bg" and "baog" fit 报告.
+    fn advance(&self, mut matched: u64, spelling: &str) -> u64 {
+        let mut next = 0;
+        for c in spelling.bytes() {
+            if !c.is_ascii_lowercase() {
+                break;
+            }
+            matched = (matched & self.positions[(c - b'a') as usize]) << 1;
+            if matched == 0 {
+                break;
+            }
+            next |= matched;
+        }
+        next
+    }
+
+    // Word boundaries involving accented letters and other scripts are
+    // handled by the general tokenizer, including inside mixed names.
+    fn supports(name: &str) -> bool {
+        name.chars()
+            .all(|c| c.is_ascii() || !c.is_alphanumeric() || c.to_pinyin().is_some())
+    }
+
+    fn rank(&self, mut name: &str) -> Option<u8> {
+        // Keep matches from the beginning separate, for their better rank.
+        let (mut prefix, mut anywhere) = (1, 0);
+        let mut found = false;
+        while let Some(c) = name.chars().next() {
+            let (mut head, mut any) = (0, 0);
+            let mut accept = |spelling: &str| {
+                if prefix != 0 {
+                    head |= self.advance(prefix, spelling);
+                }
+                any |= self.advance(anywhere | 1, spelling);
+            };
+            if c.is_ascii_lowercase() {
+                let len = name.bytes().take_while(u8::is_ascii_lowercase).count();
+                accept(&name[..len]);
+                name = &name[len..];
+            } else {
+                name = &name[c.len_utf8()..];
+                if !c.is_alphanumeric() {
+                    continue;
+                }
+                for reading in c.to_pinyin_multi().into_iter().flatten() {
+                    let plain = reading.plain();
+                    if plain.is_ascii() {
+                        accept(plain);
+                    } else {
+                        let typed = typed_pinyin(reading);
+                        accept(&typed);
+                        accept(&typed.replace("ve", "ue"));
+                    }
+                }
+            }
+            if head & self.end != 0 {
+                return Some(5);
+            }
+            found |= any & self.end != 0;
+            if found && head == 0 {
+                return Some(6);
+            }
+            (prefix, anywhere) = (head, any);
+        }
+        found.then_some(6)
+    }
+}
+
 /// What the user typed to find a file.
 pub struct FileQuery {
     text: String,
@@ -398,6 +490,7 @@ pub struct FileQuery {
     joined: bool,
     /// To match the pinyin of Chinese names, if some of it can be pinyin.
     letters: Option<Query>,
+    latin_word: Option<LatinWord>,
 }
 
 impl FileQuery {
@@ -413,6 +506,7 @@ impl FileQuery {
             // Two letters would fit too much.
             joined: text.chars().count() > 2 && text.chars().all(char::is_alphanumeric),
             letters: (latin >= 2 || latin == 1 && chinese).then(|| Query::new(&parted)),
+            latin_word: LatinWord::new(&text),
             text,
         }
     }
@@ -465,6 +559,13 @@ impl FileQuery {
         let letters = self.letters.as_ref()?;
         if !stem.chars().any(|c| c.to_pinyin().is_some()) {
             return None;
+        }
+        if let Some(word) = self
+            .latin_word
+            .as_ref()
+            .filter(|_| LatinWord::supports(stem))
+        {
+            return word.rank(stem);
         }
         let is_type = |word: &[char]| extension.starts_with(&String::from_iter(word));
         if !(letters.words.iter()).all(|word| may_be_typed(word, stem) || is_type(word)) {
@@ -542,6 +643,15 @@ mod tests {
             if below(8) == 0 {
                 word.push('u');
             }
+            // The optimized file matcher must also preserve which matches
+            // begin at the first unit, including polyphonic characters.
+            if word.len() >= 2 && word.iter().all(char::is_ascii_lowercase) {
+                let text = word.iter().collect::<String>();
+                let mut query = FileQuery::new(&text);
+                let optimized = query.rank(&name, false);
+                query.latin_word = None;
+                assert_eq!(optimized, query.rank(&name, false), "{word:?} {name}");
+            }
             if !word.is_empty() && typed(&units, &[word.clone()], usize::MAX).is_some() {
                 fitting += 1;
                 assert!(may_be_typed(&word, &name), "{word:?} {name}");
@@ -617,6 +727,67 @@ mod tests {
         assert_eq!(score("ongnv", "公主与龙女"), 20);
         // The usual reading still works, and wins.
         assert!(score("yinle", "QQ音乐") > score("yinyue", "QQ音乐"));
+    }
+
+    #[test]
+    fn single_word_file_search_agrees_with_the_general_matcher() {
+        let names = [
+            "年度报告_2025.docx",
+            "报告.xlsx",
+            "ABC报告",
+            "旅行为略",
+            "战略版",
+            "女儿",
+            "音乐",
+            "我爱重庆",
+            "中-国银行",
+            "QQ音乐",
+            "报告２号",
+            "a乐b",
+            "计划-第2章",
+            "打ち合わせ_旅行",
+            "微略女孩",
+            "实验报表.docx",
+        ];
+        for text in [
+            "baogao",
+            "bg",
+            "bga",
+            "bgao",
+            "baog",
+            "abcbaogao",
+            "qyy",
+            "qqyy",
+            "lv",
+            "lu",
+            "lue",
+            "lve",
+            "zhanlue",
+            "nv",
+            "yinyue",
+            "chongq",
+            "xing",
+            "yh",
+            "yinhan",
+            "ayb",
+            "报告bg",
+            "ｂａｏｇａｏ",
+            "jianli pdf",
+        ] {
+            let fast = FileQuery::new(text);
+            let mut general = FileQuery::new(text);
+            general.latin_word = None;
+            for name in names {
+                assert_eq!(
+                    fast.rank(name, false),
+                    general.rank(name, false),
+                    "{text} {name}"
+                );
+            }
+        }
+        assert!(LatinWord::new(&"a".repeat(64)).is_none());
+        let word = LatinWord::new(&"a".repeat(63)).unwrap();
+        assert_eq!(word.rank(&"啊".repeat(63)), Some(5));
     }
 
     #[test]

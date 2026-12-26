@@ -4,7 +4,7 @@
 
 use crate::commands::{clean_path_str, is_folder, is_link, visible_entry, IGNORED_DIRS};
 use crate::matching::FileQuery;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BinaryHeap, HashSet, VecDeque};
 use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -71,17 +71,21 @@ pub enum Stage {
     Near,
     /// Everything has been read.
     Done,
+    /// No more results will follow, but the scan ran out of time or space.
+    Limited,
 }
 
 #[derive(Clone, Copy, Default)]
 struct Progress {
     near_done: bool,
     done: bool,
+    limited: bool,
 }
 
 impl Progress {
     fn stage(self, found: bool) -> Stage {
         match (self.done, found) {
+            (true, _) if self.limited => Stage::Limited,
             (true, _) => Stage::Done,
             (false, false) => Stage::Nothing,
             (false, true) if self.near_done => Stage::Near,
@@ -140,7 +144,8 @@ impl Shared {
         self.read.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn walk(&self, roots: Vec<PathBuf>, time: Duration) {
+    /// True if the budget left part of a directory or a queued folder unread.
+    fn walk(&self, roots: Vec<PathBuf>, time: Duration) -> bool {
         let started = Instant::now();
         let mut count = 0;
         // Many people have moved Documents or Downloads to another drive, which
@@ -161,12 +166,15 @@ impl Shared {
             }
         }
         while let Some((path, depth)) = queue.pop_front() {
-            if self.stop.load(Ordering::Relaxed) || count >= MOST_NEAR_ENTRIES {
-                break;
+            if self.stop.load(Ordering::Relaxed) {
+                return false;
+            }
+            if count >= MOST_NEAR_ENTRIES {
+                return true;
             }
             if depth > NEAR {
                 if started.elapsed() > time || count >= MOST_ENTRIES {
-                    break;
+                    return true;
                 }
                 if !self.read().progress.near_done {
                     self.read().progress.near_done = true;
@@ -177,9 +185,14 @@ impl Shared {
                 continue;
             };
             let mut entries = Vec::new();
-            for entry in dir.flatten().take(MOST_NEAR_ENTRIES - count) {
+            let mut limited = false;
+            for entry in dir.flatten() {
                 if self.stop.load(Ordering::Relaxed) {
-                    return;
+                    return false;
+                }
+                if count + entries.len() == MOST_NEAR_ENTRIES {
+                    limited = true;
+                    break;
                 }
                 let Some((name, metadata)) = visible_entry(&entry) else {
                     continue;
@@ -212,7 +225,11 @@ impl Shared {
                 entries,
             }));
             self.more.notify_all();
+            if limited {
+                return true;
+            }
         }
+        false
     }
 }
 
@@ -231,11 +248,12 @@ impl Walk {
         let shared = Arc::new(Shared::default());
         let walker = Arc::clone(&shared);
         std::thread::spawn(move || {
-            walker.walk(roots, time);
+            let limited = walker.walk(roots, time);
             let mut read = walker.read();
             read.progress = Progress {
                 near_done: true,
                 done: true,
+                limited,
             };
             walker.more.notify_all();
         });
@@ -260,7 +278,7 @@ impl Walk {
         let enough = |progress: Progress, found: bool| {
             let stage = progress.stage(found);
             let patience = match stage {
-                Stage::Done => return true,
+                Stage::Done | Stage::Limited => return true,
                 // The first file to turn up may not be the best.
                 Stage::Near if after == Some(Stage::Nothing) => PATIENCE,
                 Stage::Near => Duration::ZERO,
@@ -275,7 +293,9 @@ impl Walk {
         // are the place in the folders read so far.
         use std::cmp::Reverse;
         type Hit = (u8, bool, Reverse<Option<SystemTime>>, String, usize, usize);
-        let mut hits: Vec<Hit> = Vec::new();
+        // A broad query may match every name in a warm walk. Only keep the
+        // best rows, even while scanning a single very large folder.
+        let mut hits: BinaryHeap<Hit> = BinaryHeap::new();
         let mut folders: Vec<Arc<Folder>> = Vec::new();
         let reached = loop {
             let seen = folders.len();
@@ -295,10 +315,10 @@ impl Walk {
                 read.progress
             };
             for (at, folder) in folders.iter().enumerate().skip(seen) {
-                if cancelled() {
-                    return (Vec::new(), Stage::Done);
-                }
                 for i in 0..=folder.entries.len() {
+                    if i % 256 == 0 && cancelled() {
+                        return (Vec::new(), Stage::Done);
+                    }
                     let Some(entry) = folder.entry(i) else {
                         continue;
                     };
@@ -312,32 +332,36 @@ impl Walk {
                     }
                     if let Some(rank) = rank {
                         let changed = Reverse(entry.facts.modified);
-                        hits.push((rank, !is_dir, changed, entry.name.to_lowercase(), at, i));
+                        let hit = (rank, !is_dir, changed, entry.name.to_lowercase(), at, i);
+                        if hits.len() < most {
+                            hits.push(hit);
+                        } else if let Some(mut worst) = hits.peek_mut() {
+                            if hit < *worst {
+                                *worst = hit;
+                            }
+                        }
                     }
                 }
-            }
-            // Keep only what can still be shown.
-            if hits.len() > 50 * most || progress.done {
-                hits.sort_unstable();
-                hits.truncate(most);
             }
             if cancelled() || enough(progress, !hits.is_empty()) {
                 break progress.stage(!hits.is_empty());
             }
         };
-        hits.sort_unstable();
-        let found = hits.into_iter().take(most).filter_map(|(.., at, i)| {
-            let folder = &folders[at];
-            let entry = folder.entry(i)?;
-            Some(Found {
-                name: entry.name.to_string(),
-                path: match folder.entries.get(i) {
-                    Some(_) => folder.path.join(&*entry.name),
-                    None => folder.path.clone(),
-                },
-                facts: entry.facts,
-            })
-        });
+        let found = hits
+            .into_sorted_vec()
+            .into_iter()
+            .filter_map(|(.., at, i)| {
+                let folder = &folders[at];
+                let entry = folder.entry(i)?;
+                Some(Found {
+                    name: entry.name.to_string(),
+                    path: match folder.entries.get(i) {
+                        Some(_) => folder.path.join(&*entry.name),
+                        None => folder.path.clone(),
+                    },
+                    facts: entry.facts,
+                })
+            });
         (found.collect(), reached)
     }
 }
@@ -389,6 +413,19 @@ mod tests {
         let (found, stage) = walk.search(query, 30, WHOLE, || false);
         assert_eq!(stage, Stage::Done);
         found.into_iter().map(|file| file.name).collect()
+    }
+
+    #[test]
+    fn the_budget_can_end_a_walk_before_the_last_folder() {
+        let tree = Tree::new("budget", &["a/b/c/d/needle.txt", "near.txt"]);
+        let walk = Walk::start(vec![tree.0.clone()], Duration::ZERO);
+        let (found, stage) = walk.search("needle", 30, WHOLE, || false);
+        assert!(found.is_empty());
+        assert_eq!(stage, Stage::Limited);
+        let (found, stage) = walk.search("near", 30, WHOLE, || false);
+        assert_eq!(stage, Stage::Limited);
+        assert_eq!(found[0].name, "near.txt");
+        assert_eq!(names(&tree.walk(), "needle"), ["needle.txt"]);
     }
 
     #[test]
