@@ -235,18 +235,40 @@ fn stop_session() {
     crate::shared_frame::clear();
 }
 
-/// Start graphics capture on the primary monitor.
-/// Coordinates are physical screen pixels.
-/// Reuses a live session (only updating the crop) when the FPS is unchanged —
-/// WGC session creation costs hundreds of ms and dominates summon latency.
-pub fn start_for_epoch(
-    expected_epoch: u64,
-    win_x: i32,
-    win_y: i32,
-    win_w: u32,
-    win_h: u32,
-    pad_phys: u32,
-) -> Result<bool, String> {
+/// The native renderer reads its own bounds. Only the WebGL fallback
+/// needs a CPU crop and space in the page's shared frame buffer.
+enum Target {
+    #[cfg(target_os = "windows")]
+    Native,
+    WebGl {
+        pos: tauri::PhysicalPosition<i32>,
+        size: tauri::PhysicalSize<u32>,
+        pad: u32,
+    },
+}
+
+impl Target {
+    fn for_window(window: &tauri::WebviewWindow) -> Result<Self, String> {
+        #[cfg(target_os = "windows")]
+        if crate::native_glass::is_ready() {
+            return Ok(Self::Native);
+        }
+        let pos = window.outer_position().map_err(|e| e.to_string())?;
+        let size = window.outer_size().map_err(|e| e.to_string())?;
+        let pad = (40.0 * window.scale_factor().unwrap_or(1.0)).round() as u32;
+        #[cfg(target_os = "windows")]
+        crate::shared_frame::ensure_for_window(window, size.width + 2 * pad, size.height + 2 * pad);
+        Ok(Self::WebGl { pos, size, pad })
+    }
+}
+
+pub fn start_for_epoch(expected_epoch: u64, window: &tauri::WebviewWindow) -> Result<bool, String> {
+    // Tauri may need the UI thread for these queries. Never wait for it
+    // under the lifecycle lock: a blur on that thread takes the same lock.
+    let target = Target::for_window(window)?;
+    if !window.is_visible().unwrap_or(false) || !window.is_focused().unwrap_or(false) {
+        return Err("安全限制: 窗口不可见时无法启动后台捕获。".to_string());
+    }
     let _lifecycle_guard = LIFECYCLE_LOCK
         .lock()
         .map_err(|_| "capture lifecycle mutex poisoned".to_string())?;
@@ -254,13 +276,14 @@ pub fn start_for_epoch(
         return Ok(false);
     }
 
-    // The native glass layer draws the rim itself, straight from its own
-    // capture session; the CPU frame path below is only for the WebGL fallback.
-    #[cfg(target_os = "windows")]
-    if crate::native_glass::is_ready() {
-        crate::native_glass::start()?;
-        return Ok(true);
-    }
+    let (win_x, win_y, win_w, win_h, pad_phys) = match target {
+        #[cfg(target_os = "windows")]
+        Target::Native => {
+            crate::native_glass::start()?;
+            return Ok(true);
+        }
+        Target::WebGl { pos, size, pad } => (pos.x, pos.y, size.width, size.height, pad),
+    };
 
     let monitor = Monitor::primary().map_err(|e| e.to_string())?;
     let mon_w = monitor.width().map_err(|e| e.to_string())?;
