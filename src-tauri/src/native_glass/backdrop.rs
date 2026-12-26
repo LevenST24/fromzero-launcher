@@ -8,9 +8,10 @@
 use super::*;
 use tauri::Emitter;
 use windows::Win32::Graphics::Direct3D11::{
-    ID3D11Resource, D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
-    D3D11_USAGE_STAGING,
+    ID3D11Resource, D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_FLAG_DO_NOT_WAIT,
+    D3D11_MAP_READ, D3D11_USAGE_STAGING,
 };
+use windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING;
 
 /// Sent to the page, with an `Answer`.
 const EVENT: &str = "glass-backdrop";
@@ -40,22 +41,49 @@ pub fn summoned(window: &tauri::WebviewWindow) {
     *lock(&ASKED) = Some((std::time::Instant::now(), window.clone()));
 }
 
-/// The first new frame since the summon has been drawn: the answer from its
-/// levels, and the window it is for. The caller sends it (`send`) once it has
-/// let go of the GPU objects.
-pub(super) fn answer(gpu: &Gpu) -> Option<(tauri::WebviewWindow, bool)> {
-    let (at, window) = lock(&ASKED).take()?;
-    if at.elapsed() > IN_TIME {
-        return None;
+/// The glass was drawn with a new frame: the first one since the summon gives
+/// the answer. The GPU can take long to get to it (woken a moment ago, or busy
+/// with a game), so a thread waits for it, not the one that draws.
+pub(super) fn drawn(n: &'static Native, gpu: &Gpu) {
+    // A draw that was put off left the levels of the last summon.
+    if gpu.first_drawn.is_none() {
+        return;
     }
-    let levels = gpu.tone_levels()?;
-    let mut last = lock(&DARK);
-    let dark = is_dark(levels, *last);
-    *last = Some(dark);
-    Some((window, dark))
+    let Some((at, window)) = lock(&ASKED).take() else {
+        return;
+    };
+    if at.elapsed() > IN_TIME {
+        return;
+    }
+    let Some(copy) = gpu.copy_levels() else {
+        return;
+    };
+    std::thread::spawn(move || {
+        while at.elapsed() < IN_TIME {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            let read = match lock(&n.gpu).as_ref() {
+                Some(gpu) => gpu.read_levels(&copy),
+                None => return,
+            };
+            match read {
+                Ok(Some(levels)) => return tell(&window, levels, at),
+                Ok(None) => {}
+                Err(_) => return,
+            }
+        }
+    });
 }
 
-pub(super) fn send((window, dark): (tauri::WebviewWindow, bool)) {
+fn tell(window: &tauri::WebviewWindow, levels: [u8; 4], summoned: std::time::Instant) {
+    let dark = {
+        let mut last = lock(&DARK);
+        let dark = is_dark(levels, *last);
+        *last = Some(dark);
+        dark
+    };
+    let kind = if dark { "dark" } else { "light" };
+    let ms = summoned.elapsed().as_millis();
+    eprintln!("[FromZero] Behind the launcher it is {kind} (known after {ms} ms)");
     let _ = window.emit(EVENT, Answer { dark });
 }
 
@@ -77,10 +105,15 @@ fn is_dark([bright, dark, red, blue]: [u8; 4], last: Option<bool>) -> bool {
     light < limit
 }
 
+/// A copy of the levels that the CPU can read, on the device that made it.
+struct Copied {
+    texture: ID3D11Resource,
+    device: ID3D11Device,
+}
+
 impl Gpu {
-    /// The levels drawn last, read back; waits for the GPU (well under a
-    /// millisecond, once per summon).
-    fn tone_levels(&self) -> Option<[u8; 4]> {
+    /// Queues a copy of the levels drawn last.
+    fn copy_levels(&self) -> Option<Copied> {
         let desc = D3D11_TEXTURE2D_DESC {
             Width: 1,
             Height: 1,
@@ -97,21 +130,42 @@ impl Gpu {
             MiscFlags: 0,
         };
         let mut copy = None;
-        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        // SAFETY: `copy` is a 1x1 texture of four bytes, read while mapped.
+        // SAFETY: plain calls on our own device and textures of equal size.
         unsafe {
             self.device
                 .CreateTexture2D(&desc, None, Some(&mut copy))
                 .ok()?;
-            let copy: ID3D11Resource = copy?.cast().ok()?;
+            let texture: ID3D11Resource = copy?.cast().ok()?;
             let tone = self.tone.rtv.GetResource().ok()?;
-            self.context.CopyResource(&copy, &tone);
-            self.context
-                .Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                .ok()?;
+            self.context.CopyResource(&texture, &tone);
+            self.context.Flush();
+            Some(Copied {
+                texture,
+                device: self.device.clone(),
+            })
+        }
+    }
+
+    /// The copied levels, or None while the GPU has not got to them.
+    fn read_levels(&self, copy: &Copied) -> windows::core::Result<Option<[u8; 4]>> {
+        // Rebuilt since: the copy is lost with the old device.
+        if self.device != copy.device {
+            return Err(windows::Win32::Foundation::E_FAIL.into());
+        }
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        let flags = D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32;
+        // SAFETY: the texture holds four bytes, read while mapped.
+        unsafe {
+            match self
+                .context
+                .Map(&copy.texture, 0, D3D11_MAP_READ, flags, Some(&mut mapped))
+            {
+                Err(e) if e.code() == DXGI_ERROR_WAS_STILL_DRAWING => return Ok(None),
+                other => other?,
+            }
             let levels = mapped.pData.cast::<[u8; 4]>().read_unaligned();
-            self.context.Unmap(&copy, 0);
-            Some(levels)
+            self.context.Unmap(&copy.texture, 0);
+            Ok(Some(levels))
         }
     }
 }

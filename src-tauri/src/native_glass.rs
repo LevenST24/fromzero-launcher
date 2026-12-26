@@ -3805,15 +3805,10 @@ fn show_frame(
         frame.tells_own,
     );
     release();
-    let mut answer = None;
     if changed? {
         gpu.draw(&params)?;
         schedule(n, gpu);
-        answer = backdrop::answer(gpu);
-    }
-    drop(guard);
-    if let Some(answer) = answer {
-        backdrop::send(answer);
+        backdrop::drawn(n, gpu);
     }
     Ok(())
 }
