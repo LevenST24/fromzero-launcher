@@ -1521,6 +1521,19 @@ input:checked + .slider:before {
     text-shadow: none;
 }
 
+/* The smallest text there is, over what may be the brightest part. */
+:root:not([data-theme="light"]) .launcher-container.liquid-glass-active .footer {
+    color: var(--text-primary);
+    text-shadow:
+        0 0 2px rgba(0, 6, 24, 0.5),
+        0 0 5px rgba(0, 6, 24, 0.5),
+        0 0 9px rgba(0, 6, 24, 0.5);
+}
+
+:root:not([data-theme="light"]) .launcher-container.liquid-glass-active .key-badge {
+    background: rgba(0, 6, 24, 0.16);
+}
+
 /* The names under the app icons stand alone on the glass. They need a denser
    halo: letters or the sun of the picture behind can lie right under them. */
 .launcher-container.liquid-glass-active :is(.welcome-title, .recent-name) {
