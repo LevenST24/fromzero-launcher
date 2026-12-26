@@ -2079,3 +2079,25 @@ test("a picture that lands in the preview leaves nothing behind", async (t) => {
   assert.equal(await copy.count(), 0);
   assert.equal(await page.evaluate(() => flights), 2);
 });
+
+test("the window is wider from the first preview to the end of the search", async (t) => {
+  const { page, input, calls, resolve } = await launcher(t);
+  const widths = async () => (await calls("set_preview_room")).map((call) => call.wide);
+  await input.fill("wx");
+  assert.deepEqual(await widths(), []);
+  await page.clock.runFor(180);
+  await resolve([file("wx.txt")]);
+  const list = page.locator("#results-left-col");
+  for (const key of ["ArrowDown", "ArrowDown"]) await input.press(key);
+  await page.clock.runFor(80);
+  await page.locator("#preview-panel.active").waitFor();
+  assert.deepEqual(await widths(), [true]);
+  // The room goes to the preview; the list keeps its place.
+  const before = await list.boundingBox();
+  await page.setViewportSize({ width: 860, height: 450 });
+  assert.deepEqual(await list.boundingBox(), before);
+  await input.press("ArrowUp");
+  assert.deepEqual(await widths(), [true]);
+  await input.fill("");
+  assert.deepEqual(await widths(), [true, false]);
+});
