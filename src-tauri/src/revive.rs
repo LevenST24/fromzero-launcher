@@ -138,7 +138,11 @@ fn start_again(app: &AppHandle) {
         command.arg("--autostart");
     }
     match command.spawn() {
-        Ok(_) => {
+        Ok(child) => {
+            eprintln!(
+                "[FromZero] Leaving after WebView2 browser failure, replacement PID {}",
+                child.id()
+            );
             app.cleanup_before_exit();
             std::process::exit(0);
         }

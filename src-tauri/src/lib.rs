@@ -83,6 +83,7 @@ fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "quit" => {
+                eprintln!("[FromZero] Quit requested from the tray menu");
                 app.exit(0);
             }
             "show" => {

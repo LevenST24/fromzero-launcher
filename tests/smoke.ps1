@@ -5,7 +5,7 @@
 #   pwsh tests/smoke.ps1 src-tauri/target/release/fromzero-launcher.exe
 #
 # It presses real keys: run it on a machine nobody is typing on.
-param([Parameter(Mandatory)][string]$Exe)
+param([Parameter(Mandatory)][string]$Exe, [switch]$TrayBoot)
 
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
@@ -40,7 +40,14 @@ function Enter-Text([string]$text) {
 
 function Wait-Until([string]$what, [scriptblock]$check, [int]$seconds = 20) {
   $clock = [Diagnostics.Stopwatch]::StartNew()
-  while (-not (& $check)) {
+  while ($true) {
+    $ready = & $check
+    # A dead window is also invisible. Check the process even when the
+    # assertion succeeded, including when the launcher returned zero.
+    if ($launcher.HasExited) {
+      throw "Launcher exited with code $($launcher.ExitCode) while waiting for: $what"
+    }
+    if ($ready) { break }
     if ($clock.Elapsed.TotalSeconds -gt $seconds) { throw "Not within $seconds s: $what" }
     Start-Sleep -Milliseconds 100
   }
@@ -65,9 +72,24 @@ function Test-Visible { [Native.User32]::IsWindowVisible($handle) }
 $file = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'fromzero smoke test.txt'
 Set-Content $file 'Hello from the smoke test'
 $log = New-TemporaryFile
-$launcher = Start-Process $Exe -PassThru -RedirectStandardError $log
+$launch = @{ FilePath = $Exe; PassThru = $true; RedirectStandardError = $log }
+if ($TrayBoot) { $launch.ArgumentList = '--autostart' }
+$launcher = Start-Process @launch
 try {
+  if ($TrayBoot) {
+    # Setup registers the global shortcut and leaves the main window hidden.
+    Wait-Until 'tray setup is complete' { (Get-Content $log -Raw) -match 'Setup complete' } 60
+    $launcher.Refresh()
+    if ($launcher.MainWindowHandle -ne 0) { throw 'Tray boot showed a window' }
+    Press $Space $Ctrl, $Alt
+  }
   Wait-Until 'the search box is there' { Test-Shown '^搜索应用和文件$' } 60
+  if ($TrayBoot) {
+    Wait-Until 'the first summon focused the search box' {
+      $focused = $Element::FocusedElement
+      $focused -and $focused.Current.Name -eq '搜索应用和文件'
+    }
+  }
   Wait-Until 'the apps are read' { Test-Shown '共 [1-9]\d* 个应用' } 60
   $launcher.Refresh()
   $handle = $launcher.MainWindowHandle
