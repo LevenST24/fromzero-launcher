@@ -1506,6 +1506,28 @@ test("an app list refresh while hidden waits for the next summon", async (t) => 
   assert.equal((await calls("search_apps")).length, 2);
 });
 
+test("summon reuses the empty focused box and restores it if focus moved", async (t) => {
+  const { page, input } = await launcher(t);
+  await input.focus();
+  const ready = await input.evaluate((box) => {
+    const calls = [];
+    for (const name of ["focus", "select"]) {
+      const original = box[name].bind(box);
+      box[name] = (...args) => {
+        calls.push(name);
+        return original(...args);
+      };
+    }
+    window.dispatchEvent(new Event("focus"));
+    return calls;
+  });
+  assert.deepEqual(ready, []);
+  await input.evaluate((box) => box.blur());
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await page.keyboard.type("w");
+  assert.equal(await input.inputValue(), "w");
+});
+
 test("typing right after summoning keeps every letter", async (t) => {
   const { page, input } = await launcher(t);
   await input.fill("old");
