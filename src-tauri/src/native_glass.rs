@@ -2022,8 +2022,8 @@ struct Native {
     /// None only while lost GPU objects are being replaced (see `recover`).
     gpu: Mutex<Option<Gpu>>,
     session: Mutex<Option<Session>>,
-    /// Let the first activation finish before doing any WGC setup. Competing
-    /// for the graphics stack on that show can delay WebView2 input focus.
+    /// The first window show and WGC setup compete for the graphics stack.
+    /// Later shows can overlap both operations from the start.
     captured_once: AtomicBool,
     /// The capture item of the monitor last captured, kept for the next
     /// session (see `capture_item`).
@@ -3625,7 +3625,7 @@ fn open_session(
 }
 
 /// At tray boot, resolve only the monitor handle Windows needs for the
-/// first summon. No frame pool or capture session exists until focus.
+/// first summon. No frame pool or capture session is kept in the tray.
 pub fn prepare_monitor() {
     let Some(n) = NATIVE.get() else { return };
     if !desktop::frame_can_be_hidden() {
@@ -3654,12 +3654,21 @@ fn monitor_bounds(monitor: HMONITOR) -> ((i32, i32), (i32, i32)) {
     (mon_origin, mon_size)
 }
 
-/// Called on the pre-warm worker, in parallel with showing the window.
+/// Give the first show a head start, then prepare WGC while Windows
+/// activates the window. This check runs on the UI thread without locking.
+pub fn first_capture_pending() -> bool {
+    NATIVE
+        .get()
+        .is_some_and(|n| !n.captured_once.load(Ordering::Relaxed))
+        && desktop::frame_can_be_hidden()
+}
+
+/// Called on the pre-warm worker, in parallel with activating the window.
 /// Only use an already-known monitor. The normal start handles a new screen,
 /// device loss, an expired item or a failed speculative allocation.
 pub fn prepare_capture() -> Option<Capture> {
     let n = NATIVE.get()?;
-    if !n.captured_once.load(Ordering::Relaxed) || n.session.try_lock().ok()?.is_some() {
+    if !desktop::frame_can_be_hidden() || n.session.try_lock().ok()?.is_some() {
         return None;
     }
     let monitor = unsafe { MonitorFromWindow(n.hwnd, MONITOR_DEFAULTTONEAREST) };

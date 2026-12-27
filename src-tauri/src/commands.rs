@@ -95,12 +95,11 @@ pub struct LastScan {
 }
 
 /// The pre-warm and the page use the same blocking pool and focus checks.
-/// Take the epoch before queueing, so a hide invalidates even a queued start.
 fn start_capture(
     window: tauri::WebviewWindow,
+    epoch: u64,
     shown: Option<std::sync::mpsc::Receiver<()>>,
 ) -> tauri::async_runtime::JoinHandle<Result<(), String>> {
-    let epoch = crate::capture::lifecycle_epoch();
     tauri::async_runtime::spawn_blocking(move || {
         #[cfg(target_os = "windows")]
         let prepared = shown
@@ -125,7 +124,7 @@ async fn restart_capture_for_window(app_handle: &AppHandle) -> Result<(), String
     let window = app_handle
         .get_webview_window("main")
         .ok_or("Main window not found")?;
-    start_capture(window, None)
+    start_capture(window, crate::capture::lifecycle_epoch(), None)
         .await
         .map_err(|e| e.to_string())?
 }
@@ -674,11 +673,23 @@ pub fn show_and_focus_window(window: &tauri::WebviewWindow) {
             crate::native_glass::summoned(window);
         }
     }
-    // Overlap WGC object creation with activation. Never wait for the
-    // graphics device or the worker on the UI thread.
+    // Take the epoch before show(): even a hide during activation must
+    // invalidate the queued start. Only the worker waits for the signal.
+    let epoch = crate::capture::lifecycle_epoch();
     let (shown, signal) = std::sync::mpsc::channel();
-    drop(start_capture(window.clone(), Some(signal)));
-    let _ = window.show();
+    let prepare = || drop(start_capture(window.clone(), epoch, Some(signal)));
+    #[cfg(target_os = "windows")]
+    let first = crate::native_glass::first_capture_pending();
+    #[cfg(not(target_os = "windows"))]
+    let first = false;
+    if first {
+        // Keep WGC off the first show, but use the time spent getting focus.
+        let _ = window.show();
+        prepare();
+    } else {
+        prepare();
+        let _ = window.show();
+    }
     let _ = window.set_focus();
     refresh_on_summon(window.app_handle());
     #[cfg(target_os = "windows")]
