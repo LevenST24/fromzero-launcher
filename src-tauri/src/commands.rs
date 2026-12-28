@@ -661,32 +661,36 @@ fn follow_mouse(window: &tauri::WebviewWindow) {
 /// from a background process (tray click, single-instance signal, hotkey).
 pub fn show_and_focus_window(window: &tauri::WebviewWindow) {
     #[cfg(target_os = "windows")]
-    {
+    let was_low = {
         // Not where it lasts: Windows sometimes takes half a second for this.
         if crate::native_glass::is_windows_10() && !window.is_visible().unwrap_or(false) {
             crate::exclude_from_capture(window);
         }
-        crate::idle::wake(window);
+        let was_low = crate::idle::wake(window);
         follow_mouse(window);
         crate::text_size::follow(window);
         if !window.is_visible().unwrap_or(false) {
             crate::native_glass::summoned(window);
         }
-    }
+        was_low
+    };
     // Take the epoch before show(): even a hide during activation must
     // invalidate the queued start. Only the worker waits for the signal.
     let epoch = crate::capture::lifecycle_epoch();
     let (shown, signal) = std::sync::mpsc::channel();
     let prepare = || drop(start_capture(window.clone(), epoch, Some(signal)));
     #[cfg(target_os = "windows")]
-    let first = crate::native_glass::first_capture_pending();
+    let show_first = !was_low && crate::native_glass::first_capture_pending();
     #[cfg(not(target_os = "windows"))]
-    let first = false;
-    if first {
-        // Keep WGC off the first show, but use the time spent getting focus.
+    let show_first = false;
+    if show_first {
+        // Avoid competing with the initial show soon after startup.
         let _ = window.show();
         prepare();
     } else {
+        // After a low-memory rest, overlap the inactive pool setup with
+        // WebView2 paging back in, even on the very first tray summon.
+        // StartCapture still waits for the signal and the focus checks.
         prepare();
         let _ = window.show();
     }

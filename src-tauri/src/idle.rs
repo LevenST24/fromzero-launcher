@@ -43,6 +43,13 @@ impl Idle {
         }
     }
 
+    fn begin_wake(&mut self) -> bool {
+        self.cancel();
+        // Keep low set until WebView2 confirms the change, so a failed
+        // request can be retried by the next focus event.
+        self.low
+    }
+
     fn begin_rest(&mut self, generation: u64) -> bool {
         if self.generation != generation || self.low {
             return false;
@@ -62,13 +69,14 @@ fn idle() -> std::sync::MutexGuard<'static, Idle> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-pub fn wake(window: &WebviewWindow) {
-    let mut state = idle();
-    state.cancel();
-    if state.low {
-        drop(state);
+/// Whether the page was in low-memory mode when the summon began. Inspect
+/// it under the same lock as cancellation, before set_level can clear it.
+pub fn wake(window: &WebviewWindow) -> bool {
+    let was_low = idle().begin_wake();
+    if was_low {
         set_level(window, None);
     }
+    was_low
 }
 
 pub fn rest(window: &WebviewWindow) {
@@ -239,6 +247,22 @@ mod tests {
             released.recv_timeout(Duration::from_secs(5)),
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
         );
+    }
+
+    #[test]
+    fn first_summon_distinguishes_an_expired_rest_from_a_pending_timer() {
+        let mut state = Idle::default();
+        let queued = state.generation;
+        assert!(!state.begin_wake());
+        assert!(!state.begin_rest(queued));
+
+        let expired = state.generation;
+        assert!(state.begin_rest(expired));
+        assert!(state.begin_wake());
+        assert_ne!(state.generation, expired);
+        assert!(state.begin_wake()); // A failed wake can be retried.
+        state.low = false; // WebView2 accepted the normal level.
+        assert!(!state.begin_wake());
     }
 
     #[test]
