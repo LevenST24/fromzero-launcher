@@ -35,7 +35,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use serde::Deserialize;
 use windows::core::{h, w, IUnknown, Interface, Owned, GUID, HRESULT, PCSTR, PCWSTR};
@@ -3725,25 +3725,33 @@ fn try_session(
     let pool = &capture.pool;
 
     let dirty = capture.dirty;
-    let last_size = Mutex::new(size);
+    let frames = Arc::new(Mutex::new(Frames {
+        size,
+        waiting: true,
+    }));
+    let pending = Arc::downgrade(&frames);
+    let read = move |pool: &Direct3D11CaptureFramePool, frames: &mut Frames| {
+        if let Err(e) = on_frame(n, pool, epoch, mon_origin, refresh, dirty, frames) {
+            if n.epoch.load(Ordering::Acquire) == epoch {
+                eprintln!("[FromZero] Native glass frame failed: {e}");
+                if lock(&n.gpu).as_ref().is_some_and(|g| !g.alive()) {
+                    signal_lost(n);
+                }
+            }
+        }
+    };
     let token = pool.FrameArrived(&TypedEventHandler::<
         Direct3D11CaptureFramePool,
         windows::core::IInspectable,
     >::new(move |pool, _| {
         if let Some(pool) = pool.as_ref() {
-            if let Err(e) = on_frame(n, pool, epoch, mon_origin, refresh, dirty, &last_size) {
-                if n.epoch.load(Ordering::Acquire) == epoch {
-                    eprintln!("[FromZero] Native glass frame failed: {e}");
-                    if lock(&n.gpu).as_ref().is_some_and(|g| !g.alive()) {
-                        signal_lost(n);
-                    }
-                }
-            }
+            read(pool, &mut lock(&frames));
         }
         Ok(())
     }))?;
     capture.token = Some(token);
     session.StartCapture()?;
+    check_first_frame(n, epoch, pending, read);
     n.captured_once.store(true, Ordering::Relaxed);
     Ok(Session {
         monitor,
@@ -3815,6 +3823,60 @@ fn capture_objects(
     })
 }
 
+/// One reader at a time, from dequeue through submission. A delayed event
+/// must not draw its older picture over one already drawn by the other path.
+struct Frames {
+    size: SizeInt32,
+    waiting: bool,
+}
+
+impl Frames {
+    fn try_first(
+        slot: &Mutex<Self>,
+        current: &AtomicU64,
+        epoch: u64,
+        read: impl FnOnce(&mut Frames),
+    ) {
+        // A callback can win after the timer fired but before the worker ran.
+        if let Ok(mut frames) = slot.try_lock() {
+            if frames.waiting && current.load(Ordering::Acquire) == epoch {
+                read(&mut frames);
+            }
+        }
+    }
+}
+
+/// WGC can have a picture queued before its first FrameArrived runs. Give
+/// the event several refreshes, then try that same pool once. An empty pool
+/// still needs Windows to produce a frame. No second capture or polling loop.
+fn check_first_frame(
+    n: &'static Native,
+    epoch: u64,
+    pending: Weak<Mutex<Frames>>,
+    read: impl FnOnce(&Direct3D11CaptureFramePool, &mut Frames) + Send + 'static,
+) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(48)).await;
+        let Some(frames) = pending.upgrade() else {
+            return;
+        };
+        if !frames.try_lock().is_ok_and(|f| f.waiting) {
+            return;
+        }
+        // Only a late start queues blocking work. The timer holds neither
+        // the pool nor the session alive, even if the window hid at once.
+        tauri::async_runtime::spawn_blocking(move || {
+            let Some(pool) = n.session.try_lock().ok().and_then(|slot| {
+                let capture = slot.as_ref()?.capture.as_ref()?;
+                (n.epoch.load(Ordering::Acquire) == epoch).then(|| capture.pool.clone())
+            }) else {
+                return;
+            };
+            Frames::try_first(&frames, &n.epoch, epoch, |frames| read(&pool, frames));
+        });
+    });
+}
+
 fn on_frame(
     n: &'static Native,
     pool: &Direct3D11CaptureFramePool,
@@ -3822,26 +3884,29 @@ fn on_frame(
     mon_origin: (i32, i32),
     refresh: i64,
     dirty: bool,
-    last_size: &Mutex<SizeInt32>,
+    frames: &mut Frames,
 ) -> windows::core::Result<()> {
-    let frame = pool.TryGetNextFrame()?;
-    let frame = Held(frame);
-    let frame = &frame.0;
     if n.epoch.load(Ordering::Acquire) != epoch {
         return Ok(());
     }
+    let frame = match pool.TryGetNextFrame() {
+        Ok(frame) => Held(frame),
+        // An empty pool returns a successful null interface. This can be
+        // either the timed check or the event for a frame it already took.
+        Err(e) if e.code().is_ok() => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let frame = &frame.0;
     let size = frame.ContentSize()?;
-    {
-        let mut last = lock(last_size);
-        if size.Width != last.Width || size.Height != last.Height {
-            *last = size;
-            let _ = frame.Close();
-            return match lock(&n.gpu).as_ref() {
-                Some(g) => pool.Recreate(&g.winrt_device, CAPTURE_FORMAT, POOL_BUFFERS, size),
-                None => Ok(()),
-            };
-        }
+    if size.Width != frames.size.Width || size.Height != frames.size.Height {
+        frames.size = size;
+        let _ = frame.Close();
+        return match lock(&n.gpu).as_ref() {
+            Some(g) => pool.Recreate(&g.winrt_device, CAPTURE_FORMAT, POOL_BUFFERS, size),
+            None => Ok(()),
+        };
     }
+    frames.waiting = false;
     let tex: ID3D11Texture2D = unsafe {
         frame
             .Surface()?
@@ -4037,6 +4102,32 @@ pub fn stop() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_check_yields_to_a_running_callback_and_a_finished_first_frame() {
+        let epoch = AtomicU64::new(5);
+        let slot = Mutex::new(Frames {
+            size: SizeInt32::default(),
+            waiting: true,
+        });
+        let drawing = lock(&slot);
+        Frames::try_first(&slot, &epoch, 5, |_| panic!("callback owns the pool"));
+        drop(drawing);
+        Frames::try_first(&slot, &epoch, 5, |frames| frames.waiting = false);
+        assert!(!lock(&slot).waiting);
+        Frames::try_first(&slot, &epoch, 5, |_| panic!("already drawn"));
+    }
+
+    #[test]
+    fn a_check_from_a_closed_session_cannot_read_a_new_pool() {
+        let epoch = AtomicU64::new(6);
+        let slot = Mutex::new(Frames {
+            size: SizeInt32::default(),
+            waiting: true,
+        });
+        Frames::try_first(&slot, &epoch, 5, |_| panic!("old session"));
+        assert!(lock(&slot).waiting);
+    }
 
     #[test]
     fn only_a_lost_presentation_manager_gets_one_retry() {

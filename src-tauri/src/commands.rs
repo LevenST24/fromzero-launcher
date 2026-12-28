@@ -94,6 +94,12 @@ pub struct LastScan {
     libraries: Instant,
 }
 
+// A page focus IPC can reach start_for_epoch while the summon is still
+// creating its inactive WGC pool. Give the worker a head start, with a
+// bound so a stuck pre-warm cannot hold up an independent page start.
+#[cfg(target_os = "windows")]
+static WARMING: tauri::async_runtime::Mutex<()> = tauri::async_runtime::Mutex::const_new(());
+
 /// The pre-warm and the page use the same blocking pool and focus checks.
 fn start_capture(
     window: tauri::WebviewWindow,
@@ -101,6 +107,11 @@ fn start_capture(
     shown: Option<std::sync::mpsc::Receiver<()>>,
 ) -> tauri::async_runtime::JoinHandle<Result<(), String>> {
     tauri::async_runtime::spawn_blocking(move || {
+        if epoch != crate::capture::lifecycle_epoch() {
+            return Ok(());
+        }
+        #[cfg(target_os = "windows")]
+        let _warming = shown.as_ref().and_then(|_| WARMING.try_lock().ok());
         #[cfg(target_os = "windows")]
         let prepared = shown
             .as_ref()
@@ -124,7 +135,17 @@ async fn restart_capture_for_window(app_handle: &AppHandle) -> Result<(), String
     let window = app_handle
         .get_webview_window("main")
         .ok_or("Main window not found")?;
-    start_capture(window, crate::capture::lifecycle_epoch(), None)
+    let epoch = crate::capture::lifecycle_epoch();
+    #[cfg(target_os = "windows")]
+    if crate::native_glass::is_ready()
+        && !crate::native_glass::is_windows_10()
+        && WARMING.try_lock().is_err()
+    {
+        // Only the redundant request waits. Keep its original epoch in
+        // case the window was hidden or summoned again during the wait.
+        let _ = tokio::time::timeout(Duration::from_millis(16), WARMING.lock()).await;
+    }
+    start_capture(window, epoch, None)
         .await
         .map_err(|e| e.to_string())?
 }
