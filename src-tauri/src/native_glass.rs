@@ -3189,7 +3189,9 @@ impl Gpu {
         let now = clock();
         let fresh = self.timing.fresh;
         let plan = self.timing.plan(now);
-        self.render(p, plan, now)?;
+        if let Err(error) = self.render(p, plan, now) {
+            self.layer_failed(error, p)?;
+        }
         self.timing.drawn(clock(), fresh);
         Ok(())
     }
@@ -3202,14 +3204,10 @@ impl Gpu {
         if cw == 0 || ch == 0 {
             return Ok(());
         }
-        let canvas = match self.canvas(cw, ch) {
-            Ok(Some(canvas)) => canvas,
-            Ok(None) => {
-                self.owed = self.owed.saturating_add(1);
-                self.owed_at = std::time::Instant::now();
-                return Ok(());
-            }
-            Err(e) => return self.layer_failed(e, p),
+        let Some(canvas) = self.canvas(cw, ch)? else {
+            self.owed = self.owed.saturating_add(1);
+            self.owed_at = std::time::Instant::now();
+            return Ok(());
         };
         self.owed = 0;
         let offset = canvas.at;
@@ -3360,29 +3358,41 @@ impl Gpu {
             ctx.PSSetShaderResources(0, Some(&[None, None, None, None, None]));
             ctx.OMSetRenderTargets(None, None);
         }
-        if let Err(e) = self.show(canvas, decided) {
-            return self.layer_failed(e, p);
-        }
+        self.show(canvas, decided)?;
         self.last_draw = std::time::Instant::now();
         self.drawn_fade = fade;
         Ok(())
     }
 
-    /// The layer took no update. If only the buffers fail, not the devices, a
-    /// surface is used from now on.
+    /// Standby can invalidate the presentation manager while both devices
+    /// survive. Replace just the lost layer and its timing samples. Keep the
+    /// captured image, fade and shaders. A retry goes straight to render(),
+    /// never through draw(), so another loss cannot recurse.
     fn layer_failed(
         &mut self,
-        e: windows::core::Error,
+        mut error: windows::core::Error,
         p: &GlassParams,
     ) -> windows::core::Result<()> {
-        if !self.use_buffers || !self.alive() {
-            return Err(e);
+        let mut retried = false;
+        loop {
+            if !self.use_buffers || !self.alive() {
+                return Err(error);
+            }
+            self.layer = None;
+            self.old_layer = None;
+            if !retry_manager(error.code(), retried) {
+                eprintln!("[FromZero] Native glass: buffers failed ({error}), using a surface");
+                self.use_buffers = false;
+                self.timing.landing = None;
+                return self.render(p, Plan::default(), clock());
+            }
+            self.timing.landing = Some(Landing::new());
+            retried = true;
+            match self.render(p, Plan::default(), clock()) {
+                Ok(()) => return Ok(()),
+                Err(e) => error = e,
+            }
         }
-        eprintln!("[FromZero] Native glass: buffers failed ({e}), using a surface");
-        self.use_buffers = false;
-        self.timing.landing = None;
-        self.layer = None;
-        self.render(p, Plan::default(), clock())
     }
 
     fn refresh_period(&self) -> std::time::Duration {
@@ -3434,6 +3444,10 @@ impl Gpu {
         self.drawn_fade = 0.0;
         let _ = self.draw(p);
     }
+}
+
+fn retry_manager(error: windows::core::HRESULT, retried: bool) -> bool {
+    error == PRESENTATION_ERROR_LOST && !retried
 }
 
 /// How long the captured layer takes to fade in when the capture starts.
@@ -3654,8 +3668,8 @@ fn monitor_bounds(monitor: HMONITOR) -> ((i32, i32), (i32, i32)) {
     (mon_origin, mon_size)
 }
 
-/// Give the first show a head start, then prepare WGC while Windows
-/// activates the window. This check runs on the UI thread without locking.
+/// Whether WGC has yet to start for this process. The caller also checks
+/// whether the page has already rested. No locks on the UI thread.
 pub fn first_capture_pending() -> bool {
     NATIVE
         .get()
@@ -4023,6 +4037,13 @@ pub fn stop() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_lost_presentation_manager_gets_one_retry() {
+        assert!(retry_manager(PRESENTATION_ERROR_LOST, false));
+        assert!(!retry_manager(PRESENTATION_ERROR_LOST, true));
+        assert!(!retry_manager(windows::Win32::Foundation::E_FAIL, false));
+    }
 
     /// One refresh at 240 Hz (100 ns).
     const R: i64 = 41_667;
