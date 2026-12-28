@@ -2025,6 +2025,9 @@ struct Native {
     /// The first window show and WGC setup compete for the graphics stack.
     /// Later shows can overlap both operations from the start.
     captured_once: AtomicBool,
+    /// Only the current summon owns its sender. A later focus event must
+    /// neither keep a cancelled worker waiting nor start another capture.
+    focus: Mutex<Weak<std::sync::mpsc::Sender<()>>>,
     /// The capture item of the monitor last captured, kept for the next
     /// session (see `capture_item`).
     item: Mutex<Option<KeptItem>>,
@@ -2089,6 +2092,7 @@ fn init_inner(hwnd: HWND, params: GlassParams) -> windows::core::Result<()> {
         gpu: Mutex::new(Some(gpu)),
         session: Mutex::new(None),
         captured_once: AtomicBool::new(false),
+        focus: Mutex::new(Weak::new()),
         item: Mutex::new(None),
         params: Mutex::new(params),
         epoch: AtomicU64::new(1),
@@ -2098,6 +2102,13 @@ fn init_inner(hwnd: HWND, params: GlassParams) -> windows::core::Result<()> {
     };
     if NATIVE.set(native).is_err() {
         return Ok(());
+    }
+    if desktop::frame_can_be_hidden() {
+        // On the window thread. A failed registration just leaves the
+        // normal signal after set_focus() in charge.
+        unsafe {
+            let _ = windows::Win32::UI::Shell::SetWindowSubclass(hwnd, Some(focus_message), 1, 0);
+        }
     }
     if let Some(n) = NATIVE.get() {
         let _ = std::thread::Builder::new()
@@ -3668,6 +3679,71 @@ fn monitor_bounds(monitor: HMONITOR) -> ((i32, i32), (i32, i32)) {
     (mon_origin, mon_size)
 }
 
+/// The launcher already has keyboard focus at WM_SETFOCUS. WebView2 can
+/// spend another few refreshes handling it before window.set_focus returns.
+pub(crate) fn signal_on_focus(sender: &Arc<std::sync::mpsc::Sender<()>>) {
+    if let Some(n) = NATIVE.get() {
+        *lock(&n.focus) = Arc::downgrade(sender);
+    }
+}
+
+fn notify_focus(slot: &Mutex<Weak<std::sync::mpsc::Sender<()>>>) {
+    let pending = std::mem::take(&mut *lock(slot));
+    if let Some(sender) = pending.upgrade() {
+        let _ = sender.send(());
+    }
+}
+
+unsafe extern "system" fn focus_message(
+    hwnd: HWND,
+    msg: u32,
+    w: windows::Win32::Foundation::WPARAM,
+    l: windows::Win32::Foundation::LPARAM,
+    id: usize,
+    _: usize,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
+    use windows::Win32::UI::WindowsAndMessaging::{WM_NCDESTROY, WM_SETFOCUS};
+    if msg == WM_SETFOCUS {
+        if let Some(n) = NATIVE.get().filter(|n| n.hwnd == hwnd) {
+            notify_focus(&n.focus);
+        }
+    } else if msg == WM_NCDESTROY {
+        let _ = RemoveWindowSubclass(hwnd, Some(focus_message), id);
+    }
+    DefSubclassProc(hwnd, msg, w, l)
+}
+
+/// A focus message only wakes the worker. Check the live desktop state
+/// again there, without dispatching back to the window handling that message.
+pub(crate) fn has_keyboard_focus() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, IsChild, IsIconic,
+        IsWindowVisible, GUITHREADINFO,
+    };
+    let Some(n) = NATIVE.get() else { return false };
+    let hwnd = n.hwnd;
+    let mut gui = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    let mut pid = 0;
+    // SAFETY: pid and gui outlive the calls. The focused child can be
+    // WebView2's. Never accept a foreground window of another process.
+    unsafe {
+        let thread = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        thread != 0
+            && pid == std::process::id()
+            && GetGUIThreadInfo(thread, &mut gui).is_ok()
+            && gui.hwndActive == hwnd
+            && !gui.hwndFocus.is_invalid()
+            && (gui.hwndFocus == hwnd || IsChild(hwnd, gui.hwndFocus).as_bool())
+            && GetForegroundWindow() == hwnd
+            && IsWindowVisible(hwnd).as_bool()
+            && !IsIconic(hwnd).as_bool()
+    }
+}
+
 /// Whether WGC has yet to start for this process. The caller also checks
 /// whether the page has already rested. No locks on the UI thread.
 pub fn first_capture_pending() -> bool {
@@ -4102,6 +4178,34 @@ pub fn stop() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_focus_notification_can_only_wake_the_current_summon_once() {
+        let (old, previous) = std::sync::mpsc::channel();
+        let old = Arc::new(old);
+        let pending = Mutex::new(Arc::downgrade(&old));
+        let (current, signal) = std::sync::mpsc::channel();
+        let current = Arc::new(current);
+        *lock(&pending) = Arc::downgrade(&current);
+        notify_focus(&pending);
+        notify_focus(&pending);
+        assert!(previous.try_recv().is_err());
+        assert!(signal.try_recv().is_ok());
+        assert!(signal.try_recv().is_err());
+    }
+
+    #[test]
+    fn cancelling_a_summon_disconnects_the_worker_even_without_focus() {
+        let (tx, signal) = std::sync::mpsc::channel();
+        let sender = Arc::new(tx);
+        let pending = Mutex::new(Arc::downgrade(&sender));
+        drop(sender);
+        assert_eq!(
+            signal.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        );
+        notify_focus(&pending);
+    }
 
     #[test]
     fn late_check_yields_to_a_running_callback_and_a_finished_first_frame() {

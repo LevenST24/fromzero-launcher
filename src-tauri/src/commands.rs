@@ -715,6 +715,17 @@ pub fn show_and_focus_window(window: &tauri::WebviewWindow) {
         prepare();
         let _ = window.show();
     }
+    // Let the capture worker run as soon as Windows has actually given
+    // us the keyboard. The send below still covers an already-focused
+    // window, missed notification, or focus that Windows initially refused.
+    #[cfg(target_os = "windows")]
+    let shown = {
+        let sender = Arc::new(shown);
+        if !show_first {
+            crate::native_glass::signal_on_focus(&sender);
+        }
+        sender
+    };
     let _ = window.set_focus();
     refresh_on_summon(window.app_handle());
     #[cfg(target_os = "windows")]

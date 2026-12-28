@@ -270,6 +270,21 @@ pub fn start_for_epoch(
     // Tauri may need the UI thread for these queries. Never wait for it
     // under the lifecycle lock: a blur on that thread takes the same lock.
     let target = Target::for_window(window)?;
+    #[cfg(target_os = "windows")]
+    if matches!(target, Target::Native) && prepared.is_some() {
+        // The WebView may still be handling focus. Only a prepared native
+        // pool can start here. On contention or an inconclusive focus
+        // check, fall through to the regular window queries below.
+        if let Ok(_guard) = LIFECYCLE_LOCK.try_lock() {
+            if expected_epoch != lifecycle_epoch() {
+                return Ok(false);
+            }
+            if crate::native_glass::has_keyboard_focus() {
+                crate::native_glass::start(prepared)?;
+                return Ok(true);
+            }
+        }
+    }
     if !window.is_visible().unwrap_or(false) || !window.is_focused().unwrap_or(false) {
         return Err("安全限制: 窗口不可见时无法启动后台捕获。".to_string());
     }
