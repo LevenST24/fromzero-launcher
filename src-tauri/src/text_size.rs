@@ -5,14 +5,19 @@
 //! the screen's scale only, misses the search bar. So the window grows along,
 //! as far as the screen has room.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use tauri::{LogicalSize, Manager, PhysicalSize, WebviewWindow};
+use tauri::{LogicalSize, Manager, PhysicalPosition, PhysicalSize, WebviewWindow};
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller3;
 use windows::core::Interface;
 use windows::UI::ViewManagement::UISettings;
 
 /// The text size and the size of the page on screen that were last applied.
 static APPLIED: Mutex<(f64, f64)> = Mutex::new((1.0, 1.0));
+
+/// CSS px that the window grows by while there is a preview.
+const PREVIEW_ROOM: f64 = 220.0;
+static WIDE: AtomicBool = AtomicBool::new(false);
 
 /// How much larger a CSS px is than the screen's scale alone makes it.
 pub fn page_scale() -> f32 {
@@ -67,8 +72,8 @@ pub fn follow(window: &WebviewWindow) {
             let _ = window.set_zoom(scale / text);
         }
     }
-    let scale = f64::from(page_scale());
-    let size = LogicalSize::new(base.width * scale, base.height * scale);
+    let room = screen.work_area().size.to_logical(screen.scale_factor());
+    let size = window_size((base.width, base.height), room);
     // The screen's scale may have changed. With "show window contents while
     // dragging" off, as "adjust for best performance" leaves it, tao
     // does not resize the window then, and the page is cut off.
@@ -79,6 +84,52 @@ pub fn follow(window: &WebviewWindow) {
         let _ = window.set_size(size);
         let _ = window.center();
     }
+}
+
+/// The size for the page as it is now. Without room on the screen for the
+/// preview's part, the window stays as narrow as ever.
+fn window_size(base: (f64, f64), room: LogicalSize<f64>) -> LogicalSize<f64> {
+    let scale = f64::from(page_scale());
+    let wide = (base.0 + PREVIEW_ROOM) * scale;
+    let width = if WIDE.load(Ordering::Relaxed) && wide <= room.width {
+        wide
+    } else {
+        base.0 * scale
+    };
+    LogicalSize::new(width, base.1 * scale)
+}
+
+/// Make room for a preview beside the list, or take it back. In one step: the
+/// native glass builds its layer anew for every size. Its left edge stays, so
+/// that the list does not move, unless the screen ends on the right.
+#[tauri::command]
+pub fn set_preview_room(window: WebviewWindow, wide: bool) {
+    // The WebGL glass is made for one size only.
+    if !crate::native_glass::is_ready() || WIDE.swap(wide, Ordering::Relaxed) == wide {
+        return;
+    }
+    let config = window.app_handle().config();
+    let (Some(base), Ok(Some(screen))) = (config.app.windows.first(), window.current_monitor())
+    else {
+        return;
+    };
+    let area = screen.work_area();
+    let factor = screen.scale_factor();
+    let size = window_size((base.width, base.height), area.size.to_logical(factor));
+    if !window.is_visible().unwrap_or(false) {
+        let _ = window.set_size(size);
+        let _ = window.center();
+        return;
+    }
+    let end = area.position.x + area.size.width as i32;
+    let width = size.to_physical::<u32>(factor).width as i32;
+    if let Ok(position) = window.outer_position() {
+        let x = position.x.min(end - width).max(area.position.x);
+        if x != position.x {
+            let _ = window.set_position(PhysicalPosition::new(x, position.y));
+        }
+    }
+    let _ = window.set_size(size);
 }
 
 /// Up to rounding, as a change of the scale rounds too.
@@ -101,6 +152,16 @@ mod tests {
         assert_eq!(fitting(1.5, window, (1920.0, 1040.0)), 1.5);
         assert_eq!(fitting(2.25, window, (1280.0, 675.0)), 1.5);
         assert_eq!(fitting(2.0, window, (600.0, 400.0)), 1.0);
+    }
+
+    #[test]
+    fn the_preview_gets_room_where_the_screen_has_it() {
+        let width = |room| window_size((640.0, 450.0), LogicalSize::new(room, 700.0)).width;
+        assert_eq!(width(1920.0), 640.0);
+        WIDE.store(true, Ordering::Relaxed);
+        assert_eq!(width(1920.0), 860.0);
+        assert_eq!(width(800.0), 640.0);
+        WIDE.store(false, Ordering::Relaxed);
     }
 
     #[test]
