@@ -83,6 +83,7 @@ fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "quit" => {
+                eprintln!("[FromZero] Quit requested from the tray menu");
                 app.exit(0);
             }
             "show" => {
@@ -417,6 +418,7 @@ pub fn run() {
                 #[cfg(target_os = "windows")]
                 {
                     native_glass::prepare_monitor();
+                    prepare_input(&window);
                     idle::rest(&window);
                 }
             }
@@ -450,6 +452,24 @@ fn remove_dwm_border(window: &WebviewWindow) {
         match unsafe { DwmSetWindowAttribute(hwnd, attribute, (&raw const value).cast(), 4) } {
             Ok(()) => eprintln!("[FromZero] ✓ Native DWM {what} removed"),
             Err(e) => eprintln!("[FromZero] DWM {what} removal failed: {e}"),
+        }
+    }
+}
+
+/// Pay the one-time IME setup cost on a silent tray boot, off the path from
+/// WM_ACTIVATE to the first WM_SETFOCUS. Leave the input method and focus
+/// alone. A normal (visible) launch already does this during activation.
+#[cfg(target_os = "windows")]
+fn prepare_input(window: &WebviewWindow) {
+    use windows::Win32::UI::Input::Ime::{ImmGetContext, ImmGetOpenStatus, ImmReleaseContext};
+    let Ok(hwnd) = window.hwnd() else { return };
+    // SAFETY: setup runs on the window's thread. Release the borrowed context
+    // on the same thread, including when the input method is closed.
+    unsafe {
+        let context = ImmGetContext(hwnd);
+        if !context.is_invalid() {
+            let _ = ImmGetOpenStatus(context);
+            let _ = ImmReleaseContext(hwnd, context);
         }
     }
 }

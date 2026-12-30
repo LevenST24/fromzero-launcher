@@ -34,8 +34,8 @@
 //! Present (RivaTuner/Afterburner) do not paint themselves onto the launcher.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use serde::Deserialize;
 use windows::core::{h, w, IUnknown, Interface, Owned, GUID, HRESULT, PCSTR, PCWSTR};
@@ -1987,11 +1987,26 @@ struct Session {
     capture: Option<Capture>,
 }
 
-struct Capture {
+/// The pool and session may be made while Windows brings the launcher to
+/// the front. No handler or live capture until the focus and epoch checks.
+pub(crate) struct Capture {
     item: GraphicsCaptureItem,
+    device: IDirect3DDevice,
+    size: SizeInt32,
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
-    token: i64,
+    token: Option<i64>,
+    dirty: bool,
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        if let Some(token) = self.token {
+            let _ = self.pool.RemoveFrameArrived(token);
+        }
+        let _ = self.session.Close();
+        let _ = self.pool.Close();
+    }
 }
 
 struct KeptItem {
@@ -2007,6 +2022,12 @@ struct Native {
     /// None only while lost GPU objects are being replaced (see `recover`).
     gpu: Mutex<Option<Gpu>>,
     session: Mutex<Option<Session>>,
+    /// The first window show and WGC setup compete for the graphics stack.
+    /// Later shows can overlap both operations from the start.
+    captured_once: AtomicBool,
+    /// Only the current summon owns its sender. A later focus event must
+    /// neither keep a cancelled worker waiting nor start another capture.
+    focus: Mutex<Weak<std::sync::mpsc::Sender<()>>>,
     /// The capture item of the monitor last captured, kept for the next
     /// session (see `capture_item`).
     item: Mutex<Option<KeptItem>>,
@@ -2070,6 +2091,8 @@ fn init_inner(hwnd: HWND, params: GlassParams) -> windows::core::Result<()> {
         hwnd,
         gpu: Mutex::new(Some(gpu)),
         session: Mutex::new(None),
+        captured_once: AtomicBool::new(false),
+        focus: Mutex::new(Weak::new()),
         item: Mutex::new(None),
         params: Mutex::new(params),
         epoch: AtomicU64::new(1),
@@ -2079,6 +2102,13 @@ fn init_inner(hwnd: HWND, params: GlassParams) -> windows::core::Result<()> {
     };
     if NATIVE.set(native).is_err() {
         return Ok(());
+    }
+    if desktop::frame_can_be_hidden() {
+        // On the window thread. A failed registration just leaves the
+        // normal signal after set_focus() in charge.
+        unsafe {
+            let _ = windows::Win32::UI::Shell::SetWindowSubclass(hwnd, Some(focus_message), 1, 0);
+        }
     }
     if let Some(n) = NATIVE.get() {
         let _ = std::thread::Builder::new()
@@ -3170,7 +3200,9 @@ impl Gpu {
         let now = clock();
         let fresh = self.timing.fresh;
         let plan = self.timing.plan(now);
-        self.render(p, plan, now)?;
+        if let Err(error) = self.render(p, plan, now) {
+            self.layer_failed(error, p)?;
+        }
         self.timing.drawn(clock(), fresh);
         Ok(())
     }
@@ -3183,14 +3215,10 @@ impl Gpu {
         if cw == 0 || ch == 0 {
             return Ok(());
         }
-        let canvas = match self.canvas(cw, ch) {
-            Ok(Some(canvas)) => canvas,
-            Ok(None) => {
-                self.owed = self.owed.saturating_add(1);
-                self.owed_at = std::time::Instant::now();
-                return Ok(());
-            }
-            Err(e) => return self.layer_failed(e, p),
+        let Some(canvas) = self.canvas(cw, ch)? else {
+            self.owed = self.owed.saturating_add(1);
+            self.owed_at = std::time::Instant::now();
+            return Ok(());
         };
         self.owed = 0;
         let offset = canvas.at;
@@ -3341,29 +3369,41 @@ impl Gpu {
             ctx.PSSetShaderResources(0, Some(&[None, None, None, None, None]));
             ctx.OMSetRenderTargets(None, None);
         }
-        if let Err(e) = self.show(canvas, decided) {
-            return self.layer_failed(e, p);
-        }
+        self.show(canvas, decided)?;
         self.last_draw = std::time::Instant::now();
         self.drawn_fade = fade;
         Ok(())
     }
 
-    /// The layer took no update. If only the buffers fail, not the devices, a
-    /// surface is used from now on.
+    /// Standby can invalidate the presentation manager while both devices
+    /// survive. Replace just the lost layer and its timing samples. Keep the
+    /// captured image, fade and shaders. A retry goes straight to render(),
+    /// never through draw(), so another loss cannot recurse.
     fn layer_failed(
         &mut self,
-        e: windows::core::Error,
+        mut error: windows::core::Error,
         p: &GlassParams,
     ) -> windows::core::Result<()> {
-        if !self.use_buffers || !self.alive() {
-            return Err(e);
+        let mut retried = false;
+        loop {
+            if !self.use_buffers || !self.alive() {
+                return Err(error);
+            }
+            self.layer = None;
+            self.old_layer = None;
+            if !retry_manager(error.code(), retried) {
+                eprintln!("[FromZero] Native glass: buffers failed ({error}), using a surface");
+                self.use_buffers = false;
+                self.timing.landing = None;
+                return self.render(p, Plan::default(), clock());
+            }
+            self.timing.landing = Some(Landing::new());
+            retried = true;
+            match self.render(p, Plan::default(), clock()) {
+                Ok(()) => return Ok(()),
+                Err(e) => error = e,
+            }
         }
-        eprintln!("[FromZero] Native glass: buffers failed ({e}), using a surface");
-        self.use_buffers = false;
-        self.timing.landing = None;
-        self.layer = None;
-        self.render(p, Plan::default(), clock())
     }
 
     fn refresh_period(&self) -> std::time::Duration {
@@ -3415,6 +3455,10 @@ impl Gpu {
         self.drawn_fade = 0.0;
         let _ = self.draw(p);
     }
+}
+
+fn retry_manager(error: windows::core::HRESULT, retried: bool) -> bool {
+    error == PRESENTATION_ERROR_LOST && !retried
 }
 
 /// How long the captured layer takes to fade in when the capture starts.
@@ -3471,7 +3515,7 @@ pub fn set_params(params: GlassParams) {
 // =============================================
 
 /// Start feeding the rim with live pixels. Idempotent.
-pub fn start() -> Result<(), String> {
+pub fn start(prepared: Option<Capture>) -> Result<(), String> {
     let Some(n) = NATIVE.get() else {
         return Err("native glass not initialised".into());
     };
@@ -3493,7 +3537,7 @@ pub fn start() -> Result<(), String> {
         n.epoch.fetch_add(1, Ordering::AcqRel);
     }
     let epoch = n.epoch.load(Ordering::Acquire);
-    let session = open_session(n, &device, monitor, epoch)
+    let session = open_session(n, &device, monitor, epoch, prepared)
         .map_err(|e| format!("capture start failed: {e}"))?;
     *slot = Some(session);
     Ok(())
@@ -3578,7 +3622,7 @@ fn recover(n: &'static Native) {
         let mut slot = lock(&n.session);
         // Not if the window was hidden meanwhile (a stop bumps the epoch).
         if slot.is_none() && n.epoch.load(Ordering::Acquire) == epoch {
-            match open_session(n, &device, monitor, epoch) {
+            match open_session(n, &device, monitor, epoch, None) {
                 Ok(s) => *slot = Some(s),
                 Err(e) => eprintln!("[FromZero] Native glass capture restart failed: {e}"),
             }
@@ -3593,19 +3637,20 @@ fn open_session(
     device: &IDirect3DDevice,
     monitor: HMONITOR,
     epoch: u64,
+    prepared: Option<Capture>,
 ) -> windows::core::Result<Session> {
     let kept = lock(&n.item).is_some();
-    match try_session(n, device, monitor, epoch) {
+    match try_session(n, device, monitor, epoch, prepared) {
         Err(_) if kept => {
             *lock(&n.item) = None;
-            try_session(n, device, monitor, epoch)
+            try_session(n, device, monitor, epoch, None)
         }
         opened => opened,
     }
 }
 
 /// At tray boot, resolve only the monitor handle Windows needs for the
-/// first summon. No frame pool or capture session exists until focus.
+/// first summon. No frame pool or capture session is kept in the tray.
 pub fn prepare_monitor() {
     let Some(n) = NATIVE.get() else { return };
     if !desktop::frame_can_be_hidden() {
@@ -3634,11 +3679,104 @@ fn monitor_bounds(monitor: HMONITOR) -> ((i32, i32), (i32, i32)) {
     (mon_origin, mon_size)
 }
 
+/// The launcher already has keyboard focus at WM_SETFOCUS. WebView2 can
+/// spend another few refreshes handling it before window.set_focus returns.
+pub(crate) fn signal_on_focus(sender: &Arc<std::sync::mpsc::Sender<()>>) {
+    if let Some(n) = NATIVE.get() {
+        *lock(&n.focus) = Arc::downgrade(sender);
+    }
+}
+
+fn notify_focus(slot: &Mutex<Weak<std::sync::mpsc::Sender<()>>>) {
+    let pending = std::mem::take(&mut *lock(slot));
+    if let Some(sender) = pending.upgrade() {
+        let _ = sender.send(());
+    }
+}
+
+unsafe extern "system" fn focus_message(
+    hwnd: HWND,
+    msg: u32,
+    w: windows::Win32::Foundation::WPARAM,
+    l: windows::Win32::Foundation::LPARAM,
+    id: usize,
+    _: usize,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
+    use windows::Win32::UI::WindowsAndMessaging::{WM_NCDESTROY, WM_SETFOCUS};
+    if msg == WM_SETFOCUS {
+        if let Some(n) = NATIVE.get().filter(|n| n.hwnd == hwnd) {
+            notify_focus(&n.focus);
+        }
+    } else if msg == WM_NCDESTROY {
+        let _ = RemoveWindowSubclass(hwnd, Some(focus_message), id);
+    }
+    DefSubclassProc(hwnd, msg, w, l)
+}
+
+/// A focus message only wakes the worker. Check the live desktop state
+/// again there, without dispatching back to the window handling that message.
+pub(crate) fn has_keyboard_focus() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, IsChild, IsIconic,
+        IsWindowVisible, GUITHREADINFO,
+    };
+    let Some(n) = NATIVE.get() else { return false };
+    let hwnd = n.hwnd;
+    let mut gui = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    let mut pid = 0;
+    // SAFETY: pid and gui outlive the calls. The focused child can be
+    // WebView2's. Never accept a foreground window of another process.
+    unsafe {
+        let thread = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        thread != 0
+            && pid == std::process::id()
+            && GetGUIThreadInfo(thread, &mut gui).is_ok()
+            && gui.hwndActive == hwnd
+            && !gui.hwndFocus.is_invalid()
+            && (gui.hwndFocus == hwnd || IsChild(hwnd, gui.hwndFocus).as_bool())
+            && GetForegroundWindow() == hwnd
+            && IsWindowVisible(hwnd).as_bool()
+            && !IsIconic(hwnd).as_bool()
+    }
+}
+
+/// Whether WGC has yet to start for this process. The caller also checks
+/// whether the page has already rested. No locks on the UI thread.
+pub fn first_capture_pending() -> bool {
+    NATIVE
+        .get()
+        .is_some_and(|n| !n.captured_once.load(Ordering::Relaxed))
+        && desktop::frame_can_be_hidden()
+}
+
+/// Called on the pre-warm worker, in parallel with activating the window.
+/// Only use an already-known monitor. The normal start handles a new screen,
+/// device loss, an expired item or a failed speculative allocation.
+pub fn prepare_capture() -> Option<Capture> {
+    let n = NATIVE.get()?;
+    if !desktop::frame_can_be_hidden() || n.session.try_lock().ok()?.is_some() {
+        return None;
+    }
+    let monitor = unsafe { MonitorFromWindow(n.hwnd, MONITOR_DEFAULTTONEAREST) };
+    let (item, size) = {
+        let kept = n.item.try_lock().ok()?;
+        let k = kept.as_ref().filter(|k| k.monitor == monitor)?;
+        (k.item.clone(), k.size)
+    };
+    let device = n.gpu.try_lock().ok()?.as_ref()?.winrt_device.clone();
+    capture_objects(&device, &item, size).ok()
+}
+
 fn try_session(
     n: &'static Native,
     device: &IDirect3DDevice,
     monitor: HMONITOR,
     epoch: u64,
+    prepared: Option<Capture>,
 ) -> windows::core::Result<Session> {
     if !desktop::frame_can_be_hidden() {
         let Some(own) = lock(&n.gpu).as_ref().map(|g| g.device.clone()) else {
@@ -3655,45 +3793,45 @@ fn try_session(
     let refresh = refresh_period(monitor);
 
     let (item, size) = capture_item(n, monitor, mon_size)?;
-    let (pool, session) = capture_objects(device, &item, size)?;
+    let mut capture = match prepared {
+        Some(c) if c.item == item && c.device == *device && c.size == size => c,
+        _ => capture_objects(device, &item, size)?,
+    };
+    let session = &capture.session;
+    let pool = &capture.pool;
 
-    let _ = session.SetIsCursorCaptureEnabled(false);
-    let _ = session.SetIsBorderRequired(false);
-    // Do not throttle: deliver every composed frame (240 Hz panels included).
-    let _ = session.SetMinUpdateInterval(TimeSpan { Duration: 10_000 });
-    // With each frame, the parts of the screen that changed: a frame that
-    // changes nothing near the window (another window's animation, a clock)
-    // then costs no copy and no comparison. Windows 11 24H2 and later.
-    let dirty = session
-        .SetDirtyRegionMode(GraphicsCaptureDirtyRegionMode::ReportOnly)
-        .is_ok();
-
-    let last_size = Mutex::new(size);
+    let dirty = capture.dirty;
+    let frames = Arc::new(Mutex::new(Frames {
+        size,
+        waiting: true,
+    }));
+    let pending = Arc::downgrade(&frames);
+    let read = move |pool: &Direct3D11CaptureFramePool, frames: &mut Frames| {
+        if let Err(e) = on_frame(n, pool, epoch, mon_origin, refresh, dirty, frames) {
+            if n.epoch.load(Ordering::Acquire) == epoch {
+                eprintln!("[FromZero] Native glass frame failed: {e}");
+                if lock(&n.gpu).as_ref().is_some_and(|g| !g.alive()) {
+                    signal_lost(n);
+                }
+            }
+        }
+    };
     let token = pool.FrameArrived(&TypedEventHandler::<
         Direct3D11CaptureFramePool,
         windows::core::IInspectable,
     >::new(move |pool, _| {
         if let Some(pool) = pool.as_ref() {
-            if let Err(e) = on_frame(n, pool, epoch, mon_origin, refresh, dirty, &last_size) {
-                if n.epoch.load(Ordering::Acquire) == epoch {
-                    eprintln!("[FromZero] Native glass frame failed: {e}");
-                    if lock(&n.gpu).as_ref().is_some_and(|g| !g.alive()) {
-                        signal_lost(n);
-                    }
-                }
-            }
+            read(pool, &mut lock(&frames));
         }
         Ok(())
     }))?;
+    capture.token = Some(token);
     session.StartCapture()?;
+    check_first_frame(n, epoch, pending, read);
+    n.captured_once.store(true, Ordering::Relaxed);
     Ok(Session {
         monitor,
-        capture: Some(Capture {
-            item,
-            pool,
-            session,
-            token,
-        }),
+        capture: Some(capture),
     })
 }
 
@@ -3729,16 +3867,90 @@ fn capture_objects(
     device: &IDirect3DDevice,
     item: &GraphicsCaptureItem,
     size: SizeInt32,
-) -> windows::core::Result<(Direct3D11CaptureFramePool, GraphicsCaptureSession)> {
+) -> windows::core::Result<Capture> {
     let pool =
         Direct3D11CaptureFramePool::CreateFreeThreaded(device, CAPTURE_FORMAT, POOL_BUFFERS, size)?;
-    match pool.CreateCaptureSession(item) {
-        Ok(session) => Ok((pool, session)),
+    let session = match pool.CreateCaptureSession(item) {
+        Ok(session) => session,
         Err(e) => {
             let _ = pool.Close();
-            Err(e)
+            return Err(e);
+        }
+    };
+    let _ = session.SetIsCursorCaptureEnabled(false);
+    let _ = session.SetIsBorderRequired(false);
+    // Do not throttle: deliver every composed frame (240 Hz panels included).
+    let _ = session.SetMinUpdateInterval(TimeSpan { Duration: 10_000 });
+    // With each frame, the parts of the screen that changed: a frame that
+    // changes nothing near the window (another window's animation, a clock)
+    // then costs no copy and no comparison. Windows 11 24H2 and later.
+    let dirty = session
+        .SetDirtyRegionMode(GraphicsCaptureDirtyRegionMode::ReportOnly)
+        .is_ok();
+
+    Ok(Capture {
+        item: item.clone(),
+        device: device.clone(),
+        size,
+        pool,
+        session,
+        token: None,
+        dirty,
+    })
+}
+
+/// One reader at a time, from dequeue through submission. A delayed event
+/// must not draw its older picture over one already drawn by the other path.
+struct Frames {
+    size: SizeInt32,
+    waiting: bool,
+}
+
+impl Frames {
+    fn try_first(
+        slot: &Mutex<Self>,
+        current: &AtomicU64,
+        epoch: u64,
+        read: impl FnOnce(&mut Frames),
+    ) {
+        // A callback can win after the timer fired but before the worker ran.
+        if let Ok(mut frames) = slot.try_lock() {
+            if frames.waiting && current.load(Ordering::Acquire) == epoch {
+                read(&mut frames);
+            }
         }
     }
+}
+
+/// WGC can have a picture queued before its first FrameArrived runs. Give
+/// the event several refreshes, then try that same pool once. An empty pool
+/// still needs Windows to produce a frame. No second capture or polling loop.
+fn check_first_frame(
+    n: &'static Native,
+    epoch: u64,
+    pending: Weak<Mutex<Frames>>,
+    read: impl FnOnce(&Direct3D11CaptureFramePool, &mut Frames) + Send + 'static,
+) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(48)).await;
+        let Some(frames) = pending.upgrade() else {
+            return;
+        };
+        if !frames.try_lock().is_ok_and(|f| f.waiting) {
+            return;
+        }
+        // Only a late start queues blocking work. The timer holds neither
+        // the pool nor the session alive, even if the window hid at once.
+        tauri::async_runtime::spawn_blocking(move || {
+            let Some(pool) = n.session.try_lock().ok().and_then(|slot| {
+                let capture = slot.as_ref()?.capture.as_ref()?;
+                (n.epoch.load(Ordering::Acquire) == epoch).then(|| capture.pool.clone())
+            }) else {
+                return;
+            };
+            Frames::try_first(&frames, &n.epoch, epoch, |frames| read(&pool, frames));
+        });
+    });
 }
 
 fn on_frame(
@@ -3748,26 +3960,29 @@ fn on_frame(
     mon_origin: (i32, i32),
     refresh: i64,
     dirty: bool,
-    last_size: &Mutex<SizeInt32>,
+    frames: &mut Frames,
 ) -> windows::core::Result<()> {
-    let frame = pool.TryGetNextFrame()?;
-    let frame = Held(frame);
-    let frame = &frame.0;
     if n.epoch.load(Ordering::Acquire) != epoch {
         return Ok(());
     }
+    let frame = match pool.TryGetNextFrame() {
+        Ok(frame) => Held(frame),
+        // An empty pool returns a successful null interface. This can be
+        // either the timed check or the event for a frame it already took.
+        Err(e) if e.code().is_ok() => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let frame = &frame.0;
     let size = frame.ContentSize()?;
-    {
-        let mut last = lock(last_size);
-        if size.Width != last.Width || size.Height != last.Height {
-            *last = size;
-            let _ = frame.Close();
-            return match lock(&n.gpu).as_ref() {
-                Some(g) => pool.Recreate(&g.winrt_device, CAPTURE_FORMAT, POOL_BUFFERS, size),
-                None => Ok(()),
-            };
-        }
+    if size.Width != frames.size.Width || size.Height != frames.size.Height {
+        frames.size = size;
+        let _ = frame.Close();
+        return match lock(&n.gpu).as_ref() {
+            Some(g) => pool.Recreate(&g.winrt_device, CAPTURE_FORMAT, POOL_BUFFERS, size),
+            None => Ok(()),
+        };
     }
+    frames.waiting = false;
     let tex: ID3D11Texture2D = unsafe {
         frame
             .Surface()?
@@ -3937,14 +4152,8 @@ fn refresh_period(monitor: HMONITOR) -> i64 {
 }
 
 fn close_session(s: Session) {
-    // Without one, the feeding thread stops with the epoch.
-    let Some(s) = s.capture else {
-        return;
-    };
-    let _ = s.pool.RemoveFrameArrived(s.token);
-    let _ = s.session.Close();
-    let _ = s.pool.Close();
-    drop(s.item);
+    // On Windows 10 the feeding thread stops with the epoch instead.
+    drop(s.capture);
 }
 
 /// Stop capturing (window hidden or unfocused). The captured pixels are
@@ -3969,6 +4178,67 @@ pub fn stop() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_focus_notification_can_only_wake_the_current_summon_once() {
+        let (old, previous) = std::sync::mpsc::channel();
+        let old = Arc::new(old);
+        let pending = Mutex::new(Arc::downgrade(&old));
+        let (current, signal) = std::sync::mpsc::channel();
+        let current = Arc::new(current);
+        *lock(&pending) = Arc::downgrade(&current);
+        notify_focus(&pending);
+        notify_focus(&pending);
+        assert!(previous.try_recv().is_err());
+        assert!(signal.try_recv().is_ok());
+        assert!(signal.try_recv().is_err());
+    }
+
+    #[test]
+    fn cancelling_a_summon_disconnects_the_worker_even_without_focus() {
+        let (tx, signal) = std::sync::mpsc::channel();
+        let sender = Arc::new(tx);
+        let pending = Mutex::new(Arc::downgrade(&sender));
+        drop(sender);
+        assert_eq!(
+            signal.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        );
+        notify_focus(&pending);
+    }
+
+    #[test]
+    fn late_check_yields_to_a_running_callback_and_a_finished_first_frame() {
+        let epoch = AtomicU64::new(5);
+        let slot = Mutex::new(Frames {
+            size: SizeInt32::default(),
+            waiting: true,
+        });
+        let drawing = lock(&slot);
+        Frames::try_first(&slot, &epoch, 5, |_| panic!("callback owns the pool"));
+        drop(drawing);
+        Frames::try_first(&slot, &epoch, 5, |frames| frames.waiting = false);
+        assert!(!lock(&slot).waiting);
+        Frames::try_first(&slot, &epoch, 5, |_| panic!("already drawn"));
+    }
+
+    #[test]
+    fn a_check_from_a_closed_session_cannot_read_a_new_pool() {
+        let epoch = AtomicU64::new(6);
+        let slot = Mutex::new(Frames {
+            size: SizeInt32::default(),
+            waiting: true,
+        });
+        Frames::try_first(&slot, &epoch, 5, |_| panic!("old session"));
+        assert!(lock(&slot).waiting);
+    }
+
+    #[test]
+    fn only_a_lost_presentation_manager_gets_one_retry() {
+        assert!(retry_manager(PRESENTATION_ERROR_LOST, false));
+        assert!(!retry_manager(PRESENTATION_ERROR_LOST, true));
+        assert!(!retry_manager(windows::Win32::Foundation::E_FAIL, false));
+    }
 
     /// One refresh at 240 Hz (100 ns).
     const R: i64 = 41_667;

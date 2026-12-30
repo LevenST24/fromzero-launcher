@@ -94,14 +94,40 @@ pub struct LastScan {
     libraries: Instant,
 }
 
+// A page focus IPC can reach start_for_epoch while the summon is still
+// creating its inactive WGC pool. Give the worker a head start, with a
+// bound so a stuck pre-warm cannot hold up an independent page start.
+#[cfg(target_os = "windows")]
+static WARMING: tauri::async_runtime::Mutex<()> = tauri::async_runtime::Mutex::const_new(());
+
 /// The pre-warm and the page use the same blocking pool and focus checks.
-/// Take the epoch before queueing, so a hide invalidates even a queued start.
 fn start_capture(
     window: tauri::WebviewWindow,
+    epoch: u64,
+    shown: Option<std::sync::mpsc::Receiver<()>>,
 ) -> tauri::async_runtime::JoinHandle<Result<(), String>> {
-    let epoch = crate::capture::lifecycle_epoch();
     tauri::async_runtime::spawn_blocking(move || {
-        crate::capture::start_for_epoch(epoch, &window).map(|_| ())
+        if epoch != crate::capture::lifecycle_epoch() {
+            return Ok(());
+        }
+        #[cfg(target_os = "windows")]
+        let _warming = shown.as_ref().and_then(|_| WARMING.try_lock().ok());
+        #[cfg(target_os = "windows")]
+        let prepared = shown
+            .as_ref()
+            .and_then(|_| crate::native_glass::prepare_capture());
+        // Preparing a pool can finish before show() even starts. Wait on
+        // the worker only, and abandon it if the summon did not finish.
+        if shown.is_some_and(|signal| signal.recv().is_err()) {
+            return Ok(());
+        }
+        crate::capture::start_for_epoch(
+            epoch,
+            &window,
+            #[cfg(target_os = "windows")]
+            prepared,
+        )
+        .map(|_| ())
     })
 }
 
@@ -109,7 +135,19 @@ async fn restart_capture_for_window(app_handle: &AppHandle) -> Result<(), String
     let window = app_handle
         .get_webview_window("main")
         .ok_or("Main window not found")?;
-    start_capture(window).await.map_err(|e| e.to_string())?
+    let epoch = crate::capture::lifecycle_epoch();
+    #[cfg(target_os = "windows")]
+    if crate::native_glass::is_ready()
+        && !crate::native_glass::is_windows_10()
+        && WARMING.try_lock().is_err()
+    {
+        // Only the redundant request waits. Keep its original epoch in
+        // case the window was hidden or summoned again during the wait.
+        let _ = tokio::time::timeout(Duration::from_millis(16), WARMING.lock()).await;
+    }
+    start_capture(window, epoch, None)
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -644,19 +682,50 @@ fn follow_mouse(window: &tauri::WebviewWindow) {
 /// from a background process (tray click, single-instance signal, hotkey).
 pub fn show_and_focus_window(window: &tauri::WebviewWindow) {
     #[cfg(target_os = "windows")]
-    {
+    let was_low = {
         // Not where it lasts: Windows sometimes takes half a second for this.
         if crate::native_glass::is_windows_10() && !window.is_visible().unwrap_or(false) {
             crate::exclude_from_capture(window);
         }
-        crate::idle::wake(window);
+        let was_low = crate::idle::wake(window);
         follow_mouse(window);
         crate::text_size::follow(window);
         if !window.is_visible().unwrap_or(false) {
             crate::native_glass::summoned(window);
         }
+        was_low
+    };
+    // Take the epoch before show(): even a hide during activation must
+    // invalidate the queued start. Only the worker waits for the signal.
+    let epoch = crate::capture::lifecycle_epoch();
+    let (shown, signal) = std::sync::mpsc::channel();
+    let prepare = || drop(start_capture(window.clone(), epoch, Some(signal)));
+    #[cfg(target_os = "windows")]
+    let show_first = !was_low && crate::native_glass::first_capture_pending();
+    #[cfg(not(target_os = "windows"))]
+    let show_first = false;
+    if show_first {
+        // Avoid competing with the initial show soon after startup.
+        let _ = window.show();
+        prepare();
+    } else {
+        // After a low-memory rest, overlap the inactive pool setup with
+        // WebView2 paging back in, even on the very first tray summon.
+        // StartCapture still waits for the signal and the focus checks.
+        prepare();
+        let _ = window.show();
     }
-    let _ = window.show();
+    // Let the capture worker run as soon as Windows has actually given
+    // us the keyboard. The send below still covers an already-focused
+    // window, missed notification, or focus that Windows initially refused.
+    #[cfg(target_os = "windows")]
+    let shown = {
+        let sender = Arc::new(shown);
+        if !show_first {
+            crate::native_glass::signal_on_focus(&sender);
+        }
+        sender
+    };
     let _ = window.set_focus();
     refresh_on_summon(window.app_handle());
     #[cfg(target_os = "windows")]
@@ -665,10 +734,7 @@ pub fn show_and_focus_window(window: &tauri::WebviewWindow) {
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd) };
     }
 
-    // Pre-warm the background capture in parallel with the window fade-in and
-    // webview focus event: WGC session creation costs hundreds of ms, and the
-    // frontend's own start_bg_capture will hit the already-live session.
-    drop(start_capture(window.clone()));
+    let _ = shown.send(());
 }
 
 /// Hides the launcher once another window has taken its place in front. The page

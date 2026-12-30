@@ -142,8 +142,9 @@ function stopWatchdog() {
 // letters of the new query are in the box, and they would be replaced.
 function focusSearch() {
   if (!searchInput || settingsOverlay?.classList.contains("active")) return;
-  searchInput.focus();
-  searchInput.select();
+  // The hidden page usually has the empty, autofocused box ready already.
+  if (document.activeElement !== searchInput) searchInput.focus();
+  if (searchInput.value) searchInput.select();
 }
 
 export async function handleWindowFocus(event) {
